@@ -1,0 +1,47 @@
+package attendance
+
+import (
+	"context"
+
+	"github.com/go-chi/chi/v5"
+
+	ahttp "smart-attendance/internal/modules/attendance/http"
+	"smart-attendance/internal/modules/attendance/service"
+	"smart-attendance/internal/platform/events"
+	"smart-attendance/internal/platform/module"
+)
+
+type Module struct {
+	svc        *service.Service
+	handler    *ahttp.Handler
+	migrations []module.Migration
+}
+
+func NewModule(svc *service.Service, ensureIndexes func(context.Context) error) *Module {
+	var migs []module.Migration
+	if ensureIndexes != nil {
+		migs = append(migs, module.Migration{ID: "attendance_001_indexes", Up: ensureIndexes})
+	}
+	return &Module{svc: svc, handler: ahttp.NewHandler(svc), migrations: migs}
+}
+
+func (m *Module) ID() string             { return "attendance" }
+func (m *Module) Name() string           { return "Attendance & Time Tracking" }
+func (m *Module) Dependencies() []string { return []string{"companies", "worksites", "employees"} }
+func (m *Module) Permissions() []module.Permission {
+	return []module.Permission{
+		{Code: "attendance:read", Description: "View attendance logs"},
+		{Code: "attendance:checkin", Description: "Check in and check out"},
+		{Code: "attendance:review", Description: "Approve or reject remote-area punches"},
+	}
+}
+func (m *Module) MenuEntries() []module.MenuEntry {
+	return []module.MenuEntry{
+		{ID: "dashboard", LabelEN: "Overview", LabelAR: "نظرة عامة", Path: "/", Permission: "attendance:read", Order: 10},
+		{ID: "attendance", LabelEN: "Attendance Log", LabelAR: "سجل الحضور", Path: "/attendance", Permission: "attendance:read", Order: 20},
+	}
+}
+func (m *Module) SettingsSchema() []module.SettingField { return nil }
+func (m *Module) Migrations() []module.Migration        { return m.migrations }
+func (m *Module) EventSubscriptions(_ events.Bus)     {}
+func (m *Module) RegisterRoutes(r chi.Router)           { m.handler.Register(r) }

@@ -1,0 +1,6 @@
+{
+  "name": "Smart Attendance",
+  "description": "Multi-tenant attendance and time tracking for office and remote-area employees without biometric hardware.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

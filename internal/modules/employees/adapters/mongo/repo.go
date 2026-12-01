@@ -1,0 +1,177 @@
+package mongo
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
+
+	"smart-attendance/internal/modules/employees/domain"
+	"smart-attendance/internal/platform/security"
+	"smart-attendance/internal/platform/tenant"
+	"smart-attendance/internal/platform/uow"
+)
+
+type employeeDoc struct {
+	ID                   string    `bson:"_id"`
+	CompanyID            string    `bson:"companyId"`
+	UserID               string    `bson:"userId"`
+	FullName             string    `bson:"fullName"`
+	Email                string    `bson:"email"`
+	Role                 string    `bson:"role"`
+	Department           string    `bson:"department"`
+	WorkSiteID           string    `bson:"workSiteId"`
+	NationalIDEncrypted  string    `bson:"nationalIdEncrypted"`
+	NationalIDHash       string    `bson:"nationalIdHash"`
+	NationalIDMasked     string    `bson:"nationalIdMasked"`
+	MobileEncrypted      string    `bson:"mobileEncrypted"`
+	MobileHash           string    `bson:"mobileHash"`
+	MobileMasked         string    `bson:"mobileMasked"`
+	ConsentRecordedAtUTC time.Time `bson:"consentRecordedAtUtc"`
+	ConsentVersion       string    `bson:"consentVersion"`
+	RetentionUntilUTC    time.Time `bson:"retentionUntilUtc"`
+	Active               bool      `bson:"active"`
+	CreatedAtUTC         time.Time `bson:"createdAtUtc"`
+}
+
+type EmployeeRepo struct {
+	col *mongo.Collection
+}
+
+func NewEmployeeRepo(db *mongo.Database) *EmployeeRepo {
+	return &EmployeeRepo{col: db.Collection("employees")}
+}
+
+func (r *EmployeeRepo) EnsureIndexes(ctx context.Context) error {
+	_, err := r.col.Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{Keys: bson.D{{Key: "companyId", Value: 1}, {Key: "nationalIdHash", Value: 1}}, Options: options.Index().SetUnique(true)},
+		{Keys: bson.D{{Key: "companyId", Value: 1}, {Key: "mobileHash", Value: 1}}},
+		{Keys: bson.D{{Key: "companyId", Value: 1}, {Key: "userId", Value: 1}}},
+	})
+	return err
+}
+
+func (r *EmployeeRepo) Create(ctx context.Context, e domain.Employee) error {
+	cid, err := tenant.RequireCompanyID(ctx)
+	if err != nil {
+		return err
+	}
+	if sess := uow.SessionFromContext(ctx); sess != nil {
+		ctx = sess
+	}
+	_, err = r.col.InsertOne(ctx, employeeDoc{
+		ID:                   e.ID,
+		CompanyID:            cid,
+		UserID:               e.UserID,
+		FullName:             e.FullName,
+		Email:                strings.ToLower(e.Email),
+		Role:                 string(e.Role),
+		Department:           e.Department,
+		WorkSiteID:           e.WorkSiteID,
+		NationalIDEncrypted:  e.NationalIDEncrypted,
+		NationalIDHash:       e.NationalIDHash,
+		NationalIDMasked:     e.NationalIDMasked,
+		MobileEncrypted:      e.MobileEncrypted,
+		MobileHash:           e.MobileHash,
+		MobileMasked:         e.MobileMasked,
+		ConsentRecordedAtUTC: e.ConsentRecordedAtUTC,
+		ConsentVersion:       e.ConsentVersion,
+		RetentionUntilUTC:    e.RetentionUntilUTC,
+		Active:               e.Active,
+		CreatedAtUTC:         e.CreatedAtUTC,
+	})
+	if mongo.IsDuplicateKeyError(err) {
+		return domain.ErrDuplicatePII
+	}
+	return err
+}
+
+func (r *EmployeeRepo) GetByID(ctx context.Context, id string) (domain.Employee, error) {
+	cid, err := tenant.RequireCompanyID(ctx)
+	if err != nil {
+		return domain.Employee{}, err
+	}
+	var d employeeDoc
+	err = r.col.FindOne(ctx, bson.M{"_id": id, "companyId": cid}).Decode(&d)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return domain.Employee{}, domain.ErrEmployeeNotFound
+	}
+	if err != nil {
+		return domain.Employee{}, err
+	}
+	return toDomain(d), nil
+}
+
+func (r *EmployeeRepo) FindByUserID(ctx context.Context, userID string) (domain.Employee, error) {
+	cid, err := tenant.RequireCompanyID(ctx)
+	if err != nil {
+		return domain.Employee{}, err
+	}
+	var d employeeDoc
+	err = r.col.FindOne(ctx, bson.M{"userId": userID, "companyId": cid}).Decode(&d)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return domain.Employee{}, domain.ErrEmployeeNotFound
+	}
+	if err != nil {
+		return domain.Employee{}, err
+	}
+	return toDomain(d), nil
+}
+
+func (r *EmployeeRepo) List(ctx context.Context, searchHash string, textQuery string) ([]domain.Employee, error) {
+	cid, err := tenant.RequireCompanyID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	filter := bson.M{"companyId": cid}
+	if strings.TrimSpace(textQuery) != "" {
+		filter["$or"] = bson.A{
+			bson.M{"nationalIdHash": searchHash},
+			bson.M{"mobileHash": searchHash},
+			bson.M{"fullName": bson.M{"$regex": textQuery, "$options": "i"}},
+			bson.M{"department": bson.M{"$regex": textQuery, "$options": "i"}},
+		}
+	}
+	cur, err := r.col.Find(ctx, filter, options.Find().SetSort(bson.D{{Key: "createdAtUtc", Value: 1}}))
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	var out []domain.Employee
+	for cur.Next(ctx) {
+		var d employeeDoc
+		if err := cur.Decode(&d); err != nil {
+			return nil, err
+		}
+		out = append(out, toDomain(d))
+	}
+	return out, cur.Err()
+}
+
+func toDomain(d employeeDoc) domain.Employee {
+	return domain.Employee{
+		ID:                   d.ID,
+		CompanyID:            d.CompanyID,
+		UserID:               d.UserID,
+		FullName:             d.FullName,
+		Email:                d.Email,
+		Role:                 security.Role(d.Role),
+		Department:           d.Department,
+		WorkSiteID:           d.WorkSiteID,
+		NationalIDEncrypted:  d.NationalIDEncrypted,
+		NationalIDHash:       d.NationalIDHash,
+		NationalIDMasked:     d.NationalIDMasked,
+		MobileEncrypted:      d.MobileEncrypted,
+		MobileHash:           d.MobileHash,
+		MobileMasked:         d.MobileMasked,
+		ConsentRecordedAtUTC: d.ConsentRecordedAtUTC,
+		ConsentVersion:       d.ConsentVersion,
+		RetentionUntilUTC:    d.RetentionUntilUTC,
+		Active:               d.Active,
+		CreatedAtUTC:         d.CreatedAtUTC,
+	}
+}

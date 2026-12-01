@@ -1,0 +1,623 @@
+import { MongoClient, type Collection, type Db } from 'mongodb';
+import { uuidv7 } from './crypto.ts';
+import {
+  decodeAuditCursor,
+  defaultCompanyPolicies,
+  encodeAuditCursor,
+  redactAuditSnapshot,
+  type AttendanceRecord,
+  type AuditEntry,
+  type AuditPage,
+  type AuditQueryParams,
+  type Company,
+  type DataStore,
+  type EmployeeRecord,
+  type HelloGreeting,
+  type RefreshTokenRecord,
+  type Role,
+  type User,
+  type WizardDraftPayload,
+  type WorkSite,
+} from './store.ts';
+
+interface StringIdDoc {
+  _id: string;
+}
+
+function toIso(val: unknown): string {
+  if (val instanceof Date) return val.toISOString();
+  if (typeof val === 'string') return val;
+  return new Date().toISOString();
+}
+
+function toOptionalIso(val: unknown): string | null {
+  if (val === null || val === undefined) return null;
+  return toIso(val);
+}
+
+function escapeRegex(input: string): string {
+  return input.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function assertCompanyId(companyId: string): string {
+  if (typeof companyId !== 'string' || !companyId.trim()) {
+    throw new Error('companyId scope is required');
+  }
+  return companyId.trim();
+}
+
+function assertString(value: unknown, field: string): string {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error(`Invalid ${field}`);
+  }
+  return value.trim();
+}
+
+export class MongoStore implements DataStore {
+  readonly adapterName = 'mongo';
+  readonly databaseName: string;
+
+  private client: MongoClient;
+  private db: Db;
+
+  private companies: Collection<StringIdDoc & Record<string, unknown>>;
+  private users: Collection<StringIdDoc & Record<string, unknown>>;
+  private refreshTokens: Collection<StringIdDoc & Record<string, unknown>>;
+  private worksites: Collection<StringIdDoc & Record<string, unknown>>;
+  private employees: Collection<StringIdDoc & Record<string, unknown>>;
+  private attendance: Collection<StringIdDoc & Record<string, unknown>>;
+  private auditLogs: Collection<StringIdDoc & Record<string, unknown>>;
+  private helloGreetings: Collection<StringIdDoc & Record<string, unknown>>;
+  private wizardDrafts: Collection<StringIdDoc & Record<string, unknown>>;
+
+  private constructor(client: MongoClient, db: Db, dbName: string) {
+    this.client = client;
+    this.db = db;
+    this.databaseName = dbName;
+    this.companies = db.collection('companies');
+    this.users = db.collection('users');
+    this.refreshTokens = db.collection('refresh_tokens');
+    this.worksites = db.collection('worksites');
+    this.employees = db.collection('employees');
+    this.attendance = db.collection('attendance_records');
+    this.auditLogs = db.collection('audit_logs');
+    this.helloGreetings = db.collection('hello_greetings');
+    this.wizardDrafts = db.collection('wizard_drafts');
+  }
+
+  static async connect(uri: string, dbName: string): Promise<MongoStore> {
+    const client = new MongoClient(uri, { serverSelectionTimeoutMS: 8000 });
+    await client.connect();
+    const db = client.db(dbName);
+    await db.command({ ping: 1 });
+    const store = new MongoStore(client, db, dbName);
+    await store.ensureIndexes();
+    return store;
+  }
+
+  private async ensureIndexes(): Promise<void> {
+    await Promise.all([
+      this.companies.createIndex({ slug: 1 }, { unique: true }),
+      this.users.createIndex({ email: 1 }, { unique: true }),
+      this.refreshTokens.createIndex({ tokenHash: 1 }, { unique: true }),
+      this.refreshTokens.createIndex({ familyId: 1 }),
+      this.worksites.createIndex({ companyId: 1, name: 1 }),
+      this.employees.createIndex({ companyId: 1, nationalIdHash: 1 }, { unique: true }),
+      this.employees.createIndex({ companyId: 1, mobileHash: 1 }),
+      this.employees.createIndex({ companyId: 1, userId: 1 }),
+      this.attendance.createIndex({ companyId: 1, checkInUtc: -1 }),
+      this.attendance.createIndex({ companyId: 1, employeeId: 1, checkOutUtc: 1 }),
+      this.auditLogs.createIndex({ companyId: 1, occurredAtUtc: -1, _id: -1 }),
+      this.auditLogs.createIndex({ companyId: 1, action: 1 }),
+      this.helloGreetings.createIndex({ companyId: 1, createdAtUtc: -1 }),
+    ]);
+  }
+
+  async ping(): Promise<boolean> {
+    try {
+      await this.db.command({ ping: 1 });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async close(): Promise<void> {
+    await this.client.close();
+  }
+
+  async countUsers(): Promise<number> {
+    return this.users.countDocuments({});
+  }
+
+  async getUserById(userId: string): Promise<User | null> {
+    const doc = await this.users.findOne({ _id: assertString(userId, 'userId') });
+    return doc ? toUser(doc) : null;
+  }
+
+  async findUserByEmail(email: string): Promise<User | null> {
+    const doc = await this.users.findOne({ email: assertString(email, 'email').toLowerCase() });
+    return doc ? toUser(doc) : null;
+  }
+
+  async findUserByEmployeeCode(employeeCode: string): Promise<User | null> {
+    const clean = employeeCode.trim().toUpperCase();
+    if (!clean) return null;
+    const doc = await this.users.findOne({ employeeCode: clean });
+    return doc ? toUser(doc) : null;
+  }
+
+  async createUser(user: User): Promise<void> {
+    await this.users.insertOne({
+      _id: user.id,
+      companyId: assertCompanyId(user.companyId),
+      email: user.email.trim().toLowerCase(),
+      ...(user.employeeCode ? { employeeCode: user.employeeCode.trim().toUpperCase() } : {}),
+      fullName: user.fullName,
+      passwordHash: user.passwordHash,
+      role: user.role,
+      active: user.active,
+      createdAtUtc: new Date(user.createdAtUtc),
+    });
+  }
+
+  async saveRefreshToken(token: RefreshTokenRecord): Promise<void> {
+    await this.refreshTokens.insertOne({
+      _id: token.id,
+      familyId: token.familyId,
+      userId: token.userId,
+      companyId: assertCompanyId(token.companyId),
+      tokenHash: token.tokenHash,
+      expiresAtUtc: new Date(token.expiresAtMs),
+      revokedAtUtc: token.revokedAtUtc ? new Date(token.revokedAtUtc) : null,
+      createdAtUtc: new Date(),
+    });
+  }
+
+  async findRefreshTokenByHash(tokenHash: string): Promise<RefreshTokenRecord | null> {
+    const doc = await this.refreshTokens.findOne({ tokenHash: assertString(tokenHash, 'tokenHash') });
+    if (!doc) return null;
+    const expiresRaw = doc.expiresAtUtc ?? doc.expiresAtMs;
+    const expiresAtMs =
+      expiresRaw instanceof Date ? expiresRaw.getTime() : typeof expiresRaw === 'number' ? expiresRaw : new Date(String(expiresRaw)).getTime();
+    return {
+      id: String(doc._id),
+      familyId: String(doc.familyId),
+      userId: String(doc.userId),
+      companyId: String(doc.companyId),
+      tokenHash: String(doc.tokenHash),
+      expiresAtMs,
+      revokedAtUtc: toOptionalIso(doc.revokedAtUtc),
+    };
+  }
+
+  async revokeRefreshTokenById(id: string): Promise<void> {
+    await this.refreshTokens.updateOne(
+      { _id: assertString(id, 'id'), revokedAtUtc: null },
+      { $set: { revokedAtUtc: new Date() } },
+    );
+  }
+
+  async revokeRefreshFamily(familyId: string): Promise<void> {
+    await this.refreshTokens.updateMany(
+      { familyId: assertString(familyId, 'familyId'), revokedAtUtc: null },
+      { $set: { revokedAtUtc: new Date() } },
+    );
+  }
+
+  async listCompanies(): Promise<Company[]> {
+    const docs = await this.companies.find({}).sort({ createdAtUtc: 1 }).toArray();
+    return docs.map(toCompany);
+  }
+
+  async getCompanyById(companyId: string): Promise<Company | null> {
+    const doc = await this.companies.findOne({ _id: assertCompanyId(companyId) });
+    return doc ? toCompany(doc) : null;
+  }
+
+  async findCompanyBySlug(slug: string): Promise<Company | null> {
+    const doc = await this.companies.findOne({ slug: assertString(slug, 'slug').toLowerCase() });
+    return doc ? toCompany(doc) : null;
+  }
+
+  async createCompany(company: Company): Promise<void> {
+    await this.companies.insertOne(companyToDoc(company));
+  }
+
+  async updateCompany(company: Company): Promise<void> {
+    await this.companies.replaceOne({ _id: company.id }, companyToDoc(company));
+  }
+
+  async listWorkSites(companyId: string): Promise<WorkSite[]> {
+    const cid = assertCompanyId(companyId);
+    const docs = await this.worksites.find({ companyId: cid }).sort({ createdAtUtc: 1 }).toArray();
+    return docs.map(toWorkSite);
+  }
+
+  async getWorkSiteById(companyId: string, workSiteId: string): Promise<WorkSite | null> {
+    const cid = assertCompanyId(companyId);
+    const doc = await this.worksites.findOne({ _id: assertString(workSiteId, 'workSiteId'), companyId: cid });
+    return doc ? toWorkSite(doc) : null;
+  }
+
+  async createWorkSite(site: WorkSite): Promise<void> {
+    const cid = assertCompanyId(site.companyId);
+    await this.worksites.insertOne({
+      _id: site.id,
+      companyId: cid,
+      name: site.name,
+      siteType: site.siteType,
+      timezone: site.timezone,
+      latitude: site.latitude,
+      longitude: site.longitude,
+      radiusMeters: site.radiusMeters,
+      verificationMode: site.verificationMode,
+      shiftStartLocal: site.shiftStartLocal,
+      shiftEndLocal: site.shiftEndLocal,
+      active: site.active,
+      createdAtUtc: new Date(site.createdAtUtc),
+    });
+  }
+
+  async listEmployees(companyId: string, query: string, searchHash: string): Promise<EmployeeRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const filter: Record<string, unknown> = { companyId: cid };
+    const cleanQ = typeof query === 'string' ? query.trim() : '';
+    if (cleanQ) {
+      const regex = new RegExp(escapeRegex(cleanQ), 'i');
+      filter.$or = [
+        { nationalIdHash: searchHash },
+        { mobileHash: searchHash },
+        { fullName: regex },
+        { department: regex },
+        { email: regex },
+      ];
+    }
+    const docs = await this.employees.find(filter).sort({ createdAtUtc: 1 }).toArray();
+    return docs.map(toEmployee);
+  }
+
+  async hasDuplicateEmployee(companyId: string, nationalIdHash: string, email: string): Promise<boolean> {
+    const cid = assertCompanyId(companyId);
+    const existing = await this.employees.findOne({
+      companyId: cid,
+      $or: [{ nationalIdHash }, { email: email.trim().toLowerCase() }],
+    });
+    return existing !== null;
+  }
+
+  async createEmployee(emp: EmployeeRecord): Promise<void> {
+    const cid = assertCompanyId(emp.companyId);
+    await this.employees.insertOne({
+      _id: emp.id,
+      companyId: cid,
+      userId: emp.userId,
+      ...(emp.employeeCode ? { employeeCode: emp.employeeCode.trim().toUpperCase() } : {}),
+      fullName: emp.fullName,
+      email: emp.email.trim().toLowerCase(),
+      role: emp.role,
+      department: emp.department,
+      workSiteId: emp.workSiteId,
+      nationalIdEncrypted: emp.nationalIdEncrypted,
+      nationalIdHash: emp.nationalIdHash,
+      nationalIdMasked: emp.nationalIdMasked,
+      mobileEncrypted: emp.mobileEncrypted,
+      mobileHash: emp.mobileHash,
+      mobileMasked: emp.mobileMasked,
+      consentRecordedAtUtc: new Date(emp.consentRecordedAtUtc),
+      consentVersion: emp.consentVersion,
+      retentionUntilUtc: new Date(emp.retentionUntilUtc),
+      active: emp.active,
+      createdAtUtc: new Date(emp.createdAtUtc),
+    });
+  }
+
+  async listAttendance(companyId: string, employeeIdFilter?: string): Promise<AttendanceRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const filter: Record<string, unknown> = { companyId: cid };
+    if (employeeIdFilter) {
+      filter.employeeId = assertString(employeeIdFilter, 'employeeId');
+    }
+    const docs = await this.attendance.find(filter).sort({ checkInUtc: -1 }).toArray();
+    return docs.map(toAttendance);
+  }
+
+  async findOpenAttendance(companyId: string, employeeId: string): Promise<AttendanceRecord | null> {
+    const cid = assertCompanyId(companyId);
+    const doc = await this.attendance.findOne({
+      companyId: cid,
+      employeeId: assertString(employeeId, 'employeeId'),
+      checkOutUtc: null,
+    });
+    return doc ? toAttendance(doc) : null;
+  }
+
+  async getAttendanceById(companyId: string, recordId: string): Promise<AttendanceRecord | null> {
+    const cid = assertCompanyId(companyId);
+    const doc = await this.attendance.findOne({ _id: assertString(recordId, 'recordId'), companyId: cid });
+    return doc ? toAttendance(doc) : null;
+  }
+
+  async createAttendance(rec: AttendanceRecord): Promise<void> {
+    const cid = assertCompanyId(rec.companyId);
+    await this.attendance.insertOne(attendanceToDoc(cid, rec));
+  }
+
+  async updateAttendance(rec: AttendanceRecord): Promise<void> {
+    const cid = assertCompanyId(rec.companyId);
+    await this.attendance.replaceOne({ _id: rec.id, companyId: cid }, attendanceToDoc(cid, rec));
+  }
+
+  async appendAudit(entry: Omit<AuditEntry, 'id' | 'occurredAtUtc'>): Promise<void> {
+    const cid = assertCompanyId(entry.companyId);
+    await this.auditLogs.insertOne({
+      _id: uuidv7(),
+      companyId: cid,
+      actorUserId: entry.actorUserId,
+      actorRole: entry.actorRole,
+      action: entry.action,
+      targetType: entry.targetType,
+      targetId: entry.targetId,
+      summary: entry.summary,
+      before: redactAuditSnapshot(entry.before),
+      after: redactAuditSnapshot(entry.after),
+      reason: entry.reason ?? '',
+      occurredAtUtc: new Date(),
+    });
+  }
+
+  async queryAudit(params: AuditQueryParams): Promise<AuditPage> {
+    const cid = assertCompanyId(params.companyId);
+    const filter: Record<string, unknown> = { companyId: cid };
+    if (params.action) {
+      filter.action = assertString(params.action, 'action');
+    }
+    if (params.cursor) {
+      const decodedId = decodeAuditCursor(params.cursor);
+      if (decodedId) {
+        filter._id = { $lt: decodedId };
+      }
+    }
+    const docs = await this.auditLogs
+      .find(filter)
+      .sort({ occurredAtUtc: -1, _id: -1 })
+      .limit(params.limit + 1)
+      .toArray();
+    const hasMore = docs.length > params.limit;
+    const sliced = hasMore ? docs.slice(0, params.limit) : docs;
+    const items = sliced.map(toAuditEntry);
+    const nextCursor =
+      hasMore && items.length > 0 ? encodeAuditCursor(items[items.length - 1].id) : undefined;
+    return { items, nextCursor, hasMore };
+  }
+
+  async listHello(companyId: string): Promise<HelloGreeting[]> {
+    const cid = assertCompanyId(companyId);
+    const docs = await this.helloGreetings.find({ companyId: cid }).sort({ createdAtUtc: -1 }).toArray();
+    return docs.map((d) => ({
+      id: String(d._id),
+      companyId: String(d.companyId),
+      message: String(d.message),
+      createdBy: String(d.createdBy),
+      createdAtUtc: toIso(d.createdAtUtc),
+    }));
+  }
+
+  async createHello(greeting: HelloGreeting): Promise<void> {
+    const cid = assertCompanyId(greeting.companyId);
+    await this.helloGreetings.insertOne({
+      _id: greeting.id,
+      companyId: cid,
+      message: greeting.message,
+      createdBy: greeting.createdBy,
+      createdAtUtc: new Date(greeting.createdAtUtc),
+    });
+  }
+
+  async getWizardDraft(key: string): Promise<WizardDraftPayload | null> {
+    const doc = await this.wizardDrafts.findOne({ _id: assertString(key, 'draftKey') });
+    if (!doc || !doc.payload || typeof doc.payload !== 'object') return null;
+    return doc.payload as WizardDraftPayload;
+  }
+
+  async saveWizardDraft(key: string, payload: WizardDraftPayload): Promise<void> {
+    await this.wizardDrafts.replaceOne(
+      { _id: assertString(key, 'draftKey') },
+      { _id: key.trim(), payload, updatedAtUtc: new Date() },
+      { upsert: true },
+    );
+  }
+}
+
+function toUser(d: Record<string, unknown>): User {
+  return {
+    id: String(d._id),
+    companyId: String(d.companyId),
+    email: String(d.email),
+    ...(d.employeeCode ? { employeeCode: String(d.employeeCode) } : {}),
+    fullName: String(d.fullName),
+    passwordHash: String(d.passwordHash),
+    role: String(d.role) as Role,
+    active: Boolean(d.active),
+    createdAtUtc: toIso(d.createdAtUtc),
+  };
+}
+
+function companyToDoc(c: Company): StringIdDoc & Record<string, unknown> {
+  return {
+    _id: c.id,
+    name: c.name,
+    slug: c.slug,
+    ...(c.logoDataUrl ? { logoDataUrl: c.logoDataUrl } : {}),
+    defaultTimezone: c.defaultTimezone,
+    defaultLanguage: c.defaultLanguage,
+    weekendDays: c.weekendDays,
+    retentionDays: c.retentionDays,
+    enabledModules: c.enabledModules,
+    departments: c.departments,
+    defaultShift: c.defaultShift,
+    signInPolicy: c.signInPolicy,
+    emailSettings: c.emailSettings,
+    createdAtUtc: new Date(c.createdAtUtc),
+    updatedAtUtc: new Date(c.updatedAtUtc),
+  };
+}
+
+function toCompany(d: Record<string, unknown>): Company {
+  const defaults = defaultCompanyPolicies();
+  return {
+    id: String(d._id),
+    name: String(d.name),
+    slug: String(d.slug),
+    ...(typeof d.logoDataUrl === 'string' && d.logoDataUrl ? { logoDataUrl: d.logoDataUrl } : {}),
+    defaultTimezone: String(d.defaultTimezone),
+    defaultLanguage: d.defaultLanguage === 'ar' ? 'ar' : 'en',
+    weekendDays: Array.isArray(d.weekendDays) ? d.weekendDays.map(String) : ['FRI', 'SAT'],
+    retentionDays: Number(d.retentionDays) || 365,
+    enabledModules: Array.isArray(d.enabledModules) ? d.enabledModules.map(String) : [],
+    departments: Array.isArray(d.departments) && d.departments.length ? d.departments.map(String) : defaults.departments,
+    defaultShift:
+      d.defaultShift && typeof d.defaultShift === 'object'
+        ? {
+            startLocal: String((d.defaultShift as Record<string, unknown>).startLocal || defaults.defaultShift.startLocal),
+            endLocal: String((d.defaultShift as Record<string, unknown>).endLocal || defaults.defaultShift.endLocal),
+            graceMinutes: Number((d.defaultShift as Record<string, unknown>).graceMinutes ?? defaults.defaultShift.graceMinutes),
+          }
+        : defaults.defaultShift,
+    signInPolicy:
+      d.signInPolicy && typeof d.signInPolicy === 'object'
+        ? {
+            allowEmail: (d.signInPolicy as Record<string, unknown>).allowEmail !== false,
+            allowEmployeeId: (d.signInPolicy as Record<string, unknown>).allowEmployeeId !== false,
+            minPasswordLength: Number((d.signInPolicy as Record<string, unknown>).minPasswordLength || defaults.signInPolicy.minPasswordLength),
+            requireUppercase: (d.signInPolicy as Record<string, unknown>).requireUppercase !== false,
+            requireNumber: (d.signInPolicy as Record<string, unknown>).requireNumber !== false,
+            sessionTimeoutMinutes: Number(
+              (d.signInPolicy as Record<string, unknown>).sessionTimeoutMinutes || defaults.signInPolicy.sessionTimeoutMinutes,
+            ),
+            ssoStatus: 'coming_soon',
+          }
+        : defaults.signInPolicy,
+    emailSettings:
+      d.emailSettings && typeof d.emailSettings === 'object'
+        ? {
+            enabled: Boolean((d.emailSettings as Record<string, unknown>).enabled),
+            provider: String((d.emailSettings as Record<string, unknown>).provider || 'smtp'),
+            host: String((d.emailSettings as Record<string, unknown>).host || ''),
+            port: Number((d.emailSettings as Record<string, unknown>).port || 587),
+            username: String((d.emailSettings as Record<string, unknown>).username || ''),
+            fromEmail: String((d.emailSettings as Record<string, unknown>).fromEmail || ''),
+            useTls: (d.emailSettings as Record<string, unknown>).useTls !== false,
+            hasPassword: Boolean((d.emailSettings as Record<string, unknown>).hasPassword),
+          }
+        : defaults.emailSettings,
+    createdAtUtc: toIso(d.createdAtUtc),
+    updatedAtUtc: toIso(d.updatedAtUtc),
+  };
+}
+
+function toWorkSite(d: Record<string, unknown>): WorkSite {
+  return {
+    id: String(d._id),
+    companyId: String(d.companyId),
+    name: String(d.name),
+    siteType: d.siteType === 'remote_area' ? 'remote_area' : 'office',
+    timezone: String(d.timezone),
+    latitude: Number(d.latitude),
+    longitude: Number(d.longitude),
+    radiusMeters: Number(d.radiusMeters),
+    verificationMode: (['geofence', 'remote_reason', 'supervisor_approval'].includes(String(d.verificationMode))
+      ? String(d.verificationMode)
+      : 'geofence') as WorkSite['verificationMode'],
+    shiftStartLocal: String(d.shiftStartLocal),
+    shiftEndLocal: String(d.shiftEndLocal),
+    active: Boolean(d.active),
+    createdAtUtc: toIso(d.createdAtUtc),
+  };
+}
+
+function toEmployee(d: Record<string, unknown>): EmployeeRecord {
+  return {
+    id: String(d._id),
+    companyId: String(d.companyId),
+    userId: String(d.userId),
+    ...(d.employeeCode ? { employeeCode: String(d.employeeCode) } : {}),
+    fullName: String(d.fullName),
+    email: String(d.email),
+    role: String(d.role) as Role,
+    department: String(d.department),
+    workSiteId: String(d.workSiteId),
+    nationalIdEncrypted: String(d.nationalIdEncrypted),
+    nationalIdHash: String(d.nationalIdHash),
+    nationalIdMasked: String(d.nationalIdMasked),
+    mobileEncrypted: String(d.mobileEncrypted),
+    mobileHash: String(d.mobileHash),
+    mobileMasked: String(d.mobileMasked),
+    consentRecordedAtUtc: toIso(d.consentRecordedAtUtc),
+    consentVersion: String(d.consentVersion),
+    retentionUntilUtc: toIso(d.retentionUntilUtc),
+    active: Boolean(d.active),
+    createdAtUtc: toIso(d.createdAtUtc),
+  };
+}
+
+function attendanceToDoc(cid: string, r: AttendanceRecord): StringIdDoc & Record<string, unknown> {
+  return {
+    _id: r.id,
+    companyId: cid,
+    employeeId: r.employeeId,
+    employeeName: r.employeeName,
+    workSiteId: r.workSiteId,
+    workSiteName: r.workSiteName,
+    siteTimezone: r.siteTimezone,
+    checkInUtc: new Date(r.checkInUtc),
+    checkOutUtc: r.checkOutUtc ? new Date(r.checkOutUtc) : null,
+    mode: r.mode,
+    status: r.status,
+    approvalStatus: r.approvalStatus,
+    distanceMeters: r.distanceMeters,
+    remoteNote: r.remoteNote,
+    workedMinutes: r.workedMinutes,
+    ...(r.reviewedBy ? { reviewedBy: r.reviewedBy } : {}),
+    ...(r.reviewedAtUtc ? { reviewedAtUtc: new Date(r.reviewedAtUtc) } : {}),
+  };
+}
+
+function toAttendance(d: Record<string, unknown>): AttendanceRecord {
+  return {
+    id: String(d._id),
+    companyId: String(d.companyId),
+    employeeId: String(d.employeeId),
+    employeeName: String(d.employeeName),
+    workSiteId: String(d.workSiteId),
+    workSiteName: String(d.workSiteName),
+    siteTimezone: String(d.siteTimezone),
+    checkInUtc: toIso(d.checkInUtc),
+    checkOutUtc: toOptionalIso(d.checkOutUtc),
+    mode: d.mode === 'remote_no_biometric' ? 'remote_no_biometric' : 'office_geofence',
+    status: String(d.status) as AttendanceRecord['status'],
+    approvalStatus: String(d.approvalStatus) as AttendanceRecord['approvalStatus'],
+    distanceMeters: d.distanceMeters === null || d.distanceMeters === undefined ? null : Number(d.distanceMeters),
+    remoteNote: String(d.remoteNote ?? ''),
+    workedMinutes: Number(d.workedMinutes) || 0,
+    ...(d.reviewedBy ? { reviewedBy: String(d.reviewedBy) } : {}),
+    ...(d.reviewedAtUtc ? { reviewedAtUtc: toIso(d.reviewedAtUtc) } : {}),
+  };
+}
+
+function toAuditEntry(d: Record<string, unknown>): AuditEntry {
+  return {
+    id: String(d._id),
+    companyId: String(d.companyId),
+    actorUserId: String(d.actorUserId),
+    actorRole: String(d.actorRole),
+    action: String(d.action),
+    targetType: String(d.targetType),
+    targetId: String(d.targetId),
+    summary: String(d.summary),
+    ...(d.before && typeof d.before === 'object' ? { before: d.before as Record<string, unknown> } : {}),
+    ...(d.after && typeof d.after === 'object' ? { after: d.after as Record<string, unknown> } : {}),
+    ...(d.reason ? { reason: String(d.reason) } : {}),
+    occurredAtUtc: toIso(d.occurredAtUtc),
+  };
+}

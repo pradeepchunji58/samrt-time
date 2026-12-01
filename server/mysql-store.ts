@@ -1,0 +1,915 @@
+import mysql, { type Pool, type RowDataPacket } from 'mysql2/promise';
+import { uuidv7 } from './crypto.ts';
+import {
+  decodeAuditCursor,
+  defaultCompanyPolicies,
+  encodeAuditCursor,
+  redactAuditSnapshot,
+  type AttendanceRecord,
+  type AuditEntry,
+  type AuditPage,
+  type AuditQueryParams,
+  type Company,
+  type DataStore,
+  type EmailSettings,
+  type EmployeeRecord,
+  type HelloGreeting,
+  type RefreshTokenRecord,
+  type Role,
+  type ShiftConfig,
+  type SignInPolicy,
+  type User,
+  type WizardDraftPayload,
+  type WorkSite,
+} from './store.ts';
+
+export interface MysqlConnectionParams {
+  host: string;
+  port: number;
+  database: string;
+  user: string;
+  password: string;
+}
+
+function assertCompanyId(companyId: string): string {
+  if (typeof companyId !== 'string' || !companyId.trim()) {
+    throw new Error('companyId scope is required');
+  }
+  return companyId.trim();
+}
+
+function assertString(value: unknown, field: string): string {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error(`Invalid ${field}`);
+  }
+  return value.trim();
+}
+
+function toMysqlUtc(val: string | number | Date): string {
+  const d = val instanceof Date ? val : new Date(val);
+  if (Number.isNaN(d.getTime())) {
+    return new Date().toISOString().slice(0, 23).replace('T', ' ');
+  }
+  return d.toISOString().slice(0, 23).replace('T', ' ');
+}
+
+function toIsoUtc(val: unknown): string {
+  if (val instanceof Date) return val.toISOString();
+  if (typeof val === 'string' && val.trim()) {
+    const trimmed = val.trim();
+    if (trimmed.includes('T') && (trimmed.endsWith('Z') || /[+-]\d{2}:\d{2}$/.test(trimmed))) {
+      return new Date(trimmed).toISOString();
+    }
+    return new Date(trimmed.replace(' ', 'T') + 'Z').toISOString();
+  }
+  return new Date().toISOString();
+}
+
+function toOptionalIsoUtc(val: unknown): string | null {
+  if (val === null || val === undefined) return null;
+  return toIsoUtc(val);
+}
+
+function parseJsonField<T>(val: unknown, fallback: T): T {
+  if (val === null || val === undefined) return fallback;
+  if (typeof val === 'string') {
+    try {
+      return JSON.parse(val) as T;
+    } catch {
+      return fallback;
+    }
+  }
+  if (typeof val === 'object') {
+    return val as T;
+  }
+  return fallback;
+}
+
+export class MysqlStore implements DataStore {
+  readonly adapterName = 'mysql';
+  readonly databaseName: string;
+  private pool: Pool;
+
+  private constructor(pool: Pool, databaseName: string) {
+    this.pool = pool;
+    this.databaseName = databaseName;
+  }
+
+  static async connect(params: MysqlConnectionParams): Promise<MysqlStore> {
+    const host = params.host.trim();
+    const port = Number(params.port) || 3306;
+    const database = params.database.trim() || 'time_db';
+    const user = params.user.trim();
+    const password = params.password ?? '';
+
+    if (!host || !user) {
+      throw new Error('MySQL host and user are required');
+    }
+
+    const pool = mysql.createPool({
+      host,
+      port,
+      database,
+      user,
+      password,
+      waitForConnections: true,
+      connectionLimit: 10,
+      connectTimeout: 8000,
+      timezone: 'Z',
+      charset: 'utf8mb4',
+    });
+
+    try {
+      await pool.query('SELECT 1');
+      const store = new MysqlStore(pool, database);
+      await store.ensureSchema();
+      return store;
+    } catch (err) {
+      await pool.end().catch(() => undefined);
+      throw err;
+    }
+  }
+
+  private async ensureSchema(): Promise<void> {
+    const statements: string[] = [
+      `CREATE TABLE IF NOT EXISTS companies (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        name VARCHAR(255) NOT NULL,
+        slug VARCHAR(191) NOT NULL,
+        logo_data_url MEDIUMTEXT NULL,
+        default_timezone VARCHAR(128) NOT NULL,
+        default_language VARCHAR(8) NOT NULL,
+        weekend_days_json JSON NOT NULL,
+        retention_days INT NOT NULL,
+        enabled_modules_json JSON NOT NULL,
+        departments_json JSON NOT NULL,
+        default_shift_json JSON NOT NULL,
+        sign_in_policy_json JSON NOT NULL,
+        email_settings_json JSON NOT NULL,
+        created_at_utc DATETIME(3) NOT NULL,
+        updated_at_utc DATETIME(3) NOT NULL,
+        UNIQUE KEY uniq_companies_slug (slug)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS users (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        company_id VARCHAR(64) NOT NULL,
+        email VARCHAR(191) NOT NULL,
+        employee_code VARCHAR(64) NULL,
+        full_name VARCHAR(255) NOT NULL,
+        password_hash VARCHAR(255) NOT NULL,
+        role VARCHAR(32) NOT NULL,
+        active TINYINT(1) NOT NULL DEFAULT 1,
+        created_at_utc DATETIME(3) NOT NULL,
+        UNIQUE KEY uniq_users_email (email),
+        KEY idx_users_company (company_id),
+        KEY idx_users_emp_code (employee_code)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS refresh_tokens (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        family_id VARCHAR(64) NOT NULL,
+        user_id VARCHAR(64) NOT NULL,
+        company_id VARCHAR(64) NOT NULL,
+        token_hash VARCHAR(128) NOT NULL,
+        expires_at_ms BIGINT NOT NULL,
+        revoked_at_utc DATETIME(3) NULL,
+        created_at_utc DATETIME(3) NOT NULL,
+        UNIQUE KEY uniq_rt_hash (token_hash),
+        KEY idx_rt_family (family_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS worksites (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        company_id VARCHAR(64) NOT NULL,
+        name VARCHAR(191) NOT NULL,
+        site_type VARCHAR(32) NOT NULL,
+        timezone VARCHAR(128) NOT NULL,
+        latitude DOUBLE NOT NULL,
+        longitude DOUBLE NOT NULL,
+        radius_meters INT NOT NULL,
+        verification_mode VARCHAR(32) NOT NULL,
+        shift_start_local VARCHAR(16) NOT NULL,
+        shift_end_local VARCHAR(16) NOT NULL,
+        active TINYINT(1) NOT NULL DEFAULT 1,
+        created_at_utc DATETIME(3) NOT NULL,
+        KEY idx_ws_company_name (company_id, name)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS employees (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        company_id VARCHAR(64) NOT NULL,
+        user_id VARCHAR(64) NOT NULL,
+        employee_code VARCHAR(64) NULL,
+        full_name VARCHAR(255) NOT NULL,
+        email VARCHAR(191) NOT NULL,
+        role VARCHAR(32) NOT NULL,
+        department VARCHAR(128) NOT NULL,
+        work_site_id VARCHAR(64) NOT NULL,
+        national_id_encrypted TEXT NOT NULL,
+        national_id_hash VARCHAR(128) NOT NULL,
+        national_id_masked VARCHAR(64) NOT NULL,
+        mobile_encrypted TEXT NOT NULL,
+        mobile_hash VARCHAR(128) NOT NULL,
+        mobile_masked VARCHAR(64) NOT NULL,
+        consent_recorded_at_utc DATETIME(3) NOT NULL,
+        consent_version VARCHAR(32) NOT NULL,
+        retention_until_utc DATETIME(3) NOT NULL,
+        active TINYINT(1) NOT NULL DEFAULT 1,
+        created_at_utc DATETIME(3) NOT NULL,
+        UNIQUE KEY uniq_emp_nid (company_id, national_id_hash),
+        KEY idx_emp_mobile (company_id, mobile_hash),
+        KEY idx_emp_user (company_id, user_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS attendance_records (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        company_id VARCHAR(64) NOT NULL,
+        employee_id VARCHAR(64) NOT NULL,
+        employee_name VARCHAR(255) NOT NULL,
+        work_site_id VARCHAR(64) NOT NULL,
+        work_site_name VARCHAR(255) NOT NULL,
+        site_timezone VARCHAR(128) NOT NULL,
+        check_in_utc DATETIME(3) NOT NULL,
+        check_out_utc DATETIME(3) NULL,
+        mode VARCHAR(32) NOT NULL,
+        status VARCHAR(32) NOT NULL,
+        approval_status VARCHAR(32) NOT NULL,
+        distance_meters DOUBLE NULL,
+        remote_note TEXT NOT NULL,
+        worked_minutes INT NOT NULL DEFAULT 0,
+        reviewed_by VARCHAR(64) NULL,
+        reviewed_at_utc DATETIME(3) NULL,
+        KEY idx_att_company_in (company_id, check_in_utc),
+        KEY idx_att_open (company_id, employee_id, check_out_utc)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS audit_logs (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        company_id VARCHAR(64) NOT NULL,
+        actor_user_id VARCHAR(64) NOT NULL,
+        actor_role VARCHAR(32) NOT NULL,
+        action VARCHAR(128) NOT NULL,
+        target_type VARCHAR(64) NOT NULL,
+        target_id VARCHAR(64) NOT NULL,
+        summary TEXT NOT NULL,
+        before_json JSON NULL,
+        after_json JSON NULL,
+        reason TEXT NULL,
+        occurred_at_utc DATETIME(3) NOT NULL,
+        KEY idx_audit_company_time (company_id, occurred_at_utc, id),
+        KEY idx_audit_action (company_id, action)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS hello_greetings (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        company_id VARCHAR(64) NOT NULL,
+        message TEXT NOT NULL,
+        created_by VARCHAR(255) NOT NULL,
+        created_at_utc DATETIME(3) NOT NULL,
+        KEY idx_hello_company (company_id, created_at_utc)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS wizard_drafts (
+        draft_key VARCHAR(128) NOT NULL PRIMARY KEY,
+        payload_json JSON NOT NULL,
+        updated_at_utc DATETIME(3) NOT NULL
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+    ];
+
+    for (const sql of statements) {
+      await this.pool.query(sql);
+    }
+  }
+
+  async ping(): Promise<boolean> {
+    try {
+      await this.pool.query('SELECT 1');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async close(): Promise<void> {
+    await this.pool.end();
+  }
+
+  async countUsers(): Promise<number> {
+    const [rows] = await this.pool.query<RowDataPacket[]>('SELECT COUNT(*) AS cnt FROM users');
+    return Number(rows[0]?.cnt || 0);
+  }
+
+  async getUserById(userId: string): Promise<User | null> {
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT * FROM users WHERE id = ? LIMIT 1',
+      [assertString(userId, 'userId')],
+    );
+    return rows[0] ? toUser(rows[0]) : null;
+  }
+
+  async findUserByEmail(email: string): Promise<User | null> {
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT * FROM users WHERE email = ? LIMIT 1',
+      [assertString(email, 'email').toLowerCase()],
+    );
+    return rows[0] ? toUser(rows[0]) : null;
+  }
+
+  async findUserByEmployeeCode(employeeCode: string): Promise<User | null> {
+    const clean = employeeCode.trim().toUpperCase();
+    if (!clean) return null;
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT * FROM users WHERE employee_code = ? LIMIT 1',
+      [clean],
+    );
+    return rows[0] ? toUser(rows[0]) : null;
+  }
+
+  async createUser(user: User): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO users (id, company_id, email, employee_code, full_name, password_hash, role, active, created_at_utc)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        user.id,
+        assertCompanyId(user.companyId),
+        user.email.trim().toLowerCase(),
+        user.employeeCode ? user.employeeCode.trim().toUpperCase() : null,
+        user.fullName,
+        user.passwordHash,
+        user.role,
+        user.active ? 1 : 0,
+        toMysqlUtc(user.createdAtUtc),
+      ],
+    );
+  }
+
+  async saveRefreshToken(token: RefreshTokenRecord): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO refresh_tokens (id, family_id, user_id, company_id, token_hash, expires_at_ms, revoked_at_utc, created_at_utc)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        token.id,
+        token.familyId,
+        token.userId,
+        assertCompanyId(token.companyId),
+        token.tokenHash,
+        token.expiresAtMs,
+        token.revokedAtUtc ? toMysqlUtc(token.revokedAtUtc) : null,
+        toMysqlUtc(new Date()),
+      ],
+    );
+  }
+
+  async findRefreshTokenByHash(tokenHash: string): Promise<RefreshTokenRecord | null> {
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT * FROM refresh_tokens WHERE token_hash = ? LIMIT 1',
+      [assertString(tokenHash, 'tokenHash')],
+    );
+    const r = rows[0];
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      familyId: String(r.family_id),
+      userId: String(r.user_id),
+      companyId: String(r.company_id),
+      tokenHash: String(r.token_hash),
+      expiresAtMs: Number(r.expires_at_ms),
+      revokedAtUtc: toOptionalIsoUtc(r.revoked_at_utc),
+    };
+  }
+
+  async revokeRefreshTokenById(id: string): Promise<void> {
+    await this.pool.query(
+      'UPDATE refresh_tokens SET revoked_at_utc = ? WHERE id = ? AND revoked_at_utc IS NULL',
+      [toMysqlUtc(new Date()), assertString(id, 'id')],
+    );
+  }
+
+  async revokeRefreshFamily(familyId: string): Promise<void> {
+    await this.pool.query(
+      'UPDATE refresh_tokens SET revoked_at_utc = ? WHERE family_id = ? AND revoked_at_utc IS NULL',
+      [toMysqlUtc(new Date()), assertString(familyId, 'familyId')],
+    );
+  }
+
+  async listCompanies(): Promise<Company[]> {
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT * FROM companies ORDER BY created_at_utc ASC',
+    );
+    return rows.map(toCompany);
+  }
+
+  async getCompanyById(companyId: string): Promise<Company | null> {
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT * FROM companies WHERE id = ? LIMIT 1',
+      [assertCompanyId(companyId)],
+    );
+    return rows[0] ? toCompany(rows[0]) : null;
+  }
+
+  async findCompanyBySlug(slug: string): Promise<Company | null> {
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT * FROM companies WHERE slug = ? LIMIT 1',
+      [assertString(slug, 'slug').toLowerCase()],
+    );
+    return rows[0] ? toCompany(rows[0]) : null;
+  }
+
+  async createCompany(company: Company): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO companies (
+        id, name, slug, logo_data_url, default_timezone, default_language,
+        weekend_days_json, retention_days, enabled_modules_json, departments_json,
+        default_shift_json, sign_in_policy_json, email_settings_json, created_at_utc, updated_at_utc
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        company.id,
+        company.name,
+        company.slug.trim().toLowerCase(),
+        company.logoDataUrl ?? null,
+        company.defaultTimezone,
+        company.defaultLanguage,
+        JSON.stringify(company.weekendDays),
+        company.retentionDays,
+        JSON.stringify(company.enabledModules),
+        JSON.stringify(company.departments),
+        JSON.stringify(company.defaultShift),
+        JSON.stringify(company.signInPolicy),
+        JSON.stringify(company.emailSettings),
+        toMysqlUtc(company.createdAtUtc),
+        toMysqlUtc(company.updatedAtUtc),
+      ],
+    );
+  }
+
+  async updateCompany(company: Company): Promise<void> {
+    await this.pool.query(
+      `UPDATE companies SET
+        name = ?, slug = ?, logo_data_url = ?, default_timezone = ?, default_language = ?,
+        weekend_days_json = ?, retention_days = ?, enabled_modules_json = ?, departments_json = ?,
+        default_shift_json = ?, sign_in_policy_json = ?, email_settings_json = ?, updated_at_utc = ?
+       WHERE id = ?`,
+      [
+        company.name,
+        company.slug.trim().toLowerCase(),
+        company.logoDataUrl ?? null,
+        company.defaultTimezone,
+        company.defaultLanguage,
+        JSON.stringify(company.weekendDays),
+        company.retentionDays,
+        JSON.stringify(company.enabledModules),
+        JSON.stringify(company.departments),
+        JSON.stringify(company.defaultShift),
+        JSON.stringify(company.signInPolicy),
+        JSON.stringify(company.emailSettings),
+        toMysqlUtc(company.updatedAtUtc),
+        company.id,
+      ],
+    );
+  }
+
+  async listWorkSites(companyId: string): Promise<WorkSite[]> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT * FROM worksites WHERE company_id = ? ORDER BY created_at_utc ASC',
+      [cid],
+    );
+    return rows.map(toWorkSite);
+  }
+
+  async getWorkSiteById(companyId: string, workSiteId: string): Promise<WorkSite | null> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT * FROM worksites WHERE id = ? AND company_id = ? LIMIT 1',
+      [assertString(workSiteId, 'workSiteId'), cid],
+    );
+    return rows[0] ? toWorkSite(rows[0]) : null;
+  }
+
+  async createWorkSite(site: WorkSite): Promise<void> {
+    const cid = assertCompanyId(site.companyId);
+    await this.pool.query(
+      `INSERT INTO worksites (
+        id, company_id, name, site_type, timezone, latitude, longitude,
+        radius_meters, verification_mode, shift_start_local, shift_end_local, active, created_at_utc
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        site.id,
+        cid,
+        site.name,
+        site.siteType,
+        site.timezone,
+        site.latitude,
+        site.longitude,
+        site.radiusMeters,
+        site.verificationMode,
+        site.shiftStartLocal,
+        site.shiftEndLocal,
+        site.active ? 1 : 0,
+        toMysqlUtc(site.createdAtUtc),
+      ],
+    );
+  }
+
+  async listEmployees(companyId: string, query: string, searchHash: string): Promise<EmployeeRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const cleanQ = typeof query === 'string' ? query.trim() : '';
+    if (!cleanQ) {
+      const [rows] = await this.pool.query<RowDataPacket[]>(
+        'SELECT * FROM employees WHERE company_id = ? ORDER BY created_at_utc ASC',
+        [cid],
+      );
+      return rows.map(toEmployee);
+    }
+    const like = `%${cleanQ.toLowerCase()}%`;
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      `SELECT * FROM employees
+       WHERE company_id = ?
+         AND (
+           national_id_hash = ?
+           OR mobile_hash = ?
+           OR LOWER(full_name) LIKE ?
+           OR LOWER(department) LIKE ?
+           OR LOWER(email) LIKE ?
+         )
+       ORDER BY created_at_utc ASC`,
+      [cid, searchHash, searchHash, like, like, like],
+    );
+    return rows.map(toEmployee);
+  }
+
+  async hasDuplicateEmployee(companyId: string, nationalIdHash: string, email: string): Promise<boolean> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      `SELECT id FROM employees WHERE company_id = ? AND (national_id_hash = ? OR email = ?) LIMIT 1`,
+      [cid, nationalIdHash, email.trim().toLowerCase()],
+    );
+    return rows.length > 0;
+  }
+
+  async createEmployee(emp: EmployeeRecord): Promise<void> {
+    const cid = assertCompanyId(emp.companyId);
+    await this.pool.query(
+      `INSERT INTO employees (
+        id, company_id, user_id, employee_code, full_name, email, role, department, work_site_id,
+        national_id_encrypted, national_id_hash, national_id_masked,
+        mobile_encrypted, mobile_hash, mobile_masked,
+        consent_recorded_at_utc, consent_version, retention_until_utc, active, created_at_utc
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        emp.id,
+        cid,
+        emp.userId,
+        emp.employeeCode ? emp.employeeCode.trim().toUpperCase() : null,
+        emp.fullName,
+        emp.email.trim().toLowerCase(),
+        emp.role,
+        emp.department,
+        emp.workSiteId,
+        emp.nationalIdEncrypted,
+        emp.nationalIdHash,
+        emp.nationalIdMasked,
+        emp.mobileEncrypted,
+        emp.mobileHash,
+        emp.mobileMasked,
+        toMysqlUtc(emp.consentRecordedAtUtc),
+        emp.consentVersion,
+        toMysqlUtc(emp.retentionUntilUtc),
+        emp.active ? 1 : 0,
+        toMysqlUtc(emp.createdAtUtc),
+      ],
+    );
+  }
+
+  async listAttendance(companyId: string, employeeIdFilter?: string): Promise<AttendanceRecord[]> {
+    const cid = assertCompanyId(companyId);
+    if (employeeIdFilter) {
+      const [rows] = await this.pool.query<RowDataPacket[]>(
+        'SELECT * FROM attendance_records WHERE company_id = ? AND employee_id = ? ORDER BY check_in_utc DESC',
+        [cid, assertString(employeeIdFilter, 'employeeId')],
+      );
+      return rows.map(toAttendance);
+    }
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT * FROM attendance_records WHERE company_id = ? ORDER BY check_in_utc DESC',
+      [cid],
+    );
+    return rows.map(toAttendance);
+  }
+
+  async findOpenAttendance(companyId: string, employeeId: string): Promise<AttendanceRecord | null> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT * FROM attendance_records WHERE company_id = ? AND employee_id = ? AND check_out_utc IS NULL LIMIT 1',
+      [cid, assertString(employeeId, 'employeeId')],
+    );
+    return rows[0] ? toAttendance(rows[0]) : null;
+  }
+
+  async getAttendanceById(companyId: string, recordId: string): Promise<AttendanceRecord | null> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT * FROM attendance_records WHERE id = ? AND company_id = ? LIMIT 1',
+      [assertString(recordId, 'recordId'), cid],
+    );
+    return rows[0] ? toAttendance(rows[0]) : null;
+  }
+
+  async createAttendance(rec: AttendanceRecord): Promise<void> {
+    const cid = assertCompanyId(rec.companyId);
+    await this.pool.query(
+      `INSERT INTO attendance_records (
+        id, company_id, employee_id, employee_name, work_site_id, work_site_name, site_timezone,
+        check_in_utc, check_out_utc, mode, status, approval_status, distance_meters,
+        remote_note, worked_minutes, reviewed_by, reviewed_at_utc
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        rec.id,
+        cid,
+        rec.employeeId,
+        rec.employeeName,
+        rec.workSiteId,
+        rec.workSiteName,
+        rec.siteTimezone,
+        toMysqlUtc(rec.checkInUtc),
+        rec.checkOutUtc ? toMysqlUtc(rec.checkOutUtc) : null,
+        rec.mode,
+        rec.status,
+        rec.approvalStatus,
+        rec.distanceMeters,
+        rec.remoteNote,
+        rec.workedMinutes,
+        rec.reviewedBy ?? null,
+        rec.reviewedAtUtc ? toMysqlUtc(rec.reviewedAtUtc) : null,
+      ],
+    );
+  }
+
+  async updateAttendance(rec: AttendanceRecord): Promise<void> {
+    const cid = assertCompanyId(rec.companyId);
+    await this.pool.query(
+      `UPDATE attendance_records SET
+        check_out_utc = ?, status = ?, approval_status = ?, distance_meters = ?,
+        remote_note = ?, worked_minutes = ?, reviewed_by = ?, reviewed_at_utc = ?
+       WHERE id = ? AND company_id = ?`,
+      [
+        rec.checkOutUtc ? toMysqlUtc(rec.checkOutUtc) : null,
+        rec.status,
+        rec.approvalStatus,
+        rec.distanceMeters,
+        rec.remoteNote,
+        rec.workedMinutes,
+        rec.reviewedBy ?? null,
+        rec.reviewedAtUtc ? toMysqlUtc(rec.reviewedAtUtc) : null,
+        rec.id,
+        cid,
+      ],
+    );
+  }
+
+  async appendAudit(entry: Omit<AuditEntry, 'id' | 'occurredAtUtc'>): Promise<void> {
+    const cid = assertCompanyId(entry.companyId);
+    const before = redactAuditSnapshot(entry.before);
+    const after = redactAuditSnapshot(entry.after);
+    await this.pool.query(
+      `INSERT INTO audit_logs (
+        id, company_id, actor_user_id, actor_role, action, target_type, target_id,
+        summary, before_json, after_json, reason, occurred_at_utc
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        uuidv7(),
+        cid,
+        entry.actorUserId,
+        entry.actorRole,
+        entry.action,
+        entry.targetType,
+        entry.targetId,
+        entry.summary,
+        before ? JSON.stringify(before) : null,
+        after ? JSON.stringify(after) : null,
+        entry.reason ?? '',
+        toMysqlUtc(new Date()),
+      ],
+    );
+  }
+
+  async queryAudit(params: AuditQueryParams): Promise<AuditPage> {
+    const cid = assertCompanyId(params.companyId);
+    const clauses: string[] = ['company_id = ?'];
+    const args: unknown[] = [cid];
+
+    if (params.action) {
+      clauses.push('action = ?');
+      args.push(assertString(params.action, 'action'));
+    }
+    if (params.cursor) {
+      const decodedId = decodeAuditCursor(params.cursor);
+      if (decodedId) {
+        clauses.push('id < ?');
+        args.push(decodedId);
+      }
+    }
+    const fetchLimit = Math.max(1, Math.min(200, params.limit)) + 1;
+    args.push(fetchLimit);
+
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      `SELECT * FROM audit_logs WHERE ${clauses.join(' AND ')} ORDER BY occurred_at_utc DESC, id DESC LIMIT ?`,
+      args,
+    );
+
+    const hasMore = rows.length > params.limit;
+    const sliced = hasMore ? rows.slice(0, params.limit) : rows;
+    const items = sliced.map(toAuditEntry);
+    const nextCursor =
+      hasMore && items.length > 0 ? encodeAuditCursor(items[items.length - 1].id) : undefined;
+    return { items, nextCursor, hasMore };
+  }
+
+  async listHello(companyId: string): Promise<HelloGreeting[]> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT * FROM hello_greetings WHERE company_id = ? ORDER BY created_at_utc DESC',
+      [cid],
+    );
+    return rows.map((r) => ({
+      id: String(r.id),
+      companyId: String(r.company_id),
+      message: String(r.message),
+      createdBy: String(r.created_by),
+      createdAtUtc: toIsoUtc(r.created_at_utc),
+    }));
+  }
+
+  async createHello(greeting: HelloGreeting): Promise<void> {
+    const cid = assertCompanyId(greeting.companyId);
+    await this.pool.query(
+      'INSERT INTO hello_greetings (id, company_id, message, created_by, created_at_utc) VALUES (?, ?, ?, ?, ?)',
+      [greeting.id, cid, greeting.message, greeting.createdBy, toMysqlUtc(greeting.createdAtUtc)],
+    );
+  }
+
+  async getWizardDraft(key: string): Promise<WizardDraftPayload | null> {
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT payload_json FROM wizard_drafts WHERE draft_key = ? LIMIT 1',
+      [assertString(key, 'draftKey')],
+    );
+    if (!rows[0]) return null;
+    return parseJsonField<WizardDraftPayload | null>(rows[0].payload_json, null);
+  }
+
+  async saveWizardDraft(key: string, payload: WizardDraftPayload): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO wizard_drafts (draft_key, payload_json, updated_at_utc)
+       VALUES (?, ?, ?)
+       ON DUPLICATE KEY UPDATE payload_json = VALUES(payload_json), updated_at_utc = VALUES(updated_at_utc)`,
+      [assertString(key, 'draftKey'), JSON.stringify(payload), toMysqlUtc(new Date())],
+    );
+  }
+}
+
+function toUser(r: RowDataPacket): User {
+  return {
+    id: String(r.id),
+    companyId: String(r.company_id),
+    email: String(r.email),
+    ...(r.employee_code ? { employeeCode: String(r.employee_code) } : {}),
+    fullName: String(r.full_name),
+    passwordHash: String(r.password_hash),
+    role: String(r.role) as Role,
+    active: Boolean(r.active),
+    createdAtUtc: toIsoUtc(r.created_at_utc),
+  };
+}
+
+function toCompany(r: RowDataPacket): Company {
+  const defaults = defaultCompanyPolicies();
+  const rawShift = parseJsonField<Partial<ShiftConfig>>(r.default_shift_json, defaults.defaultShift);
+  const rawPolicy = parseJsonField<Partial<SignInPolicy>>(r.sign_in_policy_json, defaults.signInPolicy);
+  const rawEmail = parseJsonField<Partial<EmailSettings>>(r.email_settings_json, defaults.emailSettings);
+
+  return {
+    id: String(r.id),
+    name: String(r.name),
+    slug: String(r.slug),
+    ...(typeof r.logo_data_url === 'string' && r.logo_data_url ? { logoDataUrl: r.logo_data_url } : {}),
+    defaultTimezone: String(r.default_timezone),
+    defaultLanguage: r.default_language === 'ar' ? 'ar' : 'en',
+    weekendDays: parseJsonField<string[]>(r.weekend_days_json, ['FRI', 'SAT']),
+    retentionDays: Number(r.retention_days) || 365,
+    enabledModules: parseJsonField<string[]>(r.enabled_modules_json, []),
+    departments: parseJsonField<string[]>(r.departments_json, defaults.departments),
+    defaultShift: {
+      startLocal: String(rawShift.startLocal || defaults.defaultShift.startLocal),
+      endLocal: String(rawShift.endLocal || defaults.defaultShift.endLocal),
+      graceMinutes: Number(rawShift.graceMinutes ?? defaults.defaultShift.graceMinutes),
+    },
+    signInPolicy: {
+      allowEmail: rawPolicy.allowEmail !== false,
+      allowEmployeeId: rawPolicy.allowEmployeeId !== false,
+      minPasswordLength: Number(rawPolicy.minPasswordLength || defaults.signInPolicy.minPasswordLength),
+      requireUppercase: rawPolicy.requireUppercase !== false,
+      requireNumber: rawPolicy.requireNumber !== false,
+      sessionTimeoutMinutes: Number(rawPolicy.sessionTimeoutMinutes || defaults.signInPolicy.sessionTimeoutMinutes),
+      ssoStatus: 'coming_soon',
+    },
+    emailSettings: {
+      enabled: Boolean(rawEmail.enabled),
+      provider: String(rawEmail.provider || 'smtp'),
+      host: String(rawEmail.host || ''),
+      port: Number(rawEmail.port || 587),
+      username: String(rawEmail.username || ''),
+      fromEmail: String(rawEmail.fromEmail || ''),
+      useTls: rawEmail.useTls !== false,
+      hasPassword: Boolean(rawEmail.hasPassword),
+    },
+    createdAtUtc: toIsoUtc(r.created_at_utc),
+    updatedAtUtc: toIsoUtc(r.updated_at_utc),
+  };
+}
+
+function toWorkSite(r: RowDataPacket): WorkSite {
+  return {
+    id: String(r.id),
+    companyId: String(r.company_id),
+    name: String(r.name),
+    siteType: r.site_type === 'remote_area' ? 'remote_area' : 'office',
+    timezone: String(r.timezone),
+    latitude: Number(r.latitude),
+    longitude: Number(r.longitude),
+    radiusMeters: Number(r.radius_meters),
+    verificationMode: (['geofence', 'remote_reason', 'supervisor_approval'].includes(String(r.verification_mode))
+      ? String(r.verification_mode)
+      : 'geofence') as WorkSite['verificationMode'],
+    shiftStartLocal: String(r.shift_start_local),
+    shiftEndLocal: String(r.shift_end_local),
+    active: Boolean(r.active),
+    createdAtUtc: toIsoUtc(r.created_at_utc),
+  };
+}
+
+function toEmployee(r: RowDataPacket): EmployeeRecord {
+  return {
+    id: String(r.id),
+    companyId: String(r.company_id),
+    userId: String(r.user_id),
+    ...(r.employee_code ? { employeeCode: String(r.employee_code) } : {}),
+    fullName: String(r.full_name),
+    email: String(r.email),
+    role: String(r.role) as Role,
+    department: String(r.department),
+    workSiteId: String(r.work_site_id),
+    nationalIdEncrypted: String(r.national_id_encrypted),
+    nationalIdHash: String(r.national_id_hash),
+    nationalIdMasked: String(r.national_id_masked),
+    mobileEncrypted: String(r.mobile_encrypted),
+    mobileHash: String(r.mobile_hash),
+    mobileMasked: String(r.mobile_masked),
+    consentRecordedAtUtc: toIsoUtc(r.consent_recorded_at_utc),
+    consentVersion: String(r.consent_version),
+    retentionUntilUtc: toIsoUtc(r.retention_until_utc),
+    active: Boolean(r.active),
+    createdAtUtc: toIsoUtc(r.created_at_utc),
+  };
+}
+
+function toAttendance(r: RowDataPacket): AttendanceRecord {
+  return {
+    id: String(r.id),
+    companyId: String(r.company_id),
+    employeeId: String(r.employee_id),
+    employeeName: String(r.employee_name),
+    workSiteId: String(r.work_site_id),
+    workSiteName: String(r.work_site_name),
+    siteTimezone: String(r.site_timezone),
+    checkInUtc: toIsoUtc(r.check_in_utc),
+    checkOutUtc: toOptionalIsoUtc(r.check_out_utc),
+    mode: r.mode === 'remote_no_biometric' ? 'remote_no_biometric' : 'office_geofence',
+    status: String(r.status) as AttendanceRecord['status'],
+    approvalStatus: String(r.approval_status) as AttendanceRecord['approvalStatus'],
+    distanceMeters: r.distance_meters === null || r.distance_meters === undefined ? null : Number(r.distance_meters),
+    remoteNote: String(r.remote_note ?? ''),
+    workedMinutes: Number(r.worked_minutes) || 0,
+    ...(r.reviewed_by ? { reviewedBy: String(r.reviewed_by) } : {}),
+    ...(r.reviewed_at_utc ? { reviewedAtUtc: toIsoUtc(r.reviewed_at_utc) } : {}),
+  };
+}
+
+function toAuditEntry(r: RowDataPacket): AuditEntry {
+  const before = parseJsonField<Record<string, unknown> | undefined>(r.before_json, undefined);
+  const after = parseJsonField<Record<string, unknown> | undefined>(r.after_json, undefined);
+  return {
+    id: String(r.id),
+    companyId: String(r.company_id),
+    actorUserId: String(r.actor_user_id),
+    actorRole: String(r.actor_role),
+    action: String(r.action),
+    targetType: String(r.target_type),
+    targetId: String(r.target_id),
+    summary: String(r.summary),
+    ...(before ? { before } : {}),
+    ...(after ? { after } : {}),
+    ...(r.reason ? { reason: String(r.reason) } : {}),
+    occurredAtUtc: toIsoUtc(r.occurred_at_utc),
+  };
+}

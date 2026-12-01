@@ -1,0 +1,801 @@
+openapi: 3.0.3
+info:
+  title: Smart Attendance API
+  version: 1.0.0
+  description: |
+    Multi-tenant attendance and time tracking API for office and remote-area employees without biometric hardware.
+    All timestamps are stored and returned in UTC (RFC 3339), with work-site IANA time zone conversion metadata.
+servers:
+  - url: /api/v1
+    description: Version 1 REST API
+tags:
+  - name: Setup
+  - name: Auth
+  - name: Companies
+  - name: Modules
+  - name: WorkSites
+  - name: Employees
+  - name: Attendance
+  - name: Audit
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    CsrfHeader:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+    SetupTokenHeader:
+      type: apiKey
+      in: header
+      name: X-Setup-Token
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error, code]
+      properties:
+        error:
+          type: string
+        code:
+          type: string
+    ShiftConfig:
+      type: object
+      properties:
+        startLocal: { type: string, example: "08:30" }
+        endLocal: { type: string, example: "17:00" }
+        graceMinutes: { type: integer, minimum: 0 }
+    SignInPolicy:
+      type: object
+      properties:
+        allowEmail: { type: boolean }
+        allowEmployeeId: { type: boolean }
+        minPasswordLength: { type: integer, minimum: 8 }
+        requireUppercase: { type: boolean }
+        requireNumber: { type: boolean }
+        sessionTimeoutMinutes: { type: integer, minimum: 5 }
+        ssoStatus: { type: string, example: coming_soon }
+    EmailSettings:
+      type: object
+      properties:
+        enabled: { type: boolean }
+        provider: { type: string, example: smtp }
+        host: { type: string }
+        port: { type: integer }
+        username: { type: string }
+        fromEmail: { type: string, format: email }
+        useTls: { type: boolean }
+        hasPassword: { type: boolean }
+    CompanyTemplate:
+      type: object
+      required: [schemaVersion, exportedAtUtc, defaultTimezone, defaultLanguage, weekendDays, retentionDays, enabledModules]
+      properties:
+        schemaVersion: { type: string, example: "1.0" }
+        exportedAtUtc: { type: string, format: date-time }
+        defaultTimezone: { type: string }
+        defaultLanguage: { type: string, enum: [en, ar] }
+        weekendDays:
+          type: array
+          items: { type: string }
+        retentionDays: { type: integer, minimum: 30 }
+        enabledModules:
+          type: array
+          items: { type: string }
+        departments:
+          type: array
+          items: { type: string }
+        defaultShift: { $ref: "#/components/schemas/ShiftConfig" }
+        signInPolicy: { $ref: "#/components/schemas/SignInPolicy" }
+        emailSettings: { $ref: "#/components/schemas/EmailSettings" }
+    SetupStatus:
+      type: object
+      required: [needsSetup, locked, tokenRequired, config]
+      properties:
+        needsSetup: { type: boolean }
+        locked: { type: boolean }
+        wizardEnabled: { type: boolean }
+        tokenRequired: { type: boolean }
+        config:
+          type: object
+          properties:
+            setupLocked: { type: boolean }
+            dbAdapter: { type: string, enum: [memory, mongo, mysql] }
+            mongoDb: { type: string }
+            hasMongoUri: { type: boolean }
+            uriMasked: { type: string }
+            mysqlHost: { type: string }
+            mysqlPort: { type: integer }
+            mysqlDatabase: { type: string }
+            mysqlUser: { type: string }
+            mysqlHasPassword: { type: boolean }
+    WizardDraftPayload:
+      type: object
+      properties:
+        currentStep: { type: integer, minimum: 1, maximum: 9 }
+        database:
+          type: object
+          properties:
+            adapter: { type: string, enum: [memory, mongo, mysql] }
+            mongoDb: { type: string }
+            mongoUri: { type: string, writeOnly: true }
+            hasUri: { type: boolean }
+            uriMasked: { type: string }
+            mysqlHost: { type: string }
+            mysqlPort: { type: integer }
+            mysqlDatabase: { type: string }
+            mysqlUser: { type: string }
+            mysqlPassword: { type: string, writeOnly: true }
+            mysqlHasPassword: { type: boolean }
+        admin:
+          type: object
+          properties:
+            fullName: { type: string }
+            email: { type: string, format: email }
+            password: { type: string, writeOnly: true }
+        company:
+          type: object
+          properties:
+            name: { type: string }
+            slug: { type: string }
+            logoDataUrl: { type: string }
+            defaultTimezone: { type: string }
+            defaultLanguage: { type: string, enum: [en, ar] }
+            weekendDays:
+              type: array
+              items: { type: string }
+            retentionDays: { type: integer }
+        enabledModules:
+          type: array
+          items: { type: string }
+        workSites:
+          type: array
+          items: { type: object }
+        departments:
+          type: array
+          items: { type: string }
+        defaultShift: { $ref: "#/components/schemas/ShiftConfig" }
+        signInPolicy: { $ref: "#/components/schemas/SignInPolicy" }
+        email: { $ref: "#/components/schemas/EmailSettings" }
+        seedSampleWorkspace: { type: boolean }
+    Company:
+      type: object
+      required: [id, name, slug, defaultTimezone, weekendDays, retentionDays, enabledModules, createdAtUtc]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        slug:
+          type: string
+        logoDataUrl:
+          type: string
+        defaultTimezone:
+          type: string
+          example: Asia/Riyadh
+        defaultLanguage:
+          type: string
+          enum: [en, ar]
+        weekendDays:
+          type: array
+          items:
+            type: string
+            enum: [SUN, MON, TUE, WED, THU, FRI, SAT]
+        retentionDays:
+          type: integer
+          minimum: 30
+        enabledModules:
+          type: array
+          items:
+            type: string
+        departments:
+          type: array
+          items: { type: string }
+        defaultShift: { $ref: "#/components/schemas/ShiftConfig" }
+        signInPolicy: { $ref: "#/components/schemas/SignInPolicy" }
+        emailSettings: { $ref: "#/components/schemas/EmailSettings" }
+        createdAtUtc:
+          type: string
+          format: date-time
+    WorkSite:
+      type: object
+      required: [id, companyId, name, siteType, timezone, latitude, longitude, radiusMeters, verificationMode, active]
+      properties:
+        id:
+          type: string
+          format: uuid
+        companyId:
+          type: string
+          format: uuid
+        name:
+          type: string
+        siteType:
+          type: string
+          enum: [office, remote_area]
+        timezone:
+          type: string
+          example: Asia/Riyadh
+        latitude:
+          type: number
+          format: double
+        longitude:
+          type: number
+          format: double
+        radiusMeters:
+          type: integer
+        verificationMode:
+          type: string
+          enum: [geofence, remote_reason, supervisor_approval]
+        shiftStartLocal:
+          type: string
+          example: "08:30"
+        shiftEndLocal:
+          type: string
+          example: "17:00"
+        active:
+          type: boolean
+    Employee:
+      type: object
+      required: [id, companyId, fullName, email, role, department, workSiteId, nationalIdMasked, mobileMasked, consentRecordedAtUtc, consentVersion, retentionUntilUtc, active]
+      properties:
+        id:
+          type: string
+          format: uuid
+        companyId:
+          type: string
+          format: uuid
+        fullName:
+          type: string
+        email:
+          type: string
+          format: email
+        role:
+          type: string
+          enum: [SuperAdmin, CompanyAdmin, HR, Manager, Employee]
+        department:
+          type: string
+        workSiteId:
+          type: string
+          format: uuid
+        nationalIdMasked:
+          type: string
+        mobileMasked:
+          type: string
+        consentRecordedAtUtc:
+          type: string
+          format: date-time
+        consentVersion:
+          type: string
+        retentionUntilUtc:
+          type: string
+          format: date-time
+        active:
+          type: boolean
+    AttendanceRecord:
+      type: object
+      required: [id, companyId, employeeId, employeeName, workSiteId, workSiteName, siteTimezone, checkInUtc, mode, status, approvalStatus]
+      properties:
+        id:
+          type: string
+          format: uuid
+        companyId:
+          type: string
+          format: uuid
+        employeeId:
+          type: string
+          format: uuid
+        employeeName:
+          type: string
+        workSiteId:
+          type: string
+          format: uuid
+        workSiteName:
+          type: string
+        siteTimezone:
+          type: string
+        checkInUtc:
+          type: string
+          format: date-time
+        checkOutUtc:
+          type: string
+          format: date-time
+          nullable: true
+        mode:
+          type: string
+          enum: [office_geofence, remote_no_biometric]
+        status:
+          type: string
+          enum: [on_time, late, weekend_work, checked_out]
+        approvalStatus:
+          type: string
+          enum: [auto_verified, pending_review, approved, rejected]
+        distanceMeters:
+          type: number
+          nullable: true
+        remoteNote:
+          type: string
+        workedMinutes:
+          type: integer
+    AuditLogEntry:
+      type: object
+      required: [id, companyId, actorUserId, actorRole, action, targetType, targetId, occurredAtUtc]
+      properties:
+        id:
+          type: string
+          format: uuid
+        companyId:
+          type: string
+          format: uuid
+        actorUserId:
+          type: string
+        actorRole:
+          type: string
+        action:
+          type: string
+        targetType:
+          type: string
+        targetId:
+          type: string
+        summary:
+          type: string
+        before:
+          type: object
+          additionalProperties: true
+        after:
+          type: object
+          additionalProperties: true
+        reason:
+          type: string
+        occurredAtUtc:
+          type: string
+          format: date-time
+paths:
+  /health:
+    get:
+      summary: Liveness health check
+      responses:
+        "200":
+          description: Healthy
+  /ready:
+    get:
+      summary: Readiness check including database connectivity
+      responses:
+        "200":
+          description: Ready
+        "503":
+          description: Not ready
+  /hello:
+    get:
+      summary: List sample hello module greetings for active company (404 when module is disabled)
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Hello module greetings
+        "404":
+          description: Module disabled for company
+  /hello/ping:
+    post:
+      summary: Record a hello sample ping and emit hello.pinged event (404 when module is disabled)
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      responses:
+        "201":
+          description: Greeting created
+        "404":
+          description: Module disabled for company
+  /setup/status:
+    get:
+      tags: [Setup]
+      summary: Check first-run setup status, lock state, and masked DB adapter status
+      responses:
+        "200":
+          description: Setup status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SetupStatus"
+  /setup/verify-token:
+    post:
+      tags: [Setup]
+      summary: Verify one-time server console setup token
+      security:
+        - SetupTokenHeader: []
+      responses:
+        "200":
+          description: Token verified
+        "403":
+          description: Invalid setup token
+        "409":
+          description: Setup locked
+  /setup/draft:
+    get:
+      tags: [Setup]
+      summary: Resume first-run wizard draft (connection secrets redacted)
+      security:
+        - SetupTokenHeader: []
+      responses:
+        "200":
+          description: Saved wizard draft
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WizardDraftPayload"
+    put:
+      tags: [Setup]
+      summary: Save resumable first-run wizard draft and encrypt secrets on server
+      security:
+        - SetupTokenHeader: []
+      responses:
+        "200":
+          description: Sanitized saved draft
+  /setup/test-db:
+    post:
+      tags: [Setup]
+      summary: Test database adapter connectivity
+      security:
+        - SetupTokenHeader: []
+      responses:
+        "200":
+          description: Database connectivity test result
+  /setup/test-email:
+    post:
+      tags: [Setup]
+      summary: Test SSRF-validated SMTP endpoint reachability
+      security:
+        - SetupTokenHeader: []
+      responses:
+        "200":
+          description: Email connectivity test result
+  /setup/apply:
+    post:
+      tags: [Setup]
+      summary: Apply 9-step first-run wizard idempotently, lock setup, and sign in SuperAdmin
+      security:
+        - SetupTokenHeader: []
+      responses:
+        "201":
+          description: Workspace initialized and setup permanently locked
+        "409":
+          description: Setup already locked
+  /onboarding/draft:
+    get:
+      tags: [Setup]
+      summary: Load SuperAdmin add-company wizard draft
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Company onboarding draft
+    put:
+      tags: [Setup]
+      summary: Save SuperAdmin add-company wizard draft
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      responses:
+        "200":
+          description: Saved draft
+  /onboarding/test-email:
+    post:
+      tags: [Setup]
+      summary: Test SMTP settings during company onboarding
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      responses:
+        "200":
+          description: Email test result
+  /onboarding/apply:
+    post:
+      tags: [Setup]
+      summary: Idempotently create or update a company workspace via wizard (SuperAdmin only)
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      responses:
+        "201":
+          description: Company onboarded
+  /system/database:
+    get:
+      tags: [Setup]
+      summary: Inspect active database adapter and masked MongoDB / MySQL settings (SuperAdmin only)
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Active database adapter and masked config
+  /system/database/test:
+    post:
+      tags: [Setup]
+      summary: Test MongoDB, MySQL, or In-Memory database connectivity (SuperAdmin only)
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      responses:
+        "200":
+          description: Database connectivity test result
+  /system/database/apply:
+    post:
+      tags: [Setup]
+      summary: Encrypt credentials and live-switch active database engine between MongoDB, MySQL, and In-Memory (SuperAdmin only)
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      responses:
+        "200":
+          description: Active database switched
+        "400":
+          description: Invalid config or connection failed
+  /auth/bootstrap-status:
+    get:
+      tags: [Auth]
+      summary: Check whether initial SuperAdmin setup is required
+      responses:
+        "200":
+          description: Bootstrap status
+  /auth/bootstrap:
+    post:
+      tags: [Auth]
+      summary: Claim first-run SuperAdmin account and optionally seed sample multi-tenant workspace
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password, fullName]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string, minLength: 10 }
+                fullName: { type: string }
+                seedSampleWorkspace: { type: boolean }
+      responses:
+        "201":
+          description: Bootstrapped and signed in
+  /auth/csrf:
+    get:
+      tags: [Auth]
+      summary: Issue CSRF token for state-changing cookie requests
+      responses:
+        "200":
+          description: CSRF token
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Sign in with email and password
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+      responses:
+        "200":
+          description: Authenticated session with access token and HttpOnly refresh cookie
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Rotate refresh token cookie and issue a fresh short-lived access token
+      security:
+        - CsrfHeader: []
+      responses:
+        "200":
+          description: New access token
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: Revoke refresh token family and clear cookie
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      responses:
+        "204":
+          description: Signed out
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: Get current authenticated principal and accessible menu entries
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Current user profile and permissions
+  /companies:
+    get:
+      tags: [Companies]
+      summary: List companies accessible to current user
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Companies list
+    post:
+      tags: [Companies]
+      summary: Create a new tenant company (SuperAdmin only)
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      responses:
+        "201":
+          description: Created company
+  /companies/{companyId}/settings:
+    patch:
+      tags: [Companies]
+      summary: Update company timezone, language, weekend days, retention days, shift, sign-in policy, or enabled modules
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      parameters:
+        - name: companyId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Updated company
+  /companies/{companyId}/template:
+    get:
+      tags: [Companies]
+      summary: Export company configuration as reusable JSON template (excludes secrets)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: companyId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Exported template
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompanyTemplate"
+  /companies/{companyId}/template/import:
+    post:
+      tags: [Companies]
+      summary: Import company configuration template into target tenant company
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      parameters:
+        - name: companyId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Template applied
+  /modules:
+    get:
+      tags: [Modules]
+      summary: List registered platform modules and company enablement state
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Registered modules
+  /worksites:
+    get:
+      tags: [WorkSites]
+      summary: List work sites for active company
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Work sites list
+    post:
+      tags: [WorkSites]
+      summary: Create an office or remote-area work site
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      responses:
+        "201":
+          description: Created work site
+  /employees:
+    get:
+      tags: [Employees]
+      summary: List or search employees (keyed HMAC hash search for nationalId or mobile)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: q
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Employees list
+    post:
+      tags: [Employees]
+      summary: Create employee with encrypted PII and explicit consent record
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      responses:
+        "201":
+          description: Created employee
+  /attendance:
+    get:
+      tags: [Attendance]
+      summary: List attendance records for active company
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Attendance list
+  /attendance/check-in:
+    post:
+      tags: [Attendance]
+      summary: Record check-in (office geofence or remote-area without biometric hardware)
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      responses:
+        "201":
+          description: Check-in recorded
+  /attendance/check-out:
+    post:
+      tags: [Attendance]
+      summary: Record check-out for active open attendance session
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      responses:
+        "200":
+          description: Check-out recorded
+  /attendance/{recordId}/review:
+    post:
+      tags: [Attendance]
+      summary: Approve or reject a remote-area attendance entry
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      parameters:
+        - name: recordId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Updated attendance record
+  /audit:
+    get:
+      tags: [Audit]
+      summary: List redacted audit log entries for active company with cursor pagination
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: cursor
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: action
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Paginated audit log entries
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, hasMore]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AuditLogEntry"
+                  nextCursor:
+                    type: string
+                  hasMore:
+                    type: boolean

@@ -1,0 +1,65 @@
+services:
+  mongo:
+    image: mongo:7.0
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "mongosh",
+          "--quiet",
+          "--eval",
+          "try { rs.status().ok } catch (e) { rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'mongo:27017' }] }).ok }"
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: api
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      PORT: "8080"
+      APP_ENV: "development"
+      APP_URL: "http://localhost:3000"
+      DEFAULT_TIMEZONE: "Asia/Riyadh"
+      MONGODB_URI: "mongodb://mongo:27017/?replicaSet=rs0"
+      MONGODB_DB: "smart_attendance"
+      JWT_SECRET: "${JWT_SECRET:-dev-change-me-32-bytes-minimum-key}"
+      DATA_ENCRYPTION_KEY: "${DATA_ENCRYPTION_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}"
+      SEARCH_HASH_KEY: "${SEARCH_HASH_KEY:-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210}"
+      CSRF_SECRET: "${CSRF_SECRET:-dev-csrf-secret-key-change-in-prod}"
+      COOKIE_SECURE: "false"
+    depends_on:
+      mongo:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/api/v1/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: web
+    restart: unless-stopped
+    ports:
+      - "3000:80"
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  mongo_data:
