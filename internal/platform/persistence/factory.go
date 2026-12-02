@@ -21,9 +21,21 @@ import (
 	empMem "smart-attendance/internal/modules/employees/adapters/memory"
 	empMongo "smart-attendance/internal/modules/employees/adapters/mongo"
 	empRepo "smart-attendance/internal/modules/employees/repository"
+	gfMem "smart-attendance/internal/modules/geofence/adapters/memory"
+	gfMongo "smart-attendance/internal/modules/geofence/adapters/mongo"
+	gfRepo "smart-attendance/internal/modules/geofence/repository"
 	helloMem "smart-attendance/internal/modules/hello/adapters/memory"
 	helloMongo "smart-attendance/internal/modules/hello/adapters/mongo"
 	helloRepo "smart-attendance/internal/modules/hello/repository"
+	invMem "smart-attendance/internal/modules/invitations/adapters/memory"
+	invMongo "smart-attendance/internal/modules/invitations/adapters/mongo"
+	invRepo "smart-attendance/internal/modules/invitations/repository"
+	monMem "smart-attendance/internal/modules/monitoring/adapters/memory"
+	monMongo "smart-attendance/internal/modules/monitoring/adapters/mongo"
+	monRepo "smart-attendance/internal/modules/monitoring/repository"
+	schMem "smart-attendance/internal/modules/scheduling/adapters/memory"
+	schMongo "smart-attendance/internal/modules/scheduling/adapters/mongo"
+	schRepo "smart-attendance/internal/modules/scheduling/repository"
 	setupMem "smart-attendance/internal/modules/setup/adapters/memory"
 	setupMongo "smart-attendance/internal/modules/setup/adapters/mongo"
 	setupRepo "smart-attendance/internal/modules/setup/repository"
@@ -39,21 +51,30 @@ type StoreSet struct {
 	MigrationStore migrations.Store
 	Companies      compRepo.CompanyRepository
 	Users          authRepo.UserRepository
-	RefreshTokens  authRepo.RefreshTokenRepository
+	Sessions       authRepo.SessionRepository
+	Lockouts       authRepo.LockoutRepository
 	WorkSites      wsRepo.WorkSiteRepository
 	Employees      empRepo.EmployeeRepository
+	Invitations    invRepo.InvitationRepository
+	Scheduling     schRepo.SchedulingRepository
 	Attendance     attRepo.AttendanceRepository
+	Geofence       gfRepo.GeofenceRepository
+	Monitoring     monRepo.MonitoringRepository
 	Audit          auRepo.AuditRepository
 	Hello          helloRepo.HelloRepository
 	WizardDrafts   setupRepo.DraftRepository
 
-	CompanyIdx    func(context.Context) error
-	AuthIdx       func(context.Context) error
-	WorkSiteIdx   func(context.Context) error
-	EmployeeIdx   func(context.Context) error
-	AttendanceIdx func(context.Context) error
-	AuditIdx      func(context.Context) error
-	HelloIdx      func(context.Context) error
+	CompanyIdx     func(context.Context) error
+	AuthIdx        func(context.Context) error
+	WorkSiteIdx    func(context.Context) error
+	EmployeeIdx    func(context.Context) error
+	InvitationsIdx func(context.Context) error
+	SchedulingIdx  func(context.Context) error
+	AttendanceIdx  func(context.Context) error
+	GeofenceIdx    func(context.Context) error
+	MonitoringIdx  func(context.Context) error
+	AuditIdx       func(context.Context) error
+	HelloIdx       func(context.Context) error
 }
 
 // NewStoreSet switches persistence adapters via a single config value ("memory" or "mongo").
@@ -66,10 +87,15 @@ func NewStoreSet(ctx context.Context, adapter string, client *mongo.Client, db *
 			MigrationStore: migrations.NewMemoryStore(),
 			Companies:      compMem.NewCompanyRepo(),
 			Users:          am,
-			RefreshTokens:  am,
+			Sessions:       am,
+			Lockouts:       am,
 			WorkSites:      wsMem.NewWorkSiteRepo(),
 			Employees:      empMem.NewEmployeeRepo(),
+			Invitations:    invMem.NewInvitationRepo(),
+			Scheduling:     schMem.NewSchedulingRepo(),
 			Attendance:     attMem.NewAttendanceRepo(),
+			Geofence:       gfMem.NewGeofenceRepo(),
+			Monitoring:     monMem.NewMonitoringRepo(),
 			Audit:          auMem.NewAuditRepo(),
 			Hello:          helloMem.NewHelloRepo(),
 			WizardDrafts:   setupMem.NewDraftRepo(),
@@ -86,7 +112,11 @@ func NewStoreSet(ctx context.Context, adapter string, client *mongo.Client, db *
 		am := authMongo.NewAuthRepo(db)
 		wm := wsMongo.NewWorkSiteRepo(db)
 		em := empMongo.NewEmployeeRepo(db)
+		im := invMongo.NewInvitationRepo(db)
+		shm := schMongo.NewSchedulingRepo(db)
 		atm := attMongo.NewAttendanceRepo(db)
+		gm := gfMongo.NewGeofenceRepo(db)
+		mm := monMongo.NewMonitoringRepo(db)
 		aum := auMongo.NewAuditRepo(db)
 		hm := helloMongo.NewHelloRepo(db)
 		sm := setupMongo.NewDraftRepo(db)
@@ -95,10 +125,15 @@ func NewStoreSet(ctx context.Context, adapter string, client *mongo.Client, db *
 			MigrationStore: migStore,
 			Companies:      cm,
 			Users:          am,
-			RefreshTokens:  am,
+			Sessions:       am,
+			Lockouts:       am,
 			WorkSites:      wm,
 			Employees:      em,
+			Invitations:    im,
+			Scheduling:     shm,
 			Attendance:     atm,
+			Geofence:       gm,
+			Monitoring:     mm,
 			Audit:          aum,
 			Hello:          hm,
 			WizardDrafts:   sm,
@@ -106,7 +141,11 @@ func NewStoreSet(ctx context.Context, adapter string, client *mongo.Client, db *
 			AuthIdx:        am.EnsureIndexes,
 			WorkSiteIdx:    wm.EnsureIndexes,
 			EmployeeIdx:    em.EnsureIndexes,
+			InvitationsIdx: im.EnsureIndexes,
+			SchedulingIdx:  shm.EnsureIndexes,
 			AttendanceIdx:  atm.EnsureIndexes,
+			GeofenceIdx:    gm.EnsureIndexes,
+			MonitoringIdx:  mm.EnsureIndexes,
 			AuditIdx:       aum.EnsureIndexes,
 			HelloIdx:       hm.EnsureIndexes,
 		}, nil

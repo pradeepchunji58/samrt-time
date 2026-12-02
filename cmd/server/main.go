@@ -46,19 +46,19 @@ func main() {
 	}
 
 	application, err := app.Build(ctx, app.Config{
-		DBAdapter:         cfg.DBAdapter,
-		JWTSecret:         cfg.JWTSecret,
-		DataEncryptionKey: cfg.DataEncryptionKey,
-		SearchHashKey:     cfg.SearchHashKey,
-		CookieSecure:      cfg.CookieSecure,
-		StaticDir:         cfg.StaticDir,
-		AccessTokenTTL:    cfg.AccessTokenTTL,
-		RefreshTokenTTL:   cfg.RefreshTokenTTL,
-		MongoClient:       mongoClient,
-		MongoDB:           mongoDB,
-		SetupToken:        cfg.SetupToken,
-		ServerConfigFile:  cfg.ServerConfigFile,
-		EnableSetupWizard: cfg.EnableSetupWizard,
+		DBAdapter:          cfg.DBAdapter,
+		DataEncryptionKey:  cfg.DataEncryptionKey,
+		SearchHashKey:      cfg.SearchHashKey,
+		CookieSecure:       cfg.CookieSecure,
+		StaticDir:          cfg.StaticDir,
+		FileStorageDir:     cfg.FileStorageDir,
+		SessionIdleTTL:     cfg.SessionIdleTTL,
+		SessionAbsoluteTTL: cfg.SessionAbsoluteTTL,
+		MongoClient:        mongoClient,
+		MongoDB:            mongoDB,
+		SetupToken:         cfg.SetupToken,
+		ServerConfigFile:   cfg.ServerConfigFile,
+		EnableSetupWizard:  cfg.EnableSetupWizard,
 	}, logger)
 	if err != nil {
 		logger.Error("app_build_failed", slog.String("error", err.Error()))

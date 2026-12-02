@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { api } from '../api/client';
+import { CompanyLogo } from '../components/CompanyLogo';
 import { OnboardingWizard } from '../components/OnboardingWizard';
 import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
@@ -17,13 +18,42 @@ interface Props {
 }
 
 const ALL_WEEKDAYS = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
+const ALLOWED_LOGO_TYPES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp']);
+const MAX_LOGO_BYTES = 2 * 1024 * 1024;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const PHONE_RE = /^[+\d\s()-]{5,32}$/;
+
+const DEFAULT_ONBOARDING_SECTIONS = {
+  photo: true,
+  namesEnAr: true,
+  personalDetails: true,
+  emergencyContact: true,
+  jobDetails: true,
+  idDocument: true,
+  customFields: true,
+};
 
 export function CompanySettingsPage({ lang, user, company, modules, onUpdated }: Props) {
   const t = translations[lang];
+
+  // Profile fields
+  const [name, setName] = useState(company.name);
+  const [nameAr, setNameAr] = useState(company.nameAr || '');
+  const [registrationNumber, setRegistrationNumber] = useState(company.registrationNumber || '');
+  const [address, setAddress] = useState(company.address || '');
+  const [contactEmail, setContactEmail] = useState(company.contactEmail || '');
+  const [contactPhone, setContactPhone] = useState(company.contactPhone || '');
+
+  // Configuration fields
   const [defaultTimezone, setDefaultTimezone] = useState(company.defaultTimezone);
   const [defaultLanguage, setDefaultLanguage] = useState<'en' | 'ar'>(company.defaultLanguage || 'en');
   const [weekendDays, setWeekendDays] = useState<string[]>(company.weekendDays);
   const [retentionDays, setRetentionDays] = useState(String(company.retentionDays));
+  const [locationRetentionDays, setLocationRetentionDays] = useState(String(company.locationRetentionDays ?? 30));
+  const [employeeIdFormat, setEmployeeIdFormat] = useState(company.onboardingConfig?.employeeIdFormat || 'EMP-{SEQ4}');
+  const [onboardingSections, setOnboardingSections] = useState(
+    company.onboardingConfig?.sections ?? DEFAULT_ONBOARDING_SECTIONS,
+  );
   const [enabledModules, setEnabledModules] = useState<string[]>(company.enabledModules);
   const [shiftStart, setShiftStart] = useState(company.defaultShift?.startLocal || '08:30');
   const [shiftEnd, setShiftEnd] = useState(company.defaultShift?.endLocal || '17:00');
@@ -32,6 +62,10 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
   const [allowEmployeeId, setAllowEmployeeId] = useState(company.signInPolicy?.allowEmployeeId ?? true);
   const [minPwdLen, setMinPwdLen] = useState(String(company.signInPolicy?.minPasswordLength ?? 10));
 
+  // Logo upload & feedback state
+  const [logoUploading, setLogoUploading] = useState(false);
+  const [logoPreviewUrl, setLogoPreviewUrl] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -52,6 +86,30 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
   const [dbTestResult, setDbTestResult] = useState<TestResult | null>(null);
 
   const importRef = useRef<HTMLInputElement | null>(null);
+  const logoInputRef = useRef<HTMLInputElement | null>(null);
+
+  function syncFormFromCompany(c: Company) {
+    setName(c.name);
+    setNameAr(c.nameAr || '');
+    setRegistrationNumber(c.registrationNumber || '');
+    setAddress(c.address || '');
+    setContactEmail(c.contactEmail || '');
+    setContactPhone(c.contactPhone || '');
+    setDefaultTimezone(c.defaultTimezone);
+    setDefaultLanguage(c.defaultLanguage || 'en');
+    setWeekendDays(c.weekendDays);
+    setRetentionDays(String(c.retentionDays));
+    setLocationRetentionDays(String(c.locationRetentionDays ?? 30));
+    setEmployeeIdFormat(c.onboardingConfig?.employeeIdFormat || 'EMP-{SEQ4}');
+    setOnboardingSections(c.onboardingConfig?.sections ?? DEFAULT_ONBOARDING_SECTIONS);
+    setEnabledModules(c.enabledModules);
+    setShiftStart(c.defaultShift?.startLocal || '08:30');
+    setShiftEnd(c.defaultShift?.endLocal || '17:00');
+    setGraceMinutes(String(c.defaultShift?.graceMinutes ?? 10));
+    setAllowEmail(c.signInPolicy?.allowEmail ?? true);
+    setAllowEmployeeId(c.signInPolicy?.allowEmployeeId ?? true);
+    setMinPwdLen(String(c.signInPolicy?.minPasswordLength ?? 10));
+  }
 
   useEffect(() => {
     if (user.role !== 'SuperAdmin') return;
@@ -70,18 +128,16 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
   }, [user.role]);
 
   useEffect(() => {
-    setDefaultTimezone(company.defaultTimezone);
-    setDefaultLanguage(company.defaultLanguage || 'en');
-    setWeekendDays(company.weekendDays);
-    setRetentionDays(String(company.retentionDays));
-    setEnabledModules(company.enabledModules);
-    setShiftStart(company.defaultShift?.startLocal || '08:30');
-    setShiftEnd(company.defaultShift?.endLocal || '17:00');
-    setGraceMinutes(String(company.defaultShift?.graceMinutes ?? 10));
-    setAllowEmail(company.signInPolicy?.allowEmail ?? true);
-    setAllowEmployeeId(company.signInPolicy?.allowEmployeeId ?? true);
-    setMinPwdLen(String(company.signInPolicy?.minPasswordLength ?? 10));
+    syncFormFromCompany(company);
   }, [company]);
+
+  useEffect(() => {
+    return () => {
+      if (logoPreviewUrl && logoPreviewUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(logoPreviewUrl);
+      }
+    };
+  }, [logoPreviewUrl]);
 
   function toggleWeekday(day: string) {
     setWeekendDays((prev) => (prev.includes(day) ? prev.filter((d) => d !== day) : [...prev, day]));
@@ -92,17 +148,116 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
     setEnabledModules((prev) => (prev.includes(modId) ? prev.filter((m) => m !== modId) : [...prev, modId]));
   }
 
+  function validateForm(): Record<string, string> {
+    const errs: Record<string, string> = {};
+    const cleanName = name.trim();
+    if (cleanName.length < 2 || cleanName.length > 120) {
+      errs.name = 'Company English name must be 2 to 120 characters.';
+    }
+    if (nameAr.trim().length > 120) {
+      errs.nameAr = 'Company Arabic name must be 120 characters or fewer.';
+    }
+    if (registrationNumber.trim().length > 80) {
+      errs.registrationNumber = 'Registration number must be 80 characters or fewer.';
+    }
+    if (address.trim().length > 300) {
+      errs.address = 'Address must be 300 characters or fewer.';
+    }
+    const cleanEmail = contactEmail.trim();
+    if (cleanEmail && !EMAIL_RE.test(cleanEmail)) {
+      errs.contactEmail = 'Please enter a valid contact email address.';
+    }
+    const cleanPhone = contactPhone.trim();
+    if (cleanPhone && (!PHONE_RE.test(cleanPhone) || cleanPhone.replace(/\D/g, '').length < 5)) {
+      errs.contactPhone = 'Contact phone must contain 5 to 32 valid phone characters.';
+    }
+    const retNum = Number(retentionDays);
+    if (!Number.isFinite(retNum) || retNum < 30 || retNum > 36500) {
+      errs.retentionDays = 'Data retention must be between 30 and 36,500 days.';
+    }
+    return errs;
+  }
+
+  async function handleLogoSelected(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setError(null);
+    setNotice(null);
+
+    if (file.type && !ALLOWED_LOGO_TYPES.has(file.type.toLowerCase())) {
+      setError('Unsupported file type. Allowed formats: PNG, JPG, or WebP.');
+      return;
+    }
+    if (file.size === 0 || file.size > MAX_LOGO_BYTES) {
+      setError('Logo file size must not exceed 2 MB.');
+      return;
+    }
+
+    const preview = URL.createObjectURL(file);
+    setLogoPreviewUrl(preview);
+    setLogoUploading(true);
+    try {
+      await api.uploadCompanyLogo(company.id, file);
+      setNotice(t.logoUpdated);
+      setLogoPreviewUrl(null);
+      onUpdated();
+    } catch (err) {
+      setLogoPreviewUrl(null);
+      setError(err instanceof Error ? err.message : 'Failed to upload company logo');
+    } finally {
+      setLogoUploading(false);
+    }
+  }
+
+  async function handleRemoveLogo() {
+    setError(null);
+    setNotice(null);
+    setLogoUploading(true);
+    try {
+      await api.removeCompanyLogo(company.id);
+      setLogoPreviewUrl(null);
+      setNotice(t.logoRemoved);
+      onUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to remove company logo');
+    } finally {
+      setLogoUploading(false);
+    }
+  }
+
+  function handleCancel() {
+    syncFormFromCompany(company);
+    setFieldErrors({});
+    setError(null);
+    setNotice(null);
+  }
+
   async function handleSave(e: FormEvent) {
     e.preventDefault();
     setError(null);
     setNotice(null);
+    const errs = validateForm();
+    setFieldErrors(errs);
+    if (Object.keys(errs).length > 0) {
+      setError('Please fix the highlighted fields before saving.');
+      return;
+    }
+
     setSaving(true);
     try {
       await api.updateCompanySettings(company.id, {
+        name: name.trim(),
+        nameAr: nameAr.trim(),
+        registrationNumber: registrationNumber.trim(),
+        address: address.trim(),
+        contactEmail: contactEmail.trim(),
+        contactPhone: contactPhone.trim(),
         defaultTimezone,
         defaultLanguage,
         weekendDays,
         retentionDays: Number(retentionDays),
+        locationRetentionDays: Math.max(1, Number(locationRetentionDays) || 30),
         enabledModules,
         defaultShift: {
           startLocal: shiftStart,
@@ -116,10 +271,17 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
           minPasswordLength: Math.max(8, Number(minPwdLen) || 10),
           ssoStatus: 'coming_soon',
         },
+        onboardingConfig: {
+          employeeIdFormat: employeeIdFormat.trim() || 'EMP-{SEQ4}',
+          sections: onboardingSections,
+          customFieldDefinitions: company.onboardingConfig?.customFieldDefinitions || [],
+        },
       });
+      setFieldErrors({});
+      setNotice(t.profileSaved);
       onUpdated();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save settings');
+      setError(err instanceof Error ? err.message : 'Failed to save company profile');
     } finally {
       setSaving(false);
     }
@@ -204,7 +366,7 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
       setMongoUri('');
       setMysqlPassword('');
       setDbTestResult({ ok: true, message: res.message || `Active database switched to ${res.activeAdapter}` });
-      onUpdated();
+      onUpdated(res.activeCompanyId);
     } catch (err) {
       setDbTestResult({ ok: false, message: err instanceof Error ? err.message : 'Database switch failed' });
     } finally {
@@ -229,9 +391,11 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
     );
   }
 
+  const hasLogo = Boolean(logoPreviewUrl || company.logoUrl || company.logoDataUrl);
+
   return (
     <Card
-      title={`${t.companySettings} · ${company.name}`}
+      title={`${t.companyProfileTitle} · ${company.name}`}
       action={
         <div className={styles.actionRow}>
           <input
@@ -255,9 +419,119 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
         </div>
       }
     >
-      <form className={styles.modalForm} onSubmit={handleSave}>
+      <form className={styles.modalForm} onSubmit={handleSave} noValidate>
         {error && <div className={styles.errorBox}>{error}</div>}
         {notice && <div className={styles.successBox}>{notice}</div>}
+
+        <div className={styles.logoSection}>
+          <CompanyLogo company={company} previewSrc={logoPreviewUrl} size="lg" />
+          <div className={styles.logoActions}>
+            <div className={styles.sectionHeading} style={{ marginBottom: 0 }}>
+              {t.companyName} · Logo
+            </div>
+            <div className={styles.moduleMeta}>{t.logoHint}</div>
+            <div className={styles.actionRow}>
+              <input
+                ref={logoInputRef}
+                id="comp-logo-input"
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                className={styles.hiddenInput}
+                onChange={handleLogoSelected}
+              />
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                disabled={logoUploading}
+                onClick={() => logoInputRef.current?.click()}
+              >
+                {hasLogo ? t.replaceLogo : t.uploadLogo}
+              </Button>
+              {hasLogo && (
+                <Button
+                  type="button"
+                  variant="danger"
+                  size="sm"
+                  disabled={logoUploading}
+                  onClick={() => void handleRemoveLogo()}
+                >
+                  {t.removeLogo}
+                </Button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className={styles.twoCol}>
+          <div>
+            <TextField
+              id="comp-name-en"
+              label={t.companyNameEn}
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              required
+            />
+            {fieldErrors.name && <div className={styles.fieldError}>{fieldErrors.name}</div>}
+          </div>
+          <div>
+            <TextField
+              id="comp-name-ar"
+              label={t.companyNameAr}
+              value={nameAr}
+              onChange={(e) => setNameAr(e.target.value)}
+              dir="rtl"
+            />
+            {fieldErrors.nameAr && <div className={styles.fieldError}>{fieldErrors.nameAr}</div>}
+          </div>
+        </div>
+
+        <div className={styles.twoCol}>
+          <div>
+            <TextField
+              id="comp-reg-no"
+              label={t.registrationNumber}
+              value={registrationNumber}
+              onChange={(e) => setRegistrationNumber(e.target.value)}
+              placeholder="CR-1010456789"
+            />
+            {fieldErrors.registrationNumber && <div className={styles.fieldError}>{fieldErrors.registrationNumber}</div>}
+          </div>
+          <div>
+            <TextField
+              id="comp-address"
+              label={t.companyAddress}
+              value={address}
+              onChange={(e) => setAddress(e.target.value)}
+              placeholder="King Fahd Rd, Riyadh, Saudi Arabia"
+            />
+            {fieldErrors.address && <div className={styles.fieldError}>{fieldErrors.address}</div>}
+          </div>
+        </div>
+
+        <div className={styles.twoCol}>
+          <div>
+            <TextField
+              id="comp-contact-email"
+              type="email"
+              label={t.contactEmail}
+              value={contactEmail}
+              onChange={(e) => setContactEmail(e.target.value)}
+              placeholder="hr@company.sa"
+            />
+            {fieldErrors.contactEmail && <div className={styles.fieldError}>{fieldErrors.contactEmail}</div>}
+          </div>
+          <div>
+            <TextField
+              id="comp-contact-phone"
+              label={t.contactPhone}
+              value={contactPhone}
+              onChange={(e) => setContactPhone(e.target.value)}
+              placeholder="+966 11 400 0000"
+            />
+            {fieldErrors.contactPhone && <div className={styles.fieldError}>{fieldErrors.contactPhone}</div>}
+          </div>
+        </div>
 
         <div className={styles.twoCol}>
           <SelectField
@@ -285,15 +559,18 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
         </div>
 
         <div className={styles.twoCol}>
-          <TextField
-            id="comp-ret"
-            type="number"
-            min={30}
-            label={t.retentionDays}
-            value={retentionDays}
-            onChange={(e) => setRetentionDays(e.target.value)}
-            required
-          />
+          <div>
+            <TextField
+              id="comp-ret"
+              type="number"
+              min={30}
+              label={t.retentionDays}
+              value={retentionDays}
+              onChange={(e) => setRetentionDays(e.target.value)}
+              required
+            />
+            {fieldErrors.retentionDays && <div className={styles.fieldError}>{fieldErrors.retentionDays}</div>}
+          </div>
           <TextField
             id="comp-grace"
             type="number"
@@ -342,7 +619,53 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
               value={minPwdLen}
               onChange={(e) => setMinPwdLen(e.target.value)}
             />
-            <div className={styles.policyMetaEnd}>{t.ssoComingSoon}</div>
+          </div>
+        </div>
+
+        <div>
+          <p className={styles.sectionHeading}>Onboarding & Location Retention</p>
+          <div className={styles.twoCol}>
+            <TextField
+              id="comp-emp-id-fmt"
+              label="Employee ID Format (e.g. EMP-{SEQ4})"
+              value={employeeIdFormat}
+              onChange={(e) => setEmployeeIdFormat(e.target.value)}
+            />
+            <TextField
+              id="comp-loc-ret"
+              type="number"
+              min={1}
+              label="GPS Coordinate Retention (Days)"
+              value={locationRetentionDays}
+              onChange={(e) => setLocationRetentionDays(e.target.value)}
+            />
+          </div>
+          <div className={styles.dayGrid} style={{ marginTop: 10 }}>
+            {(
+              [
+                ['photo', 'Camera/Upload Photo'],
+                ['namesEnAr', 'English & Arabic Names'],
+                ['personalDetails', 'Personal Details'],
+                ['emergencyContact', 'Emergency Contact'],
+                ['jobDetails', 'Job Details'],
+                ['idDocument', 'ID Document Upload'],
+                ['customFields', 'Custom Fields'],
+              ] as const
+            ).map(([key, label]) => (
+              <label key={key} className={styles.dayChip}>
+                <input
+                  type="checkbox"
+                  checked={onboardingSections[key]}
+                  onChange={(e) =>
+                    setOnboardingSections((prev) => ({
+                      ...prev,
+                      [key]: e.target.checked,
+                    }))
+                  }
+                />
+                <span>{label}</span>
+              </label>
+            ))}
           </div>
         </div>
 
@@ -385,8 +708,11 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
         </div>
 
         <div className={styles.actionRow}>
-          <Button type="submit" disabled={saving}>
+          <Button type="submit" disabled={saving || logoUploading}>
             {t.saveSettings}
+          </Button>
+          <Button type="button" variant="secondary" disabled={saving || logoUploading} onClick={handleCancel}>
+            {t.cancel}
           </Button>
         </div>
       </form>

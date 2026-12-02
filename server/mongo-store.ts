@@ -9,6 +9,7 @@ import {
   type AuditEntry,
   type AuditPage,
   type AuditQueryParams,
+  type CheckedZoneSnapshot,
   type Company,
   type DataStore,
   type EmployeeRecord,
@@ -102,6 +103,7 @@ export class MongoStore implements DataStore {
       this.refreshTokens.createIndex({ tokenHash: 1 }, { unique: true }),
       this.refreshTokens.createIndex({ familyId: 1 }),
       this.worksites.createIndex({ companyId: 1, name: 1 }),
+      this.worksites.createIndex({ companyId: 1, code: 1 }),
       this.employees.createIndex({ companyId: 1, nationalIdHash: 1 }, { unique: true }),
       this.employees.createIndex({ companyId: 1, mobileHash: 1 }),
       this.employees.createIndex({ companyId: 1, userId: 1 }),
@@ -157,8 +159,16 @@ export class MongoStore implements DataStore {
       passwordHash: user.passwordHash,
       role: user.role,
       active: user.active,
+      mustChangePassword: Boolean(user.mustChangePassword),
       createdAtUtc: new Date(user.createdAtUtc),
     });
+  }
+
+  async updateUserPassword(userId: string, passwordHash: string, mustChangePassword: boolean): Promise<void> {
+    await this.users.updateOne(
+      { _id: assertString(userId, 'userId') },
+      { $set: { passwordHash, mustChangePassword } },
+    );
   }
 
   async saveRefreshToken(token: RefreshTokenRecord): Promise<void> {
@@ -242,21 +252,18 @@ export class MongoStore implements DataStore {
 
   async createWorkSite(site: WorkSite): Promise<void> {
     const cid = assertCompanyId(site.companyId);
-    await this.worksites.insertOne({
-      _id: site.id,
-      companyId: cid,
-      name: site.name,
-      siteType: site.siteType,
-      timezone: site.timezone,
-      latitude: site.latitude,
-      longitude: site.longitude,
-      radiusMeters: site.radiusMeters,
-      verificationMode: site.verificationMode,
-      shiftStartLocal: site.shiftStartLocal,
-      shiftEndLocal: site.shiftEndLocal,
-      active: site.active,
-      createdAtUtc: new Date(site.createdAtUtc),
-    });
+    await this.worksites.insertOne(workSiteToDoc(cid, site));
+  }
+
+  async updateWorkSite(site: WorkSite): Promise<void> {
+    const cid = assertCompanyId(site.companyId);
+    await this.worksites.replaceOne({ _id: site.id, companyId: cid }, workSiteToDoc(cid, site));
+  }
+
+  async deleteWorkSite(companyId: string, workSiteId: string): Promise<boolean> {
+    const cid = assertCompanyId(companyId);
+    const res = await this.worksites.deleteOne({ _id: assertString(workSiteId, 'workSiteId'), companyId: cid });
+    return res.deletedCount > 0;
   }
 
   async listEmployees(companyId: string, query: string, searchHash: string): Promise<EmployeeRecord[]> {
@@ -294,10 +301,15 @@ export class MongoStore implements DataStore {
       userId: emp.userId,
       ...(emp.employeeCode ? { employeeCode: emp.employeeCode.trim().toUpperCase() } : {}),
       fullName: emp.fullName,
+      ...(emp.fullNameAr ? { fullNameAr: emp.fullNameAr } : {}),
       email: emp.email.trim().toLowerCase(),
       role: emp.role,
       department: emp.department,
       workSiteId: emp.workSiteId,
+      ...(emp.managerId ? { managerId: emp.managerId } : {}),
+      ...(emp.joiningDate ? { joiningDate: emp.joiningDate } : {}),
+      ...(emp.shiftId ? { shiftId: emp.shiftId } : {}),
+      ...(emp.geofenceZoneId ? { geofenceZoneId: emp.geofenceZoneId } : {}),
       nationalIdEncrypted: emp.nationalIdEncrypted,
       nationalIdHash: emp.nationalIdHash,
       nationalIdMasked: emp.nationalIdMasked,
@@ -439,6 +451,7 @@ function toUser(d: Record<string, unknown>): User {
     passwordHash: String(d.passwordHash),
     role: String(d.role) as Role,
     active: Boolean(d.active),
+    mustChangePassword: Boolean(d.mustChangePassword),
     createdAtUtc: toIso(d.createdAtUtc),
   };
 }
@@ -447,8 +460,15 @@ function companyToDoc(c: Company): StringIdDoc & Record<string, unknown> {
   return {
     _id: c.id,
     name: c.name,
+    ...(c.nameAr ? { nameAr: c.nameAr } : {}),
     slug: c.slug,
+    ...(c.registrationNumber ? { registrationNumber: c.registrationNumber } : {}),
+    ...(c.address ? { address: c.address } : {}),
+    ...(c.contactEmail ? { contactEmail: c.contactEmail } : {}),
+    ...(c.contactPhone ? { contactPhone: c.contactPhone } : {}),
     ...(c.logoDataUrl ? { logoDataUrl: c.logoDataUrl } : {}),
+    ...(c.logoFileId ? { logoFileId: c.logoFileId } : {}),
+    ...(typeof c.logoVersion === 'number' ? { logoVersion: c.logoVersion } : {}),
     defaultTimezone: c.defaultTimezone,
     defaultLanguage: c.defaultLanguage,
     weekendDays: c.weekendDays,
@@ -465,11 +485,27 @@ function companyToDoc(c: Company): StringIdDoc & Record<string, unknown> {
 
 function toCompany(d: Record<string, unknown>): Company {
   const defaults = defaultCompanyPolicies();
+  const id = String(d._id);
+  const logoFileId = typeof d.logoFileId === 'string' && d.logoFileId ? d.logoFileId : undefined;
+  const logoVersion = typeof d.logoVersion === 'number' ? d.logoVersion : undefined;
+  const logoDataUrl = typeof d.logoDataUrl === 'string' && d.logoDataUrl ? d.logoDataUrl : undefined;
   return {
-    id: String(d._id),
+    id,
     name: String(d.name),
+    ...(typeof d.nameAr === 'string' && d.nameAr ? { nameAr: d.nameAr } : {}),
     slug: String(d.slug),
-    ...(typeof d.logoDataUrl === 'string' && d.logoDataUrl ? { logoDataUrl: d.logoDataUrl } : {}),
+    ...(typeof d.registrationNumber === 'string' && d.registrationNumber ? { registrationNumber: d.registrationNumber } : {}),
+    ...(typeof d.address === 'string' && d.address ? { address: d.address } : {}),
+    ...(typeof d.contactEmail === 'string' && d.contactEmail ? { contactEmail: d.contactEmail } : {}),
+    ...(typeof d.contactPhone === 'string' && d.contactPhone ? { contactPhone: d.contactPhone } : {}),
+    ...(logoDataUrl ? { logoDataUrl } : {}),
+    ...(logoFileId ? { logoFileId } : {}),
+    ...(typeof logoVersion === 'number' ? { logoVersion } : {}),
+    ...(logoFileId
+      ? { logoUrl: `/api/v1/companies/${encodeURIComponent(id)}/logo?v=${logoVersion || 1}` }
+      : logoDataUrl
+        ? { logoUrl: logoDataUrl }
+        : {}),
     defaultTimezone: String(d.defaultTimezone),
     defaultLanguage: d.defaultLanguage === 'ar' ? 'ar' : 'en',
     weekendDays: Array.isArray(d.weekendDays) ? d.weekendDays.map(String) : ['FRI', 'SAT'],
@@ -516,11 +552,46 @@ function toCompany(d: Record<string, unknown>): Company {
   };
 }
 
+function workSiteToDoc(cid: string, site: WorkSite): StringIdDoc & Record<string, unknown> {
+  return {
+    _id: site.id,
+    companyId: cid,
+    ...(site.code ? { code: site.code } : {}),
+    name: site.name,
+    ...(site.nameAr ? { nameAr: site.nameAr } : {}),
+    ...(site.address ? { address: site.address } : {}),
+    ...(site.department ? { department: site.department } : {}),
+    siteType: site.siteType,
+    timezone: site.timezone,
+    latitude: site.latitude,
+    longitude: site.longitude,
+    radiusMeters: site.radiusMeters,
+    verificationMode: site.verificationMode,
+    ...(site.defaultShiftId ? { defaultShiftId: site.defaultShiftId } : {}),
+    shiftStartLocal: site.shiftStartLocal,
+    shiftEndLocal: site.shiftEndLocal,
+    ...(Array.isArray(site.weekendDaysOverride) && site.weekendDaysOverride.length > 0
+      ? { weekendDaysOverride: site.weekendDaysOverride }
+      : {}),
+    ...(site.managerId ? { managerId: site.managerId } : {}),
+    ...(site.managerName ? { managerName: site.managerName } : {}),
+    ...(site.contactPhone ? { contactPhone: site.contactPhone } : {}),
+    ...(site.notes ? { notes: site.notes } : {}),
+    active: site.active,
+    createdAtUtc: new Date(site.createdAtUtc),
+    ...(site.updatedAtUtc ? { updatedAtUtc: new Date(site.updatedAtUtc) } : {}),
+  };
+}
+
 function toWorkSite(d: Record<string, unknown>): WorkSite {
   return {
     id: String(d._id),
     companyId: String(d.companyId),
+    ...(d.code ? { code: String(d.code) } : {}),
     name: String(d.name),
+    ...(d.nameAr ? { nameAr: String(d.nameAr) } : {}),
+    ...(d.address ? { address: String(d.address) } : {}),
+    ...(d.department ? { department: String(d.department) } : {}),
     siteType: d.siteType === 'remote_area' ? 'remote_area' : 'office',
     timezone: String(d.timezone),
     latitude: Number(d.latitude),
@@ -529,10 +600,19 @@ function toWorkSite(d: Record<string, unknown>): WorkSite {
     verificationMode: (['geofence', 'remote_reason', 'supervisor_approval'].includes(String(d.verificationMode))
       ? String(d.verificationMode)
       : 'geofence') as WorkSite['verificationMode'],
+    ...(d.defaultShiftId ? { defaultShiftId: String(d.defaultShiftId) } : {}),
     shiftStartLocal: String(d.shiftStartLocal),
     shiftEndLocal: String(d.shiftEndLocal),
+    ...(Array.isArray(d.weekendDaysOverride) && d.weekendDaysOverride.length > 0
+      ? { weekendDaysOverride: d.weekendDaysOverride.map(String) }
+      : {}),
+    ...(d.managerId ? { managerId: String(d.managerId) } : {}),
+    ...(d.managerName ? { managerName: String(d.managerName) } : {}),
+    ...(d.contactPhone ? { contactPhone: String(d.contactPhone) } : {}),
+    ...(d.notes ? { notes: String(d.notes) } : {}),
     active: Boolean(d.active),
     createdAtUtc: toIso(d.createdAtUtc),
+    ...(d.updatedAtUtc ? { updatedAtUtc: toIso(d.updatedAtUtc) } : {}),
   };
 }
 
@@ -543,10 +623,15 @@ function toEmployee(d: Record<string, unknown>): EmployeeRecord {
     userId: String(d.userId),
     ...(d.employeeCode ? { employeeCode: String(d.employeeCode) } : {}),
     fullName: String(d.fullName),
+    ...(d.fullNameAr ? { fullNameAr: String(d.fullNameAr) } : {}),
     email: String(d.email),
     role: String(d.role) as Role,
     department: String(d.department),
     workSiteId: String(d.workSiteId),
+    ...(d.managerId ? { managerId: String(d.managerId) } : {}),
+    ...(d.joiningDate ? { joiningDate: String(d.joiningDate) } : {}),
+    ...(d.shiftId ? { shiftId: String(d.shiftId) } : {}),
+    ...(d.geofenceZoneId ? { geofenceZoneId: String(d.geofenceZoneId) } : {}),
     nationalIdEncrypted: String(d.nationalIdEncrypted),
     nationalIdHash: String(d.nationalIdHash),
     nationalIdMasked: String(d.nationalIdMasked),
@@ -576,6 +661,9 @@ function attendanceToDoc(cid: string, r: AttendanceRecord): StringIdDoc & Record
     status: r.status,
     approvalStatus: r.approvalStatus,
     distanceMeters: r.distanceMeters,
+    ...(r.checkedZoneId !== undefined ? { checkedZoneId: r.checkedZoneId } : {}),
+    ...(r.checkedZoneName !== undefined ? { checkedZoneName: r.checkedZoneName } : {}),
+    ...(r.checkedZoneSnapshot !== undefined ? { checkedZoneSnapshot: r.checkedZoneSnapshot } : {}),
     remoteNote: r.remoteNote,
     workedMinutes: r.workedMinutes,
     ...(r.reviewedBy ? { reviewedBy: r.reviewedBy } : {}),
@@ -598,6 +686,11 @@ function toAttendance(d: Record<string, unknown>): AttendanceRecord {
     status: String(d.status) as AttendanceRecord['status'],
     approvalStatus: String(d.approvalStatus) as AttendanceRecord['approvalStatus'],
     distanceMeters: d.distanceMeters === null || d.distanceMeters === undefined ? null : Number(d.distanceMeters),
+    ...(d.checkedZoneId !== undefined ? { checkedZoneId: d.checkedZoneId ? String(d.checkedZoneId) : null } : {}),
+    ...(d.checkedZoneName !== undefined ? { checkedZoneName: d.checkedZoneName ? String(d.checkedZoneName) : null } : {}),
+    ...(d.checkedZoneSnapshot && typeof d.checkedZoneSnapshot === 'object'
+      ? { checkedZoneSnapshot: d.checkedZoneSnapshot as CheckedZoneSnapshot }
+      : {}),
     remoteNote: String(d.remoteNote ?? ''),
     workedMinutes: Number(d.workedMinutes) || 0,
     ...(d.reviewedBy ? { reviewedBy: String(d.reviewedBy) } : {}),

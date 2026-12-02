@@ -41,22 +41,46 @@ type emailSettingsDoc struct {
 	HasPassword bool   `bson:"hasPassword"`
 }
 
+type onboardingSectionDoc struct {
+	Photo            bool `bson:"photo"`
+	NamesEnAr        bool `bson:"namesEnAr"`
+	PersonalDetails  bool `bson:"personalDetails"`
+	EmergencyContact bool `bson:"emergencyContact"`
+	JobDetails       bool `bson:"jobDetails"`
+	IDDocument       bool `bson:"idDocument"`
+	CustomFields     bool `bson:"customFields"`
+}
+
+type customFieldDoc struct {
+	Key      string `bson:"key"`
+	Label    string `bson:"label"`
+	Required bool   `bson:"required"`
+}
+
+type onboardingConfigDoc struct {
+	EmployeeIDFormat       string               `bson:"employeeIdFormat"`
+	Sections               onboardingSectionDoc `bson:"sections"`
+	CustomFieldDefinitions []customFieldDoc     `bson:"customFieldDefinitions"`
+}
+
 type companyDoc struct {
-	ID              string           `bson:"_id"`
-	Name            string           `bson:"name"`
-	Slug            string           `bson:"slug"`
-	LogoDataURL     string           `bson:"logoDataUrl,omitempty"`
-	DefaultTimezone string           `bson:"defaultTimezone"`
-	DefaultLanguage string           `bson:"defaultLanguage"`
-	WeekendDays     []string         `bson:"weekendDays"`
-	RetentionDays   int              `bson:"retentionDays"`
-	EnabledModules  []string         `bson:"enabledModules"`
-	Departments     []string         `bson:"departments"`
-	DefaultShift    shiftDoc         `bson:"defaultShift"`
-	SignInPolicy    signInPolicyDoc  `bson:"signInPolicy"`
-	EmailSettings   emailSettingsDoc `bson:"emailSettings"`
-	CreatedAtUTC    time.Time        `bson:"createdAtUtc"`
-	UpdatedAtUTC    time.Time        `bson:"updatedAtUtc"`
+	ID                    string              `bson:"_id"`
+	Name                  string              `bson:"name"`
+	Slug                  string              `bson:"slug"`
+	LogoDataURL           string              `bson:"logoDataUrl,omitempty"`
+	DefaultTimezone       string              `bson:"defaultTimezone"`
+	DefaultLanguage       string              `bson:"defaultLanguage"`
+	WeekendDays           []string            `bson:"weekendDays"`
+	RetentionDays         int                 `bson:"retentionDays"`
+	LocationRetentionDays int                 `bson:"locationRetentionDays"`
+	EnabledModules        []string            `bson:"enabledModules"`
+	Departments           []string            `bson:"departments"`
+	DefaultShift          shiftDoc            `bson:"defaultShift"`
+	SignInPolicy          signInPolicyDoc     `bson:"signInPolicy"`
+	EmailSettings         emailSettingsDoc    `bson:"emailSettings"`
+	OnboardingConfig      onboardingConfigDoc `bson:"onboardingConfig"`
+	CreatedAtUTC          time.Time           `bson:"createdAtUtc"`
+	UpdatedAtUTC          time.Time           `bson:"updatedAtUtc"`
 }
 
 type CompanyRepo struct {
@@ -143,17 +167,22 @@ func (r *CompanyRepo) Update(ctx context.Context, c domain.Company) error {
 }
 
 func toDoc(c domain.Company) companyDoc {
+	cfDocs := make([]customFieldDoc, 0, len(c.OnboardingConfig.CustomFieldDefinitions))
+	for _, f := range c.OnboardingConfig.CustomFieldDefinitions {
+		cfDocs = append(cfDocs, customFieldDoc{Key: f.Key, Label: f.Label, Required: f.Required})
+	}
 	return companyDoc{
-		ID:              c.ID,
-		Name:            c.Name,
-		Slug:            c.Slug,
-		LogoDataURL:     c.LogoDataURL,
-		DefaultTimezone: c.DefaultTimezone,
-		DefaultLanguage: c.DefaultLanguage,
-		WeekendDays:     c.WeekendDays,
-		RetentionDays:   c.RetentionDays,
-		EnabledModules:  c.EnabledModules,
-		Departments:     c.Departments,
+		ID:                    c.ID,
+		Name:                  c.Name,
+		Slug:                  c.Slug,
+		LogoDataURL:           c.LogoDataURL,
+		DefaultTimezone:       c.DefaultTimezone,
+		DefaultLanguage:       c.DefaultLanguage,
+		WeekendDays:           c.WeekendDays,
+		RetentionDays:         c.RetentionDays,
+		LocationRetentionDays: c.LocationRetentionDays,
+		EnabledModules:        c.EnabledModules,
+		Departments:           c.Departments,
 		DefaultShift: shiftDoc{
 			StartLocal:   c.DefaultShift.StartLocal,
 			EndLocal:     c.DefaultShift.EndLocal,
@@ -177,6 +206,19 @@ func toDoc(c domain.Company) companyDoc {
 			FromEmail:   c.EmailSettings.FromEmail,
 			UseTLS:      c.EmailSettings.UseTLS,
 			HasPassword: c.EmailSettings.HasPassword,
+		},
+		OnboardingConfig: onboardingConfigDoc{
+			EmployeeIDFormat: c.OnboardingConfig.EmployeeIDFormat,
+			Sections: onboardingSectionDoc{
+				Photo:            c.OnboardingConfig.Sections.Photo,
+				NamesEnAr:        c.OnboardingConfig.Sections.NamesEnAr,
+				PersonalDetails:  c.OnboardingConfig.Sections.PersonalDetails,
+				EmergencyContact: c.OnboardingConfig.Sections.EmergencyContact,
+				JobDetails:       c.OnboardingConfig.Sections.JobDetails,
+				IDDocument:       c.OnboardingConfig.Sections.IDDocument,
+				CustomFields:     c.OnboardingConfig.Sections.CustomFields,
+			},
+			CustomFieldDefinitions: cfDocs,
 		},
 		CreatedAtUTC: c.CreatedAtUTC,
 		UpdatedAtUTC: c.UpdatedAtUTC,
@@ -208,19 +250,44 @@ func toDomain(d companyDoc) domain.Company {
 	if policy.MinPasswordLength == 0 {
 		policy = domain.DefaultSignInPolicy()
 	}
+	onb := domain.DefaultOnboardingConfig()
+	if d.OnboardingConfig.EmployeeIDFormat != "" {
+		cfs := make([]domain.CustomFieldDefinition, 0, len(d.OnboardingConfig.CustomFieldDefinitions))
+		for _, f := range d.OnboardingConfig.CustomFieldDefinitions {
+			cfs = append(cfs, domain.CustomFieldDefinition{Key: f.Key, Label: f.Label, Required: f.Required})
+		}
+		onb = domain.OnboardingConfig{
+			EmployeeIDFormat: d.OnboardingConfig.EmployeeIDFormat,
+			Sections: domain.OnboardingSectionConfig{
+				Photo:            d.OnboardingConfig.Sections.Photo,
+				NamesEnAr:        d.OnboardingConfig.Sections.NamesEnAr,
+				PersonalDetails:  d.OnboardingConfig.Sections.PersonalDetails,
+				EmergencyContact: d.OnboardingConfig.Sections.EmergencyContact,
+				JobDetails:       d.OnboardingConfig.Sections.JobDetails,
+				IDDocument:       d.OnboardingConfig.Sections.IDDocument,
+				CustomFields:     d.OnboardingConfig.Sections.CustomFields,
+			},
+			CustomFieldDefinitions: cfs,
+		}
+	}
+	locRet := d.LocationRetentionDays
+	if locRet <= 0 {
+		locRet = 30
+	}
 	return domain.Company{
-		ID:              d.ID,
-		Name:            d.Name,
-		Slug:            d.Slug,
-		LogoDataURL:     d.LogoDataURL,
-		DefaultTimezone: d.DefaultTimezone,
-		DefaultLanguage: lang,
-		WeekendDays:     d.WeekendDays,
-		RetentionDays:   d.RetentionDays,
-		EnabledModules:  d.EnabledModules,
-		Departments:     d.Departments,
-		DefaultShift:    shift,
-		SignInPolicy:    policy,
+		ID:                    d.ID,
+		Name:                  d.Name,
+		Slug:                  d.Slug,
+		LogoDataURL:           d.LogoDataURL,
+		DefaultTimezone:       d.DefaultTimezone,
+		DefaultLanguage:       lang,
+		WeekendDays:           d.WeekendDays,
+		RetentionDays:         d.RetentionDays,
+		LocationRetentionDays: locRet,
+		EnabledModules:        d.EnabledModules,
+		Departments:           d.Departments,
+		DefaultShift:          shift,
+		SignInPolicy:          policy,
 		EmailSettings: domain.EmailSettings{
 			Enabled:     d.EmailSettings.Enabled,
 			Provider:    d.EmailSettings.Provider,
@@ -231,7 +298,8 @@ func toDomain(d companyDoc) domain.Company {
 			UseTLS:      d.EmailSettings.UseTLS,
 			HasPassword: d.EmailSettings.HasPassword,
 		},
-		CreatedAtUTC: d.CreatedAtUTC,
-		UpdatedAtUTC: d.UpdatedAtUTC,
+		OnboardingConfig: onb,
+		CreatedAtUTC:     d.CreatedAtUTC,
+		UpdatedAtUTC:     d.UpdatedAtUTC,
 	}
 }

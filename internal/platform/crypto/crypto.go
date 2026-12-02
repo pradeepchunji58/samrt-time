@@ -147,3 +147,17 @@ func SHA256Hex(raw string) string {
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:])
 }
+
+func GenerateTemporaryPassword() (string, error) {
+	const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789"
+	buf := make([]byte, 12)
+	if _, err := io.ReadFull(rand.Reader, buf); err != nil {
+		return "", err
+	}
+	out := make([]byte, 12)
+	for i, b := range buf {
+		out[i] = chars[int(b)%len(chars)]
+	}
+	return string(out) + "9A!", nil
+}
+

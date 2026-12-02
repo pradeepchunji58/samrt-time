@@ -35,6 +35,7 @@ func (m *Module) Dependencies() []string { return []string{"companies"} }
 func (m *Module) Permissions() []module.Permission {
 	return []module.Permission{
 		{Code: "auth:session", Description: "Manage own authentication sessions"},
+		{Code: "auth:reset_password", Description: "HR reset employee passwords to temporary password"},
 	}
 }
 func (m *Module) MenuEntries() []module.MenuEntry       { return nil }

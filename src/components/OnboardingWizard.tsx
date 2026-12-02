@@ -982,7 +982,6 @@ export function OnboardingWizard({ mode, lang, modules, onCompleted, onCancel }:
               />
               <span>{t.requireNumber}</span>
             </label>
-            <div className={styles.infoBox}>{t.ssoComingSoon}</div>
           </div>
         )}
 

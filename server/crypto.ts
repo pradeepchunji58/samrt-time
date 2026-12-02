@@ -35,6 +35,44 @@ export function sha256Hex(raw: string): string {
   return crypto.createHash('sha256').update(raw).digest('hex');
 }
 
+export function generateOpaqueToken(bytes = 32): string {
+  return crypto.randomBytes(bytes).toString('base64url');
+}
+
+export function generateActivationCode(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = crypto.randomBytes(8);
+  let out = '';
+  for (let i = 0; i < 8; i++) {
+    out += alphabet[bytes[i] % alphabet.length];
+  }
+  return `${out.slice(0, 4)}-${out.slice(4)}`;
+}
+
+export function generateTemporaryPassword(): string {
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const lower = 'abcdefghijkmnpqrstuvwxyz';
+  const digits = '23456789';
+  const special = '@#$%!';
+  const all = upper + lower + digits + special;
+  const bytes = crypto.randomBytes(14);
+  const chars = [
+    upper[bytes[0] % upper.length],
+    lower[bytes[1] % lower.length],
+    digits[bytes[2] % digits.length],
+    special[bytes[3] % special.length],
+  ];
+  for (let i = 4; i < 12; i++) {
+    chars.push(all[bytes[i] % all.length]);
+  }
+  // Fisher-Yates shuffle using remaining randomness
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = bytes[(i + 2) % bytes.length] % (i + 1);
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+  return chars.join('');
+}
+
 export class FieldCipher {
   private readonly encKey: Buffer;
   private readonly hashKey: Buffer;
@@ -70,51 +108,14 @@ export class FieldCipher {
     return crypto.createHmac('sha256', this.hashKey).update(normalized).digest('hex');
   }
 
+  compositeHash(parts: string[]): string {
+    const joined = parts.map((p) => p.trim().toLowerCase()).join('|');
+    return crypto.createHmac('sha256', this.hashKey).update(joined).digest('hex');
+  }
+
   maskTail(value: string, keep = 4): string {
     const trimmed = value.trim();
     if (trimmed.length <= keep) return '*'.repeat(trimmed.length);
     return '*'.repeat(trimmed.length - keep) + trimmed.slice(-keep);
-  }
-}
-
-export interface AccessTokenPayload {
-  sub: string;
-  cid: string;
-  email: string;
-  name: string;
-  role: string;
-  perms: string[];
-  iat: number;
-  exp: number;
-}
-
-export function signJwt(payload: Omit<AccessTokenPayload, 'iat' | 'exp'>, secret: Buffer, ttlSeconds: number): string {
-  const now = Math.floor(Date.now() / 1000);
-  const fullPayload: AccessTokenPayload = {
-    ...payload,
-    iat: now,
-    exp: now + ttlSeconds,
-  };
-  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
-  const body = Buffer.from(JSON.stringify(fullPayload)).toString('base64url');
-  const sig = crypto.createHmac('sha256', secret).update(`${header}.${body}`).digest('base64url');
-  return `${header}.${body}.${sig}`;
-}
-
-export function verifyJwt(token: string, secret: Buffer): AccessTokenPayload | null {
-  const parts = token.split('.');
-  if (parts.length !== 3) return null;
-  const [header, body, sig] = parts;
-  const expectedSig = crypto.createHmac('sha256', secret).update(`${header}.${body}`).digest();
-  const actualSig = Buffer.from(sig, 'base64url');
-  if (expectedSig.length !== actualSig.length || !crypto.timingSafeEqual(expectedSig, actualSig)) {
-    return null;
-  }
-  try {
-    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as AccessTokenPayload;
-    if (!parsed.sub || parsed.exp < Math.floor(Date.now() / 1000)) return null;
-    return parsed;
-  } catch {
-    return null;
   }
 }

@@ -98,17 +98,19 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 }
 
 type updateSettingsReq struct {
-	Name            *string               `json:"name"`
-	LogoDataURL     *string               `json:"logoDataUrl"`
-	DefaultTimezone *string               `json:"defaultTimezone"`
-	DefaultLanguage *string               `json:"defaultLanguage"`
-	WeekendDays     []string              `json:"weekendDays"`
-	RetentionDays   *int                  `json:"retentionDays"`
-	EnabledModules  []string              `json:"enabledModules"`
-	Departments     []string              `json:"departments"`
-	DefaultShift    *domain.ShiftConfig   `json:"defaultShift"`
-	SignInPolicy    *domain.SignInPolicy  `json:"signInPolicy"`
-	EmailSettings   *domain.EmailSettings `json:"emailSettings"`
+	Name                  *string                  `json:"name"`
+	LogoDataURL           *string                  `json:"logoDataUrl"`
+	DefaultTimezone       *string                  `json:"defaultTimezone"`
+	DefaultLanguage       *string                  `json:"defaultLanguage"`
+	WeekendDays           []string                 `json:"weekendDays"`
+	RetentionDays         *int                     `json:"retentionDays"`
+	LocationRetentionDays *int                     `json:"locationRetentionDays"`
+	EnabledModules        []string                 `json:"enabledModules"`
+	Departments           []string                 `json:"departments"`
+	DefaultShift          *domain.ShiftConfig      `json:"defaultShift"`
+	SignInPolicy          *domain.SignInPolicy     `json:"signInPolicy"`
+	EmailSettings         *domain.EmailSettings    `json:"emailSettings"`
+	OnboardingConfig      *domain.OnboardingConfig `json:"onboardingConfig"`
 }
 
 func (h *Handler) updateSettings(w http.ResponseWriter, r *http.Request) {
@@ -124,17 +126,19 @@ func (h *Handler) updateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c, err := h.svc.UpdateSettings(r.Context(), companyID, service.UpdateSettingsInput{
-		Name:            req.Name,
-		LogoDataURL:     req.LogoDataURL,
-		DefaultTimezone: req.DefaultTimezone,
-		DefaultLanguage: req.DefaultLanguage,
-		WeekendDays:     req.WeekendDays,
-		RetentionDays:   req.RetentionDays,
-		EnabledModules:  req.EnabledModules,
-		Departments:     req.Departments,
-		DefaultShift:    req.DefaultShift,
-		SignInPolicy:    req.SignInPolicy,
-		EmailSettings:   req.EmailSettings,
+		Name:                  req.Name,
+		LogoDataURL:           req.LogoDataURL,
+		DefaultTimezone:       req.DefaultTimezone,
+		DefaultLanguage:       req.DefaultLanguage,
+		WeekendDays:           req.WeekendDays,
+		RetentionDays:         req.RetentionDays,
+		LocationRetentionDays: req.LocationRetentionDays,
+		EnabledModules:        req.EnabledModules,
+		Departments:           req.Departments,
+		DefaultShift:          req.DefaultShift,
+		SignInPolicy:          req.SignInPolicy,
+		EmailSettings:         req.EmailSettings,
+		OnboardingConfig:      req.OnboardingConfig,
 	})
 	if err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "UPDATE_FAILED", err.Error())

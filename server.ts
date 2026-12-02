@@ -10,12 +10,17 @@ import { createServer as createViteServer } from 'vite';
 import {
   FieldCipher,
   hashPassword,
-  sha256Hex,
-  signJwt,
   uuidv7,
-  verifyJwt,
   verifyPassword,
 } from './server/crypto.ts';
+import { createAppContext, seedModuleSampleData, type AppContext } from './server/app-context.ts';
+import { getVisibleTeamUserIds } from './server/modules/identity.ts';
+import {
+  createModulesRouter,
+  type RequestWithAuth,
+} from './server/routes/modules-router.ts';
+import { createCompanyRouter } from './server/routes/company-router.ts';
+import { createWorkSiteRouter } from './server/routes/worksite-router.ts';
 import { MongoStore } from './server/mongo-store.ts';
 import { MysqlStore } from './server/mysql-store.ts';
 import {
@@ -27,6 +32,7 @@ import {
   type DbAdapterKind,
 } from './server/server-config.ts';
 import {
+  ALL_DEFAULT_MODULES,
   defaultCompanyPolicies,
   ensureDefaultAdminSeed,
   MemoryStore,
@@ -43,15 +49,14 @@ import {
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-const JWT_SECRET = process.env.JWT_SECRET ? Buffer.from(process.env.JWT_SECRET) : crypto.randomBytes(32);
 const DATA_ENC_KEY = loadOrCreateServerKey(process.env.DATA_ENCRYPTION_KEY, '.smart-attendance.key');
 const SEARCH_HASH_KEY = loadOrCreateServerKey(process.env.SEARCH_HASH_KEY, '.smart-attendance.hash.key');
 
-const REFRESH_COOKIE = 'sa_refresh_token';
+const SESSION_COOKIE = 'sa_session_id';
 const CSRF_COOKIE = 'sa_csrf_token';
-const ACCESS_TTL_SECONDS = 15 * 60;
-const REFRESH_TTL_MS = 7 * 24 * 3600 * 1000;
+const SESSION_COOKIE_MAX_AGE = 12 * 3600;
 const SETUP_WIZARD_ENABLED = process.env.ENABLE_SETUP_WIZARD === 'true';
+const DIRECT_WORKSPACE_ENABLED = process.env.REQUIRE_AUTH !== 'true';
 
 const cipher = new FieldCipher(DATA_ENC_KEY, SEARCH_HASH_KEY);
 const serverCfg = new ServerConfigStore(process.env.SERVER_CONFIG_FILE || '.smart-attendance.config.enc.json', cipher);
@@ -104,17 +109,47 @@ function isHttpsRequest(req: express.Request): boolean {
   if (process.env.COOKIE_SECURE === 'true') return true;
   if (req.secure) return true;
   const proto = req.headers['x-forwarded-proto'];
-  return typeof proto === 'string' && proto.split(',')[0].trim() === 'https';
+  if (typeof proto === 'string' && proto.split(',').some((p) => p.trim().toLowerCase() === 'https')) {
+    return true;
+  }
+  const scheme = req.headers['x-forwarded-scheme'];
+  if (typeof scheme === 'string' && scheme.trim().toLowerCase() === 'https') {
+    return true;
+  }
+  if (String(req.headers['x-forwarded-ssl'] || '').trim().toLowerCase() === 'on') {
+    return true;
+  }
+  const forwarded = req.headers['forwarded'];
+  if (typeof forwarded === 'string' && /\bproto=https\b/i.test(forwarded)) {
+    return true;
+  }
+  const origin = req.headers['origin'];
+  if (typeof origin === 'string' && origin.trim().toLowerCase().startsWith('https://')) {
+    return true;
+  }
+  const referer = req.headers['referer'];
+  if (typeof referer === 'string' && referer.trim().toLowerCase().startsWith('https://')) {
+    return true;
+  }
+  const host = String(req.headers['x-forwarded-host'] || req.headers['host'] || '').toLowerCase();
+  if (host.includes('.run.app')) {
+    return true;
+  }
+  return false;
 }
 
-function setRefreshCookie(req: express.Request, res: express.Response, value: string, maxAgeSeconds: number): void {
+function setSessionCookie(req: express.Request, res: express.Response, value: string, maxAgeSeconds: number): void {
   const secure = isHttpsRequest(req);
+  const clearing = maxAgeSeconds <= 0;
   const attrs = [
-    `${REFRESH_COOKIE}=${encodeURIComponent(value)}`,
-    'Path=/api/v1/auth',
+    `${SESSION_COOKIE}=${encodeURIComponent(value)}`,
+    'Path=/',
     'HttpOnly',
-    `Max-Age=${maxAgeSeconds}`,
+    `Max-Age=${clearing ? 0 : maxAgeSeconds}`,
   ];
+  if (clearing) {
+    attrs.push('Expires=Thu, 01 Jan 1970 00:00:00 GMT');
+  }
   if (secure) {
     attrs.push('Secure', 'SameSite=None', 'Partitioned');
   } else {
@@ -123,13 +158,22 @@ function setRefreshCookie(req: express.Request, res: express.Response, value: st
   res.append('Set-Cookie', attrs.join('; '));
 }
 
-function setCsrfCookie(req: express.Request, res: express.Response, value: string): void {
+function setCsrfCookie(
+  req: express.Request,
+  res: express.Response,
+  value: string,
+  maxAgeSeconds = 43200,
+): void {
   const secure = isHttpsRequest(req);
+  const clearing = maxAgeSeconds <= 0;
   const attrs = [
     `${CSRF_COOKIE}=${encodeURIComponent(value)}`,
     'Path=/',
-    'Max-Age=3600',
+    `Max-Age=${clearing ? 0 : maxAgeSeconds}`,
   ];
+  if (clearing) {
+    attrs.push('Expires=Thu, 01 Jan 1970 00:00:00 GMT');
+  }
   if (secure) {
     attrs.push('Secure', 'SameSite=None', 'Partitioned');
   } else {
@@ -146,12 +190,18 @@ function verifyCsrf(req: express.Request, res: express.Response, next: express.N
   if (
     req.path === '/auth/bootstrap' ||
     req.path === '/auth/login' ||
+    req.path === '/auth/direct-workspace' ||
+    req.path === '/activation/verify' ||
     req.path.startsWith('/setup/')
   ) {
     next();
     return;
   }
   const cookies = parseCookies(req);
+  if (DIRECT_WORKSPACE_ENABLED && !cookies[SESSION_COOKIE] && req.headers['x-direct-workspace'] === '1') {
+    next();
+    return;
+  }
   const cookieTok = cookies[CSRF_COOKIE] || '';
   const headerTok = String(req.headers['x-csrf-token'] || '');
   if (!cookieTok || !headerTok || cookieTok.length !== headerTok.length) {
@@ -165,52 +215,181 @@ function verifyCsrf(req: express.Request, res: express.Response, next: express.N
   next();
 }
 
-interface RequestWithAuth extends express.Request {
-  principal?: {
-    userId: string;
-    companyId: string;
-    activeCompanyId: string;
-    email: string;
-    fullName: string;
-    role: Role;
-    permissions: string[];
-  };
+function getClientMeta(req: express.Request): { userAgent: string; ipAddress: string } {
+  const userAgent = String(req.headers['user-agent'] || '');
+  const ipAddress = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || req.ip || 'unknown';
+  return { userAgent, ipAddress };
 }
 
-function requireAuth(storeRef: StoreRef): express.RequestHandler {
+async function resolveDirectWorkspaceUser(store: DataStore, requestedRole?: string) {
+  const roleKey = (requestedRole || 'SuperAdmin').trim();
+  const candidates =
+    roleKey === 'Employee'
+      ? ['EMP-001', 'tariq.qahtani@example.sa', 'ADMIN']
+      : roleKey === 'Manager'
+        ? ['MGR-001', 'noura.harbi@example.sa', 'ADMIN']
+        : ['ADMIN', 'admin@smartattendance.local'];
+  for (const key of candidates) {
+    const user = key.includes('@')
+      ? await store.findUserByEmail(key)
+      : await store.findUserByEmployeeCode(key);
+    if (user && user.active) return user;
+  }
+  return null;
+}
+
+function createSessionMiddleware(
+  storeRef: StoreRef,
+  ctx: AppContext,
+  allowedScope: 'workspace' | 'onboarding' | 'any',
+): express.RequestHandler {
   return asyncHandler(async (req: RequestWithAuth, res, next) => {
-    const authHeader = req.headers.authorization || '';
-    if (!authHeader.startsWith('Bearer ')) {
-      res.status(401).json({ error: 'Missing bearer token', code: 'UNAUTHORIZED' });
+    const resolveFallbackCompanyId = async (): Promise<string | null> => {
+      const preferred = await storeRef.current.findCompanyBySlug('arabian-desert-ops');
+      if (preferred) return preferred.id;
+      const all = await storeRef.current.listCompanies();
+      return all[0]?.id ?? null;
+    };
+
+    const cookies = parseCookies(req);
+    const rawTok = cookies[SESSION_COOKIE] || '';
+    if (!rawTok) {
+      if (DIRECT_WORKSPACE_ENABLED && allowedScope !== 'onboarding' && req.headers['x-direct-workspace'] === '1') {
+        const directUser = await resolveDirectWorkspaceUser(
+          storeRef.current,
+          String(req.headers['x-direct-role'] || 'SuperAdmin'),
+        );
+        if (directUser) {
+          let activeCompanyId = directUser.companyId;
+          const requestedCid = String(req.headers['x-company-id'] || '').trim();
+          if (requestedCid) {
+            if (directUser.role !== 'SuperAdmin' && requestedCid !== directUser.companyId) {
+              res.status(403).json({ error: 'Cross-company access denied', code: 'TENANT_FORBIDDEN' });
+              return;
+            }
+            const company = await storeRef.current.getCompanyById(requestedCid);
+            if (company) {
+              activeCompanyId = requestedCid;
+            } else if (directUser.role !== 'SuperAdmin') {
+              res.status(404).json({ error: 'Company not found', code: 'COMPANY_NOT_FOUND' });
+              return;
+            }
+            // For SuperAdmin with a stale X-Company-ID (e.g. after DB switch/restart), keep valid directUser.companyId
+          }
+          req.principal = {
+            sessionId: `direct:${directUser.id}`,
+            scope: 'workspace',
+            userId: directUser.id,
+            companyId: directUser.companyId,
+            activeCompanyId,
+            email: directUser.email,
+            fullName: directUser.fullName,
+            role: directUser.role,
+            permissions: rolePermissions(directUser.role),
+            mustChangePassword: false,
+          };
+          next();
+          return;
+        }
+      }
+      res.status(401).json({ error: 'Authentication required', code: 'UNAUTHORIZED' });
       return;
     }
-    const claims = verifyJwt(authHeader.slice(7).trim(), JWT_SECRET);
-    if (!claims) {
-      res.status(401).json({ error: 'Invalid or expired access token', code: 'INVALID_TOKEN' });
+    const validation = ctx.sessions.validateAndTouch(rawTok);
+    if (!validation.ok) {
+      setSessionCookie(req, res, '', -1);
+      res.status(401).json({ error: `Session invalid or expired (${validation.reason})`, code: validation.reason });
       return;
     }
-    const requestedCid = String(req.headers['x-company-id'] || '').trim();
-    let activeCompanyId = claims.cid;
-    if (requestedCid) {
-      if (claims.role !== 'SuperAdmin' && requestedCid !== claims.cid) {
-        res.status(403).json({ error: 'Cross-company access denied', code: 'TENANT_FORBIDDEN' });
-        return;
-      }
-      const company = await storeRef.current.getCompanyById(requestedCid);
-      if (!company) {
-        res.status(404).json({ error: 'Company not found', code: 'COMPANY_NOT_FOUND' });
-        return;
-      }
-      activeCompanyId = requestedCid;
+    const sess = validation.session;
+    if (allowedScope !== 'any' && sess.scope !== allowedScope) {
+      res.status(403).json({
+        error:
+          sess.scope === 'onboarding'
+            ? 'Restricted onboarding session cannot access workspace routes'
+            : 'Invalid session scope for onboarding portal',
+        code: 'ONBOARDING_SESSION_RESTRICTED',
+      });
+      return;
     }
+
+    if (
+      sess.scope === 'workspace' &&
+      sess.mustChangePassword &&
+      !['/auth/me', '/auth/logout', '/auth/change-password', '/auth/sessions'].some((allowed) => req.path.startsWith(allowed))
+    ) {
+      res.status(403).json({
+        error: 'Temporary password must be changed before continuing',
+        code: 'PASSWORD_CHANGE_REQUIRED',
+      });
+      return;
+    }
+
+    let activeCompanyId = sess.activeCompanyId || sess.companyId;
+    let baseCompanyId = sess.companyId;
+    if (sess.scope === 'workspace') {
+      const existingBase = await storeRef.current.getCompanyById(baseCompanyId);
+      if (!existingBase) {
+        if (sess.role === 'SuperAdmin') {
+          const fallbackCid = await resolveFallbackCompanyId();
+          if (fallbackCid) {
+            const matchedUser =
+              (await storeRef.current.findUserByEmail(sess.email)) ??
+              (await storeRef.current.findUserByEmployeeCode('ADMIN'));
+            ctx.sessions.remapSessionContext(sess.id, {
+              userId: matchedUser?.id,
+              companyId: fallbackCid,
+              activeCompanyId: fallbackCid,
+            });
+            baseCompanyId = fallbackCid;
+            activeCompanyId = fallbackCid;
+          }
+        } else {
+          setSessionCookie(req, res, '', -1);
+          res.status(401).json({ error: 'Session company is no longer active; please sign in again', code: 'SESSION_STALE' });
+          return;
+        }
+      }
+
+      const requestedCid = String(req.headers['x-company-id'] || '').trim();
+      if (requestedCid) {
+        if (sess.role !== 'SuperAdmin' && requestedCid !== baseCompanyId) {
+          res.status(403).json({ error: 'Cross-company access denied', code: 'TENANT_FORBIDDEN' });
+          return;
+        }
+        const company = await storeRef.current.getCompanyById(requestedCid);
+        if (company) {
+          activeCompanyId = requestedCid;
+          ctx.sessions.setActiveCompany(sess.id, activeCompanyId);
+        } else if (sess.role === 'SuperAdmin') {
+          // Stale X-Company-ID (e.g. after switching DB engine or restart): gracefully snap to active store's valid company
+          activeCompanyId = baseCompanyId;
+          ctx.sessions.setActiveCompany(sess.id, activeCompanyId);
+        } else {
+          res.status(404).json({ error: 'Company not found', code: 'COMPANY_NOT_FOUND' });
+          return;
+        }
+      } else {
+        const activeComp = await storeRef.current.getCompanyById(activeCompanyId);
+        if (!activeComp) {
+          activeCompanyId = baseCompanyId;
+          ctx.sessions.setActiveCompany(sess.id, activeCompanyId);
+        }
+      }
+    }
+
     req.principal = {
-      userId: claims.sub,
-      companyId: claims.cid,
+      sessionId: sess.id,
+      scope: sess.scope,
+      invitationId: sess.invitationId,
+      userId: sess.userId,
+      companyId: baseCompanyId,
       activeCompanyId,
-      email: claims.email,
-      fullName: claims.name,
-      role: claims.role as Role,
-      permissions: claims.perms,
+      email: sess.email,
+      fullName: sess.fullName,
+      role: sess.role,
+      permissions: sess.permissions,
+      mustChangePassword: sess.mustChangePassword,
     };
     next();
   });
@@ -247,39 +426,41 @@ function requireModule(storeRef: StoreRef, moduleId: string): express.RequestHan
   });
 }
 
-async function issueSessionTokens(
-  store: DataStore,
-  req: RequestWithAuth,
+function issueWorkspaceSession(
+  ctx: AppContext,
+  req: express.Request,
   res: express.Response,
-  user: { id: string; companyId: string; email: string; fullName: string; role: Role },
-  familyId?: string,
+  user: {
+    id: string;
+    companyId: string;
+    email: string;
+    employeeCode?: string;
+    fullName: string;
+    passwordHash: string;
+    role: Role;
+    active: boolean;
+    mustChangePassword?: boolean;
+    createdAtUtc: string;
+  },
+  companyIdleMinutes?: number,
 ) {
-  const perms = rolePermissions(user.role);
-  const accessToken = signJwt(
-    { sub: user.id, cid: user.companyId, email: user.email, name: user.fullName, role: user.role, perms },
-    JWT_SECRET,
-    ACCESS_TTL_SECONDS,
-  );
-  const rawRefresh = crypto.randomBytes(32).toString('hex');
-  await store.saveRefreshToken({
-    id: uuidv7(),
-    familyId: familyId || uuidv7(),
-    userId: user.id,
-    companyId: user.companyId,
-    tokenHash: sha256Hex(rawRefresh),
-    expiresAtMs: Date.now() + REFRESH_TTL_MS,
-    revokedAtUtc: null,
+  const meta = getClientMeta(req);
+  const { rawToken, session } = ctx.sessions.createWorkspaceSession({
+    user,
+    companyIdleMinutes,
+    userAgent: meta.userAgent,
+    ipAddress: meta.ipAddress,
   });
-  setRefreshCookie(req, res, rawRefresh, Math.floor(REFRESH_TTL_MS / 1000));
+  setSessionCookie(req, res, rawToken, SESSION_COOKIE_MAX_AGE);
   return {
-    accessToken,
     user: {
       userId: user.id,
       companyId: user.companyId,
       email: user.email,
       fullName: user.fullName,
       role: user.role,
-      permissions: perms,
+      permissions: session.permissions,
+      mustChangePassword: session.mustChangePassword,
     },
   };
 }
@@ -363,7 +544,7 @@ function defaultWizardDraft(): WizardDraftPayload {
       weekendDays: ['FRI', 'SAT'],
       retentionDays: 365,
     },
-    enabledModules: ['companies', 'auth', 'worksites', 'employees', 'attendance', 'audit', 'hello'],
+    enabledModules: [...ALL_DEFAULT_MODULES],
     workSites: [
       {
         name: 'Riyadh Olaya HQ',
@@ -673,22 +854,32 @@ async function applyCompanyAndSites(store: DataStore, draft: WizardDraftPayload)
 
   const existingSites = await store.listWorkSites(company.id);
   const existingNames = new Set(existingSites.map((s) => s.name.trim().toLowerCase()));
+  const existingCodes = new Set(existingSites.map((s) => (s.code || '').trim().toUpperCase()).filter(Boolean));
+  let siteSeq = existingSites.length + 1;
   for (const ws of draft.workSites) {
     if (existingNames.has(ws.name.trim().toLowerCase())) continue;
+    let code = `SITE-${String(siteSeq).padStart(2, '0')}`;
+    while (existingCodes.has(code)) {
+      siteSeq += 1;
+      code = `SITE-${String(siteSeq).padStart(2, '0')}`;
+    }
+    existingCodes.add(code);
     await store.createWorkSite({
       id: uuidv7(),
       companyId: company.id,
+      code,
       name: ws.name,
       siteType: ws.siteType,
       timezone: ws.timezone || company.defaultTimezone,
       latitude: ws.latitude,
       longitude: ws.longitude,
-      radiusMeters: ws.radiusMeters,
+      radiusMeters: Math.max(20, ws.radiusMeters || 250),
       verificationMode: ws.verificationMode,
       shiftStartLocal: draft.defaultShift.startLocal,
       shiftEndLocal: draft.defaultShift.endLocal,
       active: true,
       createdAtUtc: nowIso,
+      updatedAtUtc: nowIso,
     });
     existingNames.add(ws.name.trim().toLowerCase());
   }
@@ -728,7 +919,7 @@ async function createDataStore(): Promise<DataStore> {
       console.error(`MongoDB connection failed (${message}); falling back to in-memory store`);
     }
   }
-  return new MemoryStore();
+  return new MemoryStore('./data/companies.json');
 }
 
 async function startServer() {
@@ -737,6 +928,9 @@ async function startServer() {
   if (!SETUP_WIZARD_ENABLED) {
     await ensureDefaultAdminSeed(storeRef.current, cipher);
   }
+
+  const ctx = createAppContext(() => storeRef.current, cipher);
+  await seedModuleSampleData(ctx);
 
   const initialUserCount = await storeRef.current.countUsers();
   if (SETUP_WIZARD_ENABLED && initialUserCount === 0 && !serverCfg.isLocked()) {
@@ -749,10 +943,12 @@ async function startServer() {
     setupTokenMgr.markLocked();
   }
 
-  const authMiddleware = requireAuth(storeRef);
+  const authMiddleware = createSessionMiddleware(storeRef, ctx, 'workspace');
+  const onboardingMiddleware = createSessionMiddleware(storeRef, ctx, 'onboarding');
+  const optionalSessionMiddleware = createSessionMiddleware(storeRef, ctx, 'any');
   const app = express();
   app.set('trust proxy', true);
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '10mb' }));
   app.use((req, res, next) => {
     const reqId = String(req.headers['x-request-id'] || '') || uuidv7();
     res.setHeader('X-Request-ID', reqId);
@@ -1034,7 +1230,8 @@ async function startServer() {
 
       const csrfTok = crypto.randomBytes(24).toString('hex');
       setCsrfCookie(req, res, csrfTok);
-      const session = await issueSessionTokens(storeRef.current, req, res, user);
+      const session = issueWorkspaceSession(ctx, req, res, user, company.signInPolicy.sessionTimeoutMinutes);
+      await seedModuleSampleData(ctx);
       res.status(201).json({ ...session, company, csrfToken: csrfTok });
     }),
   );
@@ -1177,7 +1374,7 @@ async function startServer() {
         ...defaultCompanyPolicies(),
         weekendDays: ['FRI', 'SAT'],
         retentionDays: 365,
-        enabledModules: ['companies', 'auth', 'worksites', 'employees', 'attendance', 'audit', 'hello'],
+        enabledModules: [...ALL_DEFAULT_MODULES],
         createdAtUtc: nowIso,
         updatedAtUtc: nowIso,
       });
@@ -1200,6 +1397,7 @@ async function startServer() {
       if (seedSampleWorkspace !== false) {
         await seedInitialCompaniesAndData(storeRef.current, companyId, userId, user.fullName, user.email, cipher);
       }
+      await seedModuleSampleData(ctx);
 
       serverCfg.markLocked();
       setupTokenMgr.markLocked();
@@ -1216,7 +1414,7 @@ async function startServer() {
 
       const csrfTok = crypto.randomBytes(24).toString('hex');
       setCsrfCookie(req, res, csrfTok);
-      const session = await issueSessionTokens(storeRef.current, req, res, user);
+      const session = issueWorkspaceSession(ctx, req, res, user, 30);
       res.status(201).json({ ...session, csrfToken: csrfTok });
     }),
   );
@@ -1228,9 +1426,30 @@ async function startServer() {
   });
 
   app.post(
+    '/api/v1/auth/direct-workspace',
+    asyncHandler(async (req, res) => {
+      if (!DIRECT_WORKSPACE_ENABLED) {
+        res.status(403).json({ error: 'Direct workspace access is disabled', code: 'FORBIDDEN' });
+        return;
+      }
+      const requestedRole = typeof req.body?.role === 'string' ? req.body.role : 'SuperAdmin';
+      const user = await resolveDirectWorkspaceUser(storeRef.current, requestedRole);
+      if (!user) {
+        res.status(404).json({ error: 'Seeded workspace account unavailable', code: 'NOT_FOUND' });
+        return;
+      }
+      const company = await storeRef.current.getCompanyById(user.companyId);
+      const csrfTok = crypto.randomBytes(24).toString('hex');
+      setCsrfCookie(req, res, csrfTok);
+      const session = issueWorkspaceSession(ctx, req, res, user, company?.signInPolicy?.sessionTimeoutMinutes);
+      res.json({ ...session, csrfToken: csrfTok, directWorkspace: true });
+    }),
+  );
+
+  app.post(
     '/api/v1/auth/login',
     asyncHandler(async (req, res) => {
-      const { identifier, username, email, password } = req.body ?? {};
+      const { companyCode, identifier, username, email, password } = req.body ?? {};
       const loginKey =
         typeof identifier === 'string' && identifier.trim()
           ? identifier.trim()
@@ -1239,97 +1458,48 @@ async function startServer() {
             : typeof email === 'string'
               ? email.trim()
               : '';
-      if (!loginKey || typeof password !== 'string') {
-        res.status(400).json({ error: 'Username / Email / Employee ID and password are required', code: 'INVALID_INPUT' });
+      const result = await ctx.authProvider.authenticate({
+        companyCode: typeof companyCode === 'string' ? companyCode : undefined,
+        identifier: loginKey,
+        password: typeof password === 'string' ? password : '',
+      });
+      if (!result.ok || !result.user) {
+        const status = result.code === 'LOCKED' ? 423 : result.code === 'POLICY_DENIED' ? 403 : 401;
+        res.status(status).json({
+          error: result.error || 'Invalid credentials',
+          code: result.code || 'INVALID_CREDENTIALS',
+          retryAfterSeconds: result.retryAfterSeconds,
+        });
         return;
       }
-      const looksLikeEmail = loginKey.includes('@');
-      const user = looksLikeEmail
-        ? await storeRef.current.findUserByEmail(loginKey)
-        : (await storeRef.current.findUserByEmployeeCode(loginKey)) ?? (await storeRef.current.findUserByEmail(loginKey));
 
-      if (!user || !user.active || !verifyPassword(password, user.passwordHash)) {
-        res.status(401).json({ error: 'Invalid credentials', code: 'INVALID_CREDENTIALS' });
-        return;
-      }
-      const isDefaultAdminLogin = user.role === 'SuperAdmin' && loginKey.toLowerCase() === 'admin';
-      const company = await storeRef.current.getCompanyById(user.companyId);
-      if (company?.signInPolicy && !isDefaultAdminLogin) {
-        if (looksLikeEmail && !company.signInPolicy.allowEmail) {
-          res.status(403).json({ error: 'Email sign-in is disabled by company policy; sign in with Employee ID', code: 'POLICY_DENIED' });
-          return;
-        }
-        if (!looksLikeEmail && !company.signInPolicy.allowEmployeeId) {
-          res.status(403).json({ error: 'Employee ID sign-in is disabled by company policy; sign in with Email', code: 'POLICY_DENIED' });
-          return;
-        }
-      }
       const csrfTok = crypto.randomBytes(24).toString('hex');
       setCsrfCookie(req, res, csrfTok);
-      const session = await issueSessionTokens(storeRef.current, req, res, user);
+      const session = issueWorkspaceSession(ctx, req, res, result.user, result.company?.signInPolicy?.sessionTimeoutMinutes);
       await storeRef.current.appendAudit({
-        companyId: user.companyId,
-        actorUserId: user.id,
-        actorRole: user.role,
+        companyId: result.user.companyId,
+        actorUserId: result.user.id,
+        actorRole: result.user.role,
         action: 'auth.user_logged_in',
         targetType: 'session',
-        targetId: user.id,
-        summary: looksLikeEmail ? 'User signed in via email' : 'User signed in via Employee ID',
+        targetId: result.user.id,
+        summary: `User signed in via ${ctx.authProvider.name} provider (server-side session)`,
       });
       res.json({ ...session, csrfToken: csrfTok });
     }),
   );
 
   app.post(
-    '/api/v1/auth/refresh',
-    asyncHandler(async (req, res) => {
-      const cookies = parseCookies(req);
-      const raw = cookies[REFRESH_COOKIE];
-      if (!raw) {
-        res.status(401).json({ error: 'Missing refresh cookie', code: 'NO_REFRESH_TOKEN' });
-        return;
-      }
-      const stored = await storeRef.current.findRefreshTokenByHash(sha256Hex(raw));
-      if (!stored) {
-        res.status(401).json({ error: 'Invalid refresh token', code: 'REFRESH_INVALID' });
-        return;
-      }
-      if (stored.revokedAtUtc) {
-        await storeRef.current.revokeRefreshFamily(stored.familyId);
-        setRefreshCookie(req, res, '', -1);
-        res.status(401).json({ error: 'Refresh token reuse detected; family revoked', code: 'REFRESH_REUSE' });
-        return;
-      }
-      if (Date.now() > stored.expiresAtMs) {
-        await storeRef.current.revokeRefreshTokenById(stored.id);
-        setRefreshCookie(req, res, '', -1);
-        res.status(401).json({ error: 'Refresh token expired', code: 'REFRESH_EXPIRED' });
-        return;
-      }
-      await storeRef.current.revokeRefreshTokenById(stored.id);
-      const user = await storeRef.current.getUserById(stored.userId);
-      if (!user || !user.active) {
-        res.status(401).json({ error: 'User inactive', code: 'USER_INACTIVE' });
-        return;
-      }
-      const session = await issueSessionTokens(storeRef.current, req, res, user, stored.familyId);
-      res.json(session);
-    }),
-  );
-
-  app.post(
     '/api/v1/auth/logout',
-    authMiddleware,
+    optionalSessionMiddleware,
     asyncHandler(async (req, res) => {
       const cookies = parseCookies(req);
-      const raw = cookies[REFRESH_COOKIE];
+      const raw = cookies[SESSION_COOKIE];
       if (raw) {
-        const stored = await storeRef.current.findRefreshTokenByHash(sha256Hex(raw));
-        if (stored) {
-          await storeRef.current.revokeRefreshFamily(stored.familyId);
-        }
+        ctx.sessions.revokeByRawToken(raw);
       }
-      setRefreshCookie(req, res, '', -1);
+      setSessionCookie(req, res, '', -1);
+      setCsrfCookie(req, res, '', -1);
       res.status(204).end();
     }),
   );
@@ -1355,6 +1525,7 @@ async function startServer() {
           fullName: p.fullName,
           role: p.role,
           permissions: p.permissions,
+          mustChangePassword: p.mustChangePassword,
         },
         menu,
       });
@@ -1479,7 +1650,7 @@ async function startServer() {
           return;
         }
       } else {
-        nextStore = new MemoryStore();
+        nextStore = new MemoryStore('./data/companies.json');
       }
 
       serverCfg.saveDatabaseConfig({
@@ -1493,6 +1664,7 @@ async function startServer() {
         mysqlPassword: rawMysqlPwd || undefined,
       });
 
+      const prevActiveCompany = await storeRef.current.getCompanyById(p.activeCompanyId).catch(() => null);
       const prevAdapter = storeRef.current.adapterName;
       const prevStore = storeRef.current;
       storeRef.current = nextStore;
@@ -1502,14 +1674,42 @@ async function startServer() {
       if (!SETUP_WIZARD_ENABLED) {
         await ensureDefaultAdminSeed(storeRef.current, cipher);
       }
+      await seedModuleSampleData(ctx);
 
       const companies = await storeRef.current.listCompanies();
-      const auditCompanyId = companies[0]?.id || p.activeCompanyId;
-      if (auditCompanyId) {
+      const matchedCompany =
+        (prevActiveCompany?.slug ? companies.find((c) => c.slug === prevActiveCompany.slug) : undefined) ||
+        companies.find((c) => c.slug === 'arabian-desert-ops') ||
+        companies[0];
+      const nextActiveCompanyId = matchedCompany?.id || '';
+      const validCompanyIds = new Set(companies.map((c) => c.id));
+      const matchedCallerUser =
+        (await storeRef.current.findUserByEmail(p.email)) ??
+        (await storeRef.current.findUserByEmployeeCode('ADMIN'));
+
+      if (nextActiveCompanyId) {
+        ctx.sessions.remapAllWorkspaceSessions((s) => {
+          if (s.id === p.sessionId) {
+            return {
+              userId: matchedCallerUser?.id ?? s.userId,
+              companyId: nextActiveCompanyId,
+              activeCompanyId: nextActiveCompanyId,
+            };
+          }
+          if (!validCompanyIds.has(s.companyId) || !validCompanyIds.has(s.activeCompanyId)) {
+            return s.role === 'SuperAdmin'
+              ? { companyId: nextActiveCompanyId, activeCompanyId: nextActiveCompanyId }
+              : 'revoke';
+          }
+          return null;
+        });
+      }
+
+      if (nextActiveCompanyId) {
         await storeRef.current
           .appendAudit({
-            companyId: auditCompanyId,
-            actorUserId: p.userId,
+            companyId: nextActiveCompanyId,
+            actorUserId: matchedCallerUser?.id || p.userId,
             actorRole: p.role,
             action: 'system.database_switched',
             targetType: 'database',
@@ -1524,6 +1724,7 @@ async function startServer() {
       res.json({
         activeAdapter: storeRef.current.adapterName,
         activeDatabase: storeRef.current.databaseName,
+        activeCompanyId: nextActiveCompanyId || undefined,
         config: serverCfg.status(),
         message: `Active database switched to ${storeRef.current.adapterName} (${storeRef.current.databaseName})`,
       });
@@ -1576,11 +1777,12 @@ async function startServer() {
         ...defaultCompanyPolicies(),
         weekendDays: Array.isArray(weekendDays) && weekendDays.length ? weekendDays.map(String) : ['FRI', 'SAT'],
         retentionDays: typeof retentionDays === 'number' && retentionDays >= 30 ? retentionDays : 365,
-        enabledModules: ['companies', 'auth', 'worksites', 'employees', 'attendance', 'audit', 'hello'],
+        enabledModules: [...ALL_DEFAULT_MODULES],
         createdAtUtc: nowIso,
         updatedAtUtc: nowIso,
       };
       await storeRef.current.createCompany(company);
+      await seedModuleSampleData(ctx);
       await storeRef.current.appendAudit({
         companyId: company.id,
         actorUserId: req.principal!.userId,
@@ -1594,127 +1796,14 @@ async function startServer() {
     }),
   );
 
-  app.patch(
-    '/api/v1/companies/:companyId/settings',
-    authMiddleware,
-    requirePermission('companies:settings'),
-    asyncHandler(async (req, res) => {
-      const companyId = String(req.params.companyId || '');
-      const p = req.principal!;
-      if (p.role !== 'SuperAdmin' && p.companyId !== companyId) {
-        res.status(403).json({ error: 'Cannot update another company', code: 'TENANT_FORBIDDEN' });
-        return;
-      }
-      const existing = await storeRef.current.getCompanyById(companyId);
-      if (!existing) {
-        res.status(404).json({ error: 'Company not found', code: 'NOT_FOUND' });
-        return;
-      }
-      const beforeSnapshot = {
-        defaultTimezone: existing.defaultTimezone,
-        defaultLanguage: existing.defaultLanguage,
-        weekendDays: [...existing.weekendDays],
-        retentionDays: existing.retentionDays,
-        enabledModules: [...existing.enabledModules],
-      };
-      const {
-        name,
-        logoDataUrl,
-        defaultTimezone,
-        defaultLanguage,
-        weekendDays,
-        retentionDays,
-        enabledModules,
-        departments,
-        defaultShift,
-        signInPolicy,
-        emailSettings,
-        reason,
-      } = req.body ?? {};
-      if (typeof name === 'string' && name.trim()) {
-        existing.name = name.trim();
-      }
-      if (logoDataUrl !== undefined) {
-        existing.logoDataUrl = sanitizeLogoDataUrl(logoDataUrl);
-      }
-      if (typeof defaultTimezone === 'string') {
-        try {
-          new Intl.DateTimeFormat('en-US', { timeZone: defaultTimezone });
-          existing.defaultTimezone = defaultTimezone;
-        } catch {
-          res.status(400).json({ error: 'Invalid IANA timezone', code: 'INVALID_TIMEZONE' });
-          return;
-        }
-      }
-      if (defaultLanguage === 'en' || defaultLanguage === 'ar') {
-        existing.defaultLanguage = defaultLanguage;
-      }
-      if (Array.isArray(weekendDays)) {
-        existing.weekendDays = weekendDays.map((d) => String(d).toUpperCase());
-      }
-      if (typeof retentionDays === 'number' && retentionDays >= 30) {
-        existing.retentionDays = retentionDays;
-      }
-      if (Array.isArray(enabledModules)) {
-        const next = new Set(enabledModules.map(String));
-        next.add('companies');
-        next.add('auth');
-        existing.enabledModules = Array.from(next);
-      }
-      if (Array.isArray(departments)) {
-        existing.departments = departments.map((d) => String(d).trim()).filter(Boolean);
-      }
-      if (defaultShift && typeof defaultShift === 'object') {
-        existing.defaultShift = {
-          startLocal: String(defaultShift.startLocal || existing.defaultShift.startLocal),
-          endLocal: String(defaultShift.endLocal || existing.defaultShift.endLocal),
-          graceMinutes: Number(defaultShift.graceMinutes ?? existing.defaultShift.graceMinutes),
-        };
-      }
-      if (signInPolicy && typeof signInPolicy === 'object') {
-        existing.signInPolicy = {
-          allowEmail: signInPolicy.allowEmail !== false,
-          allowEmployeeId: signInPolicy.allowEmployeeId !== false,
-          minPasswordLength: Math.max(8, Number(signInPolicy.minPasswordLength) || existing.signInPolicy.minPasswordLength),
-          requireUppercase: signInPolicy.requireUppercase !== false,
-          requireNumber: signInPolicy.requireNumber !== false,
-          sessionTimeoutMinutes: Math.max(5, Number(signInPolicy.sessionTimeoutMinutes) || existing.signInPolicy.sessionTimeoutMinutes),
-          ssoStatus: 'coming_soon',
-        };
-      }
-      if (emailSettings && typeof emailSettings === 'object') {
-        existing.emailSettings = {
-          enabled: Boolean(emailSettings.enabled),
-          provider: String(emailSettings.provider || existing.emailSettings.provider || 'smtp'),
-          host: String(emailSettings.host || ''),
-          port: Number(emailSettings.port || 587),
-          username: String(emailSettings.username || ''),
-          fromEmail: String(emailSettings.fromEmail || ''),
-          useTls: emailSettings.useTls !== false,
-          hasPassword: Boolean(emailSettings.hasPassword || existing.emailSettings.hasPassword),
-        };
-      }
-      existing.updatedAtUtc = new Date().toISOString();
-      await storeRef.current.updateCompany(existing);
-      await storeRef.current.appendAudit({
-        companyId: existing.id,
-        actorUserId: p.userId,
-        actorRole: p.role,
-        action: 'companies.settings_updated',
-        targetType: 'company',
-        targetId: existing.id,
-        summary: 'Updated company timezone, weekend, retention, policies, or enabled modules',
-        before: beforeSnapshot,
-        after: {
-          defaultTimezone: existing.defaultTimezone,
-          defaultLanguage: existing.defaultLanguage,
-          weekendDays: [...existing.weekendDays],
-          retentionDays: existing.retentionDays,
-          enabledModules: [...existing.enabledModules],
-        },
-        reason: typeof reason === 'string' && reason.trim() ? reason.trim() : 'Company configuration updated',
-      });
-      res.json(existing);
+  app.use(
+    '/api/v1',
+    createCompanyRouter({
+      ctx,
+      authMiddleware,
+      requirePermission,
+      asyncHandler,
+      getStore: () => storeRef.current,
     }),
   );
 
@@ -1836,64 +1925,15 @@ async function startServer() {
     }),
   );
 
-  app.get(
-    '/api/v1/worksites',
-    authMiddleware,
-    requireModule(storeRef, 'worksites'),
-    requirePermission('worksites:read'),
-    asyncHandler(async (req, res) => {
-      const items = await storeRef.current.listWorkSites(req.principal!.activeCompanyId);
-      res.json({ items });
-    }),
-  );
-
-  app.post(
-    '/api/v1/worksites',
-    authMiddleware,
-    requireModule(storeRef, 'worksites'),
-    requirePermission('worksites:write'),
-    asyncHandler(async (req, res) => {
-      const cid = req.principal!.activeCompanyId;
-      const { name, siteType, timezone, latitude, longitude, radiusMeters, verificationMode, shiftStartLocal, shiftEndLocal } = req.body ?? {};
-      if (typeof name !== 'string' || !name.trim()) {
-        res.status(400).json({ error: 'Work site name is required', code: 'INVALID_WORKSITE' });
-        return;
-      }
-      const tz = typeof timezone === 'string' && timezone.trim() ? timezone.trim() : 'Asia/Riyadh';
-      try {
-        new Intl.DateTimeFormat('en-US', { timeZone: tz });
-      } catch {
-        res.status(400).json({ error: 'Invalid IANA timezone', code: 'INVALID_TIMEZONE' });
-        return;
-      }
-      const ws = {
-        id: uuidv7(),
-        companyId: cid,
-        name: name.trim(),
-        siteType: siteType === 'remote_area' ? ('remote_area' as const) : ('office' as const),
-        timezone: tz,
-        latitude: Number(latitude) || 24.7136,
-        longitude: Number(longitude) || 46.6753,
-        radiusMeters: Math.max(50, Number(radiusMeters) || 250),
-        verificationMode: (['geofence', 'remote_reason', 'supervisor_approval'].includes(verificationMode)
-          ? verificationMode
-          : 'geofence') as 'geofence' | 'remote_reason' | 'supervisor_approval',
-        shiftStartLocal: typeof shiftStartLocal === 'string' && shiftStartLocal ? shiftStartLocal : '08:30',
-        shiftEndLocal: typeof shiftEndLocal === 'string' && shiftEndLocal ? shiftEndLocal : '17:00',
-        active: true,
-        createdAtUtc: new Date().toISOString(),
-      };
-      await storeRef.current.createWorkSite(ws);
-      await storeRef.current.appendAudit({
-        companyId: cid,
-        actorUserId: req.principal!.userId,
-        actorRole: req.principal!.role,
-        action: 'worksites.created',
-        targetType: 'worksite',
-        targetId: ws.id,
-        summary: `Created ${ws.siteType} work site ${ws.name}`,
-      });
-      res.status(201).json(ws);
+  app.use(
+    '/api/v1',
+    createWorkSiteRouter({
+      ctx,
+      authMiddleware,
+      requireModule: (moduleId: string) => requireModule(storeRef, moduleId),
+      requirePermission,
+      asyncHandler,
+      getStore: () => storeRef.current,
     }),
   );
 
@@ -1903,20 +1943,30 @@ async function startServer() {
     requireModule(storeRef, 'employees'),
     requirePermission('employees:read'),
     asyncHandler(async (req, res) => {
-      const cid = req.principal!.activeCompanyId;
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
       const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
       const searchHash = q ? cipher.searchHash(q) : '';
-      const rows = await storeRef.current.listEmployees(cid, q, searchHash);
+      const allInCompany = await storeRef.current.listEmployees(cid, '', '');
+      const visibleSet = getVisibleTeamUserIds(p, allInCompany);
+      const rows = (await storeRef.current.listEmployees(cid, q, searchHash)).filter(
+        (e) => !visibleSet || visibleSet.has(e.userId),
+      );
       const items = rows.map((e) => ({
         id: e.id,
         companyId: e.companyId,
         userId: e.userId,
         employeeCode: e.employeeCode,
         fullName: e.fullName,
+        fullNameAr: e.fullNameAr,
         email: e.email,
         role: e.role,
         department: e.department,
         workSiteId: e.workSiteId,
+        managerId: e.managerId,
+        joiningDate: e.joiningDate,
+        shiftId: e.shiftId,
+        geofenceZoneId: e.geofenceZoneId,
         nationalIdMasked: e.nationalIdMasked,
         mobileMasked: e.mobileMasked,
         consentRecordedAtUtc: e.consentRecordedAtUtc,
@@ -2034,7 +2084,10 @@ async function startServer() {
     asyncHandler(async (req, res) => {
       const p = req.principal!;
       const cid = p.activeCompanyId;
-      const items = await storeRef.current.listAttendance(cid, p.role === 'Employee' ? p.userId : undefined);
+      const employees = await storeRef.current.listEmployees(cid, '', '');
+      const visibleSet = getVisibleTeamUserIds(p, employees);
+      const all = await storeRef.current.listAttendance(cid, p.role === 'Employee' ? p.userId : undefined);
+      const items = visibleSet ? all.filter((rec) => visibleSet.has(rec.employeeId)) : all;
       res.json({ items });
     }),
   );
@@ -2056,6 +2109,10 @@ async function startServer() {
       const site = await storeRef.current.getWorkSiteById(cid, String(workSiteId || ''));
       if (!site) {
         res.status(400).json({ error: 'Select a valid work site for this company', code: 'INVALID_WORKSITE' });
+        return;
+      }
+      if (!site.active) {
+        res.status(400).json({ error: 'This work site is inactive and cannot accept new check-ins.', code: 'WORKSITE_INACTIVE' });
         return;
       }
       const isRemote = mode === 'remote_no_biometric' || site.siteType === 'remote_area';
@@ -2082,6 +2139,8 @@ async function startServer() {
         }
       }
 
+      const siteZones = ctx.geofence.listZones(cid, site.id);
+      const primaryZone = siteZones[0];
       const now = new Date();
       const company = await storeRef.current.getCompanyById(cid);
       const weekday = getLocalWeekdayCode(now, site.timezone);
@@ -2106,6 +2165,31 @@ async function startServer() {
         status,
         approvalStatus,
         distanceMeters,
+        checkedZoneId: primaryZone?.id ?? site.id,
+        checkedZoneName: primaryZone?.name ?? site.name,
+        checkedZoneSnapshot: primaryZone
+          ? {
+              id: primaryZone.id,
+              name: primaryZone.name,
+              shape: primaryZone.shape,
+              centerLat: primaryZone.centerLat,
+              centerLng: primaryZone.centerLng,
+              radiusMeters: primaryZone.radiusMeters,
+              verticesCount: primaryZone.vertices.length,
+              outsidePolicy: primaryZone.outsidePolicy,
+              maxAccuracyMeters: primaryZone.maxAccuracyMeters,
+            }
+          : {
+              id: site.id,
+              name: site.name,
+              shape: 'circle' as const,
+              centerLat: site.latitude,
+              centerLng: site.longitude,
+              radiusMeters: site.radiusMeters,
+              verticesCount: 0,
+              outsidePolicy: isRemote ? ('require_reason_and_approval' as const) : ('allow_and_flag' as const),
+              maxAccuracyMeters: 150,
+            },
         remoteNote: typeof remoteNote === 'string' ? remoteNote.trim() : '',
         workedMinutes: 0,
       };
@@ -2256,6 +2340,20 @@ async function startServer() {
     }),
   );
 
+  app.use(
+    '/api/v1',
+    createModulesRouter(ctx, {
+      authMiddleware,
+      onboardingMiddleware,
+      optionalSessionMiddleware,
+      requirePermission,
+      requireModule: (moduleId: string) => requireModule(storeRef, moduleId),
+      asyncHandler,
+      setSessionCookie,
+      setCsrfCookie,
+    }),
+  );
+
   app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     const message = err instanceof Error ? err.message : 'Internal server error';
     res.status(500).json({ error: message, code: 'INTERNAL_ERROR', requestId: res.getHeader('X-Request-ID') });
@@ -2263,7 +2361,7 @@ async function startServer() {
 
   if (!IS_PROD) {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, allowedHosts: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);

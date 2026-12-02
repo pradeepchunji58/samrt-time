@@ -10,6 +10,7 @@ import (
 	authHttp "smart-attendance/internal/modules/auth/http"
 	"smart-attendance/internal/modules/setup/domain"
 	"smart-attendance/internal/modules/setup/service"
+	"smart-attendance/internal/platform/crypto"
 	"smart-attendance/internal/platform/httpx"
 	"smart-attendance/internal/platform/security"
 )
@@ -137,23 +138,15 @@ func (h *Handler) applyFirstRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if res.AdminSession != nil {
-		sameSite := http.SameSiteLaxMode
-		if h.cookieSecure {
-			sameSite = http.SameSiteNoneMode
+		security.WriteSessionCookie(w, r, h.cookieSecure, res.AdminSession.RawSessionToken, 12*time.Hour)
+		csrfTok, _ := crypto.RandomTokenHex(24)
+		if csrfTok != "" {
+			security.WriteCSRFCookie(w, r, h.cookieSecure, authHttp.CSRFCookieName, csrfTok, time.Hour)
 		}
-		http.SetCookie(w, &http.Cookie{
-			Name:     authHttp.RefreshCookieName,
-			Value:    res.AdminSession.RefreshToken,
-			Path:     "/api/v1/auth",
-			HttpOnly: true,
-			Secure:   h.cookieSecure,
-			SameSite: sameSite,
-			MaxAge:   int((7 * 24 * time.Hour).Seconds()),
-		})
 		httpx.WriteJSON(w, http.StatusCreated, map[string]any{
-			"company":     res.Company,
-			"accessToken": res.AdminSession.AccessToken,
-			"user":        res.AdminSession.Principal,
+			"company":   res.Company,
+			"csrfToken": csrfTok,
+			"user":      res.AdminSession.Principal,
 		})
 		return
 	}

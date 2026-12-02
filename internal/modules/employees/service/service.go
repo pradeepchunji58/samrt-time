@@ -42,11 +42,17 @@ func NewService(
 
 type CreateInput struct {
 	UserID          string
+	EmployeeCode    string
 	FullName        string
+	FullNameAR      string
 	Email           string
 	Role            security.Role
 	Department      string
 	WorkSiteID      string
+	ManagerID       string
+	JoiningDate     string
+	ShiftID         string
+	GeofenceZoneID  string
 	NationalID      string
 	Mobile          string
 	ConsentAccepted bool
@@ -84,11 +90,17 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (domain.EmployeeDT
 		ID:                   id.MustNewV7(),
 		CompanyID:            cid,
 		UserID:               in.UserID,
+		EmployeeCode:         strings.TrimSpace(in.EmployeeCode),
 		FullName:             strings.TrimSpace(in.FullName),
+		FullNameAR:           strings.TrimSpace(in.FullNameAR),
 		Email:                strings.ToLower(strings.TrimSpace(in.Email)),
 		Role:                 in.Role,
 		Department:           strings.TrimSpace(in.Department),
 		WorkSiteID:           in.WorkSiteID,
+		ManagerID:            in.ManagerID,
+		JoiningDate:          in.JoiningDate,
+		ShiftID:              in.ShiftID,
+		GeofenceZoneID:       in.GeofenceZoneID,
 		NationalIDEncrypted:  nidEnc,
 		NationalIDHash:       s.cipher.SearchHash(in.NationalID),
 		NationalIDMasked:     crypto.MaskTail(in.NationalID, 4),
@@ -130,11 +142,38 @@ func (s *Service) List(ctx context.Context, query string) ([]domain.EmployeeDTO,
 	if err != nil {
 		return nil, err
 	}
+	actor, hasActor := security.PrincipalFromContext(ctx)
 	out := make([]domain.EmployeeDTO, 0, len(rows))
 	for _, r := range rows {
+		if hasActor && actor.Role == security.RoleManager {
+			if r.UserID != actor.UserID && r.ManagerID != actor.UserID {
+				continue
+			}
+		}
 		out = append(out, r.ToDTO())
 	}
 	return out, nil
+}
+
+// VisibleTeamUserIDs returns the user IDs visible to the given principal (Manager sees self + direct reports).
+func (s *Service) VisibleTeamUserIDs(ctx context.Context, actor security.Principal) (map[string]bool, error) {
+	if actor.Role == security.RoleEmployee {
+		return map[string]bool{actor.UserID: true}, nil
+	}
+	if actor.Role != security.RoleManager {
+		return nil, nil // nil means unrestricted within company
+	}
+	rows, err := s.repo.List(ctx, "", "")
+	if err != nil {
+		return nil, err
+	}
+	visible := map[string]bool{actor.UserID: true}
+	for _, r := range rows {
+		if r.ManagerID == actor.UserID {
+			visible[r.UserID] = true
+		}
+	}
+	return visible, nil
 }
 
 func (s *Service) FindByUserID(ctx context.Context, userID string) (domain.EmployeeDTO, error) {

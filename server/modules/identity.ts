@@ -1,0 +1,473 @@
+import { generateOpaqueToken, sha256Hex, uuidv7, verifyPassword } from '../crypto.ts';
+import type { Company, DataStore, EmployeeRecord, Role, User } from '../store.ts';
+import { rolePermissions } from '../store.ts';
+
+export interface PasswordCredentials {
+  companyCode?: string;
+  identifier: string;
+  password: string;
+  nowMs?: number;
+}
+
+export interface AuthResult {
+  ok: boolean;
+  user?: User;
+  company?: Company;
+  code?: 'INVALID_CREDENTIALS' | 'LOCKED' | 'COMPANY_NOT_FOUND' | 'POLICY_DENIED' | 'TENANT_FORBIDDEN' | 'USER_INACTIVE';
+  error?: string;
+  retryAfterSeconds?: number;
+}
+
+/**
+ * AuthProvider defines the authentication abstraction.
+ * Only PasswordAuthProvider is implemented (no JWT, OAuth, Google, or SSO).
+ */
+export interface AuthProvider {
+  readonly name: 'password';
+  authenticate(creds: PasswordCredentials): Promise<AuthResult>;
+}
+
+export interface ServerSession {
+  id: string;
+  tokenHash: string;
+  scope: 'workspace' | 'onboarding';
+  userId: string;
+  companyId: string;
+  activeCompanyId: string;
+  invitationId?: string;
+  email: string;
+  fullName: string;
+  role: Role;
+  permissions: string[];
+  mustChangePassword: boolean;
+  deviceLabel: string;
+  userAgent: string;
+  ipAddress: string;
+  createdAtMs: number;
+  lastSeenAtMs: number;
+  idleExpiresAtMs: number;
+  absoluteExpiresAtMs: number;
+  revokedAtUtc: string | null;
+}
+
+export interface PublicSessionDevice {
+  id: string;
+  deviceLabel: string;
+  ipAddress: string;
+  createdAtUtc: string;
+  lastSeenAtUtc: string;
+  idleExpiresAtUtc: string;
+  absoluteExpiresAtUtc: string;
+  current: boolean;
+  revoked: boolean;
+}
+
+export class LockoutTracker {
+  private readonly records = new Map<string, { failures: number; lockedUntilMs: number }>();
+  private readonly maxFailures: number;
+  private readonly lockoutMs: number;
+
+  constructor(maxFailures = 5, lockoutMs = 15 * 60 * 1000) {
+    this.maxFailures = maxFailures;
+    this.lockoutMs = lockoutMs;
+  }
+
+  private key(companyId: string, identifier: string): string {
+    return `${companyId}:${identifier.trim().toLowerCase()}`;
+  }
+
+  check(companyId: string, identifier: string, nowMs = Date.now()): { locked: boolean; retryAfterSeconds?: number } {
+    const k = this.key(companyId, identifier);
+    const rec = this.records.get(k);
+    if (!rec) return { locked: false };
+    if (rec.lockedUntilMs > nowMs) {
+      return { locked: true, retryAfterSeconds: Math.ceil((rec.lockedUntilMs - nowMs) / 1000) };
+    }
+    if (rec.lockedUntilMs > 0 && rec.lockedUntilMs <= nowMs) {
+      this.records.delete(k);
+    }
+    return { locked: false };
+  }
+
+  recordFailure(companyId: string, identifier: string, nowMs = Date.now()): { locked: boolean; failures: number; retryAfterSeconds?: number } {
+    const k = this.key(companyId, identifier);
+    const cur = this.records.get(k) ?? { failures: 0, lockedUntilMs: 0 };
+    if (cur.lockedUntilMs > nowMs) {
+      return { locked: true, failures: cur.failures, retryAfterSeconds: Math.ceil((cur.lockedUntilMs - nowMs) / 1000) };
+    }
+    const failures = cur.failures + 1;
+    if (failures >= this.maxFailures) {
+      const lockedUntilMs = nowMs + this.lockoutMs;
+      this.records.set(k, { failures, lockedUntilMs });
+      return { locked: true, failures, retryAfterSeconds: Math.ceil(this.lockoutMs / 1000) };
+    }
+    this.records.set(k, { failures, lockedUntilMs: 0 });
+    return { locked: false, failures };
+  }
+
+  clear(companyId: string, identifier: string): void {
+    this.records.delete(this.key(companyId, identifier));
+  }
+}
+
+export function summarizeUserAgent(ua: string): string {
+  const clean = (ua || '').trim();
+  if (!clean) return 'Unknown browser';
+  const browser = clean.includes('Edg/')
+    ? 'Edge'
+    : clean.includes('Chrome/')
+      ? 'Chrome'
+      : clean.includes('Firefox/')
+        ? 'Firefox'
+        : clean.includes('Safari/')
+          ? 'Safari'
+          : 'Client';
+  const os = clean.includes('iPhone') || clean.includes('iPad')
+    ? 'iOS'
+    : clean.includes('Android')
+      ? 'Android'
+      : clean.includes('Mac OS')
+        ? 'macOS'
+        : clean.includes('Windows')
+          ? 'Windows'
+          : clean.includes('Linux')
+            ? 'Linux'
+            : 'Device';
+  return `${browser} on ${os}`;
+}
+
+export class ServerSessionStore {
+  private readonly byId = new Map<string, ServerSession>();
+  private readonly idByTokenHash = new Map<string, string>();
+  private readonly defaultIdleMs: number;
+  private readonly defaultAbsoluteMs: number;
+
+  constructor(defaultIdleMs = 30 * 60 * 1000, defaultAbsoluteMs = 12 * 60 * 60 * 1000) {
+    this.defaultIdleMs = defaultIdleMs;
+    this.defaultAbsoluteMs = defaultAbsoluteMs;
+  }
+
+  createWorkspaceSession(params: {
+    user: User;
+    companyIdleMinutes?: number;
+    userAgent: string;
+    ipAddress: string;
+    nowMs?: number;
+  }): { rawToken: string; session: ServerSession } {
+    const nowMs = params.nowMs ?? Date.now();
+    const idleMs = Math.max(5, params.companyIdleMinutes || 30) * 60 * 1000;
+    const rawToken = generateOpaqueToken(32);
+    const tokenHash = sha256Hex(rawToken);
+    const id = uuidv7();
+    const session: ServerSession = {
+      id,
+      tokenHash,
+      scope: 'workspace',
+      userId: params.user.id,
+      companyId: params.user.companyId,
+      activeCompanyId: params.user.companyId,
+      email: params.user.email,
+      fullName: params.user.fullName,
+      role: params.user.role,
+      permissions: rolePermissions(params.user.role),
+      mustChangePassword: Boolean(params.user.mustChangePassword),
+      deviceLabel: summarizeUserAgent(params.userAgent),
+      userAgent: params.userAgent,
+      ipAddress: params.ipAddress,
+      createdAtMs: nowMs,
+      lastSeenAtMs: nowMs,
+      idleExpiresAtMs: nowMs + (idleMs || this.defaultIdleMs),
+      absoluteExpiresAtMs: nowMs + this.defaultAbsoluteMs,
+      revokedAtUtc: null,
+    };
+    this.byId.set(id, session);
+    this.idByTokenHash.set(tokenHash, id);
+    return { rawToken, session };
+  }
+
+  createOnboardingSession(params: {
+    invitationId: string;
+    companyId: string;
+    email: string;
+    fullName: string;
+    userAgent: string;
+    ipAddress: string;
+    nowMs?: number;
+  }): { rawToken: string; session: ServerSession } {
+    const nowMs = params.nowMs ?? Date.now();
+    const rawToken = generateOpaqueToken(32);
+    const tokenHash = sha256Hex(rawToken);
+    const id = uuidv7();
+    const session: ServerSession = {
+      id,
+      tokenHash,
+      scope: 'onboarding',
+      userId: `onboarding:${params.invitationId}`,
+      companyId: params.companyId,
+      activeCompanyId: params.companyId,
+      invitationId: params.invitationId,
+      email: params.email,
+      fullName: params.fullName,
+      role: 'Employee',
+      permissions: ['onboarding:portal'],
+      mustChangePassword: false,
+      deviceLabel: summarizeUserAgent(params.userAgent),
+      userAgent: params.userAgent,
+      ipAddress: params.ipAddress,
+      createdAtMs: nowMs,
+      lastSeenAtMs: nowMs,
+      idleExpiresAtMs: nowMs + 60 * 60 * 1000,
+      absoluteExpiresAtMs: nowMs + 4 * 60 * 60 * 1000,
+      revokedAtUtc: null,
+    };
+    this.byId.set(id, session);
+    this.idByTokenHash.set(tokenHash, id);
+    return { rawToken, session };
+  }
+
+  validateAndTouch(
+    rawToken: string,
+    nowMs = Date.now(),
+    idleMinutesOverride?: number,
+  ): { ok: true; session: ServerSession } | { ok: false; reason: 'NOT_FOUND' | 'REVOKED' | 'IDLE_EXPIRED' | 'ABSOLUTE_EXPIRED' } {
+    if (!rawToken) return { ok: false, reason: 'NOT_FOUND' };
+    const tokenHash = sha256Hex(rawToken);
+    const id = this.idByTokenHash.get(tokenHash);
+    if (!id) return { ok: false, reason: 'NOT_FOUND' };
+    const session = this.byId.get(id);
+    if (!session) return { ok: false, reason: 'NOT_FOUND' };
+    if (session.revokedAtUtc) return { ok: false, reason: 'REVOKED' };
+    if (nowMs > session.absoluteExpiresAtMs) return { ok: false, reason: 'ABSOLUTE_EXPIRED' };
+    if (nowMs > session.idleExpiresAtMs) return { ok: false, reason: 'IDLE_EXPIRED' };
+
+    const idleMs = idleMinutesOverride ? Math.max(5, idleMinutesOverride) * 60 * 1000 : this.defaultIdleMs;
+    session.lastSeenAtMs = nowMs;
+    session.idleExpiresAtMs = Math.min(session.absoluteExpiresAtMs, nowMs + idleMs);
+    return { ok: true, session };
+  }
+
+  setMustChangePassword(userId: string, mustChange: boolean): void {
+    for (const s of this.byId.values()) {
+      if (s.userId === userId && !s.revokedAtUtc) {
+        s.mustChangePassword = mustChange;
+      }
+    }
+  }
+
+  setActiveCompany(sessionId: string, companyId: string): void {
+    const s = this.byId.get(sessionId);
+    if (s) {
+      s.activeCompanyId = companyId;
+      if (s.role === 'SuperAdmin') {
+        s.companyId = companyId;
+      }
+    }
+  }
+
+  remapSessionContext(sessionId: string, next: { userId?: string; companyId: string; activeCompanyId?: string }): void {
+    const s = this.byId.get(sessionId);
+    if (!s) return;
+    if (next.userId) s.userId = next.userId;
+    s.companyId = next.companyId;
+    s.activeCompanyId = next.activeCompanyId || next.companyId;
+  }
+
+  remapAllWorkspaceSessions(
+    resolver: (s: ServerSession) => { userId?: string; companyId: string; activeCompanyId?: string } | 'revoke' | null,
+  ): void {
+    const nowIso = new Date().toISOString();
+    for (const s of this.byId.values()) {
+      if (s.scope !== 'workspace' || s.revokedAtUtc) continue;
+      const decision = resolver(s);
+      if (decision === 'revoke') {
+        s.revokedAtUtc = nowIso;
+      } else if (decision) {
+        if (decision.userId) s.userId = decision.userId;
+        s.companyId = decision.companyId;
+        s.activeCompanyId = decision.activeCompanyId || decision.companyId;
+      }
+    }
+  }
+
+  revokeByRawToken(rawToken: string): void {
+    if (!rawToken) return;
+    const id = this.idByTokenHash.get(sha256Hex(rawToken));
+    if (id) {
+      const s = this.byId.get(id);
+      if (s && !s.revokedAtUtc) s.revokedAtUtc = new Date().toISOString();
+    }
+  }
+
+  revokeSessionForUser(sessionId: string, userId: string): boolean {
+    const s = this.byId.get(sessionId);
+    if (!s || s.userId !== userId) return false;
+    if (!s.revokedAtUtc) {
+      s.revokedAtUtc = new Date().toISOString();
+    }
+    return true;
+  }
+
+  revokeOtherSessionsForUser(keepSessionId: string, userId: string): number {
+    let count = 0;
+    const nowIso = new Date().toISOString();
+    for (const s of this.byId.values()) {
+      if (s.userId === userId && s.id !== keepSessionId && !s.revokedAtUtc) {
+        s.revokedAtUtc = nowIso;
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  revokeAllForUser(userId: string): void {
+    const nowIso = new Date().toISOString();
+    for (const s of this.byId.values()) {
+      if (s.userId === userId && !s.revokedAtUtc) {
+        s.revokedAtUtc = nowIso;
+      }
+    }
+  }
+
+  listDevicesForUser(userId: string, currentSessionId: string): PublicSessionDevice[] {
+    const list: PublicSessionDevice[] = [];
+    for (const s of this.byId.values()) {
+      if (s.userId !== userId || s.scope !== 'workspace') continue;
+      list.push({
+        id: s.id,
+        deviceLabel: s.deviceLabel,
+        ipAddress: s.ipAddress,
+        createdAtUtc: new Date(s.createdAtMs).toISOString(),
+        lastSeenAtUtc: new Date(s.lastSeenAtMs).toISOString(),
+        idleExpiresAtUtc: new Date(s.idleExpiresAtMs).toISOString(),
+        absoluteExpiresAtUtc: new Date(s.absoluteExpiresAtMs).toISOString(),
+        current: s.id === currentSessionId,
+        revoked: Boolean(s.revokedAtUtc),
+      });
+    }
+    return list.sort((a, b) => b.lastSeenAtUtc.localeCompare(a.lastSeenAtUtc));
+  }
+}
+
+export class PasswordAuthProvider implements AuthProvider {
+  readonly name = 'password' as const;
+  private readonly getStore: () => DataStore;
+  private readonly lockouts: LockoutTracker;
+
+  constructor(getStore: () => DataStore, lockouts: LockoutTracker) {
+    this.getStore = getStore;
+    this.lockouts = lockouts;
+  }
+
+  async authenticate(creds: PasswordCredentials): Promise<AuthResult> {
+    const nowMs = creds.nowMs ?? Date.now();
+    const store = this.getStore();
+    const rawIdentifier = (creds.identifier || '').trim();
+    const rawCompanyCode = (creds.companyCode || '').trim().toLowerCase();
+
+    if (!rawIdentifier || typeof creds.password !== 'string' || !creds.password) {
+      return {
+        ok: false,
+        code: 'INVALID_CREDENTIALS',
+        error: 'Company code, Employee ID/email, and password are required',
+      };
+    }
+
+    let targetCompany: Company | null = null;
+    if (rawCompanyCode) {
+      targetCompany = (await store.findCompanyBySlug(rawCompanyCode)) ?? (await store.getCompanyById(rawCompanyCode));
+      if (!targetCompany) {
+        return {
+          ok: false,
+          code: 'COMPANY_NOT_FOUND',
+          error: 'Invalid credentials',
+        };
+      }
+    }
+
+    const lockoutScope = targetCompany?.id || 'global';
+    const lockState = this.lockouts.check(lockoutScope, rawIdentifier, nowMs);
+    if (lockState.locked) {
+      return {
+        ok: false,
+        code: 'LOCKED',
+        error: `Account temporarily locked after too many failed attempts. Retry in ${lockState.retryAfterSeconds}s.`,
+        retryAfterSeconds: lockState.retryAfterSeconds,
+      };
+    }
+
+    const looksLikeEmail = rawIdentifier.includes('@');
+    let user: User | null = null;
+    if (looksLikeEmail) {
+      user = await store.findUserByEmail(rawIdentifier);
+    } else {
+      user = (await store.findUserByEmployeeCode(rawIdentifier)) ?? (await store.findUserByEmail(rawIdentifier));
+    }
+
+    if (!user || !verifyPassword(creds.password, user.passwordHash)) {
+      const fail = this.lockouts.recordFailure(lockoutScope, rawIdentifier, nowMs);
+      if (fail.locked) {
+        return {
+          ok: false,
+          code: 'LOCKED',
+          error: `Account temporarily locked after too many failed attempts. Retry in ${fail.retryAfterSeconds}s.`,
+          retryAfterSeconds: fail.retryAfterSeconds,
+        };
+      }
+      return { ok: false, code: 'INVALID_CREDENTIALS', error: 'Invalid credentials' };
+    }
+
+    if (!user.active) {
+      return { ok: false, code: 'USER_INACTIVE', error: 'Account is deactivated' };
+    }
+
+    if (targetCompany && user.companyId !== targetCompany.id && user.role !== 'SuperAdmin') {
+      return {
+        ok: false,
+        code: 'TENANT_FORBIDDEN',
+        error: 'Invalid credentials',
+      };
+    }
+
+    const company = targetCompany ?? (await store.getCompanyById(user.companyId)) ?? undefined;
+    const isDefaultAdmin = user.role === 'SuperAdmin' && rawIdentifier.toLowerCase() === 'admin';
+    if (company?.signInPolicy && !isDefaultAdmin) {
+      if (looksLikeEmail && !company.signInPolicy.allowEmail) {
+        return {
+          ok: false,
+          code: 'POLICY_DENIED',
+          error: 'Email sign-in is disabled by company policy; sign in with Employee ID',
+        };
+      }
+      if (!looksLikeEmail && !company.signInPolicy.allowEmployeeId) {
+        return {
+          ok: false,
+          code: 'POLICY_DENIED',
+          error: 'Employee ID sign-in is disabled by company policy; sign in with Email',
+        };
+      }
+    }
+
+    this.lockouts.clear(lockoutScope, rawIdentifier);
+    return { ok: true, user, company };
+  }
+}
+
+export function getVisibleTeamUserIds(
+  principal: { userId: string; role: Role },
+  employees: EmployeeRecord[],
+): Set<string> | null {
+  if (principal.role === 'SuperAdmin' || principal.role === 'CompanyAdmin' || principal.role === 'HR') {
+    return null; // unrestricted within company
+  }
+  if (principal.role === 'Employee') {
+    return new Set([principal.userId]);
+  }
+  // Manager sees only self + direct reports
+  const ids = new Set<string>([principal.userId]);
+  for (const emp of employees) {
+    if (emp.managerId === principal.userId) {
+      ids.add(emp.userId);
+    }
+  }
+  return ids;
+}

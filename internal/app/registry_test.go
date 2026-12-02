@@ -11,12 +11,21 @@ import (
 	"smart-attendance/internal/platform/security"
 )
 
+func extractCookie(res *http.Response, name string) *http.Cookie {
+	for _, c := range res.Cookies() {
+		if c.Name == name {
+			return c
+		}
+	}
+	return nil
+}
+
 func TestEndToEndModularMonolithFlow(t *testing.T) {
 	logger := security.NewRedactingLogger()
 	app, err := Build(context.Background(), Config{
-		JWTSecret:         []byte("test-jwt-secret-key-32-bytes-minimum"),
 		DataEncryptionKey: []byte("test-encryption-key-32-bytes-min"),
 		SearchHashKey:     []byte("test-search-hash-key-32-bytes-min"),
+		FileStorageDir:    t.TempDir(),
 	}, logger)
 	if err != nil {
 		t.Fatalf("build app failed: %v", err)
@@ -35,7 +44,7 @@ func TestEndToEndModularMonolithFlow(t *testing.T) {
 		}
 	}
 
-	// 1. Bootstrap SuperAdmin
+	// 1. Bootstrap SuperAdmin (sets HttpOnly sa_session_id cookie + CSRF cookie, zero JWT)
 	bootBody, _ := json.Marshal(map[string]string{
 		"fullName": "Amina Al-Mansoor",
 		"email":    "amina@smartattendance.test",
@@ -48,60 +57,60 @@ func TestEndToEndModularMonolithFlow(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("expected 201 bootstrap, got %d: %s", rec.Code, rec.Body.String())
 	}
+	sessionCookie := extractCookie(rec.Result(), security.SessionCookieName)
+	csrfCookie := extractCookie(rec.Result(), "sa_csrf_token")
+	if sessionCookie == nil || !sessionCookie.HttpOnly || csrfCookie == nil {
+		t.Fatalf("expected HttpOnly session cookie and CSRF cookie after bootstrap")
+	}
 	var bootResp struct {
-		AccessToken string `json:"accessToken"`
-		User        struct {
+		User struct {
 			CompanyID string `json:"companyId"`
 		} `json:"user"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &bootResp)
 
-	// 2. Fetch CSRF token
-	csrfReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/csrf", nil)
-	csrfRec := httptest.NewRecorder()
-	app.Router.ServeHTTP(csrfRec, csrfReq)
-	var csrfCookie *http.Cookie
-	for _, c := range csrfRec.Result().Cookies() {
-		if c.Name == "sa_csrf_token" {
-			csrfCookie = c
-		}
-	}
-
-	// 3. Verify "hello" module is active in menu & responds 200
+	// 2. Verify "hello" module is active in menu & responds 200
 	helloReq := httptest.NewRequest(http.MethodGet, "/api/v1/hello", nil)
-	helloReq.Header.Set("Authorization", "Bearer "+bootResp.AccessToken)
+	helloReq.AddCookie(sessionCookie)
 	helloRec := httptest.NewRecorder()
 	app.Router.ServeHTTP(helloRec, helloReq)
 	if helloRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on enabled hello module, got %d", helloRec.Code)
 	}
 
+	// 3. Verify permissions catalog includes newly wired modules
+	permReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/permissions", nil)
+	permReq.AddCookie(sessionCookie)
+	permRec := httptest.NewRecorder()
+	app.Router.ServeHTTP(permRec, permReq)
+	if permRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /auth/permissions, got %d", permRec.Code)
+	}
+
 	// 4. Disable "hello" module for this company -> must remove from /auth/me menu and return 404 on /hello
 	patchBody, _ := json.Marshal(map[string]any{
-		"enabledModules": []string{"companies", "auth", "worksites", "employees", "attendance", "audit"},
+		"enabledModules": []string{"companies", "auth", "invitations", "worksites", "employees", "scheduling", "attendance", "geofence", "monitoring", "audit"},
 	})
 	patchReq := httptest.NewRequest(http.MethodPatch, "/api/v1/companies/"+bootResp.User.CompanyID+"/settings", bytes.NewReader(patchBody))
-	patchReq.Header.Set("Authorization", "Bearer "+bootResp.AccessToken)
-	patchReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	patchReq.AddCookie(sessionCookie)
 	patchReq.AddCookie(csrfCookie)
+	patchReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
 	patchRec := httptest.NewRecorder()
 	app.Router.ServeHTTP(patchRec, patchReq)
 	if patchRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 patching company settings, got %d: %s", patchRec.Code, patchRec.Body.String())
 	}
 
-	// Verify /hello now returns 404
 	helloDisabledReq := httptest.NewRequest(http.MethodGet, "/api/v1/hello", nil)
-	helloDisabledReq.Header.Set("Authorization", "Bearer "+bootResp.AccessToken)
+	helloDisabledReq.AddCookie(sessionCookie)
 	helloDisabledRec := httptest.NewRecorder()
 	app.Router.ServeHTTP(helloDisabledRec, helloDisabledReq)
 	if helloDisabledRec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 on disabled hello module, got %d", helloDisabledRec.Code)
 	}
 
-	// Verify /auth/me no longer includes hello in menu
 	meReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
-	meReq.Header.Set("Authorization", "Bearer "+bootResp.AccessToken)
+	meReq.AddCookie(sessionCookie)
 	meRec := httptest.NewRecorder()
 	app.Router.ServeHTTP(meRec, meReq)
 	var meResp struct {
@@ -116,15 +125,15 @@ func TestEndToEndModularMonolithFlow(t *testing.T) {
 		}
 	}
 
-	// 5. Cross-tenant proof: create Company B, create work site in Company A, verify Company B cannot read it
+	// 5. Cross-tenant isolation proof
 	compBBody, _ := json.Marshal(map[string]any{
 		"name": "Company B Logistics",
 		"slug": "company-b",
 	})
 	compBReq := httptest.NewRequest(http.MethodPost, "/api/v1/companies", bytes.NewReader(compBBody))
-	compBReq.Header.Set("Authorization", "Bearer "+bootResp.AccessToken)
-	compBReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	compBReq.AddCookie(sessionCookie)
 	compBReq.AddCookie(csrfCookie)
+	compBReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
 	compBRec := httptest.NewRecorder()
 	app.Router.ServeHTTP(compBRec, compBReq)
 	if compBRec.Code != http.StatusCreated {
@@ -135,7 +144,6 @@ func TestEndToEndModularMonolithFlow(t *testing.T) {
 	}
 	_ = json.Unmarshal(compBRec.Body.Bytes(), &compB)
 
-	// Create work site in Company A
 	wsBody, _ := json.Marshal(map[string]any{
 		"name":             "Company A Site",
 		"siteType":         "office",
@@ -146,18 +154,17 @@ func TestEndToEndModularMonolithFlow(t *testing.T) {
 		"verificationMode": "geofence",
 	})
 	wsReq := httptest.NewRequest(http.MethodPost, "/api/v1/worksites", bytes.NewReader(wsBody))
-	wsReq.Header.Set("Authorization", "Bearer "+bootResp.AccessToken)
-	wsReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	wsReq.AddCookie(sessionCookie)
 	wsReq.AddCookie(csrfCookie)
+	wsReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
 	wsRec := httptest.NewRecorder()
 	app.Router.ServeHTTP(wsRec, wsReq)
 	if wsRec.Code != http.StatusCreated {
 		t.Fatalf("expected 201 creating Company A site, got %d", wsRec.Code)
 	}
 
-	// Query Company B worksites -> must be empty
 	wsListBReq := httptest.NewRequest(http.MethodGet, "/api/v1/worksites", nil)
-	wsListBReq.Header.Set("Authorization", "Bearer "+bootResp.AccessToken)
+	wsListBReq.AddCookie(sessionCookie)
 	wsListBReq.Header.Set("X-Company-ID", compB.ID)
 	wsListBRec := httptest.NewRecorder()
 	app.Router.ServeHTTP(wsListBRec, wsListBReq)
@@ -169,9 +176,9 @@ func TestEndToEndModularMonolithFlow(t *testing.T) {
 		t.Fatalf("expected 0 Company A worksites visible in Company B, got %d", len(wsListB.Items))
 	}
 
-	// 6. Verify audit endpoint returns before/after/reason for Company A and isolates Company B
+	// 6. Audit endpoint verification
 	auditAReq := httptest.NewRequest(http.MethodGet, "/api/v1/audit?action=companies.settings_updated", nil)
-	auditAReq.Header.Set("Authorization", "Bearer "+bootResp.AccessToken)
+	auditAReq.AddCookie(sessionCookie)
 	auditARec := httptest.NewRecorder()
 	app.Router.ServeHTTP(auditARec, auditAReq)
 	if auditARec.Code != http.StatusOK {
@@ -195,15 +202,14 @@ func TestAdapterSwitchByConfigOnly(t *testing.T) {
 	logger := security.NewRedactingLogger()
 	memApp, err := Build(context.Background(), Config{
 		DBAdapter:         "memory",
-		JWTSecret:         []byte("test-jwt-secret-key-32-bytes-minimum"),
 		DataEncryptionKey: []byte("test-encryption-key-32-bytes-min"),
 		SearchHashKey:     []byte("test-search-hash-key-32-bytes-min"),
+		FileStorageDir:    t.TempDir(),
 	}, logger)
 	if err != nil || memApp == nil {
 		t.Fatalf("expected memory adapter build via config, got err=%v", err)
 	}
 
-	// Switching DB_ADAPTER=mongo without DB connection yields clean config error
 	if _, err := Build(context.Background(), Config{DBAdapter: "mongo"}, logger); err == nil {
 		t.Fatalf("expected error when DB_ADAPTER=mongo without database handle")
 	}

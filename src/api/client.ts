@@ -3,62 +3,100 @@ import type {
   AuditEntry,
   Company,
   CompanyTemplate,
+  DailySummaryDTO,
   DatabaseConfigInput,
   DatabaseConfigState,
   EmailSettings,
   EmployeeDTO,
+  GeocodeResponseDTO,
+  GeofenceDecisionDTO,
+  GeofenceZoneDTO,
+  HolidayEntryDTO,
+  ImportRowResult,
+  InvitationDTO,
+  LiveDashboardSnapshotDTO,
+  MapProviderConfig,
   MenuEntry,
   ModuleDescriptor,
+  NationalIdType,
+  OnboardingConfig,
+  OnboardingSubmissionDTO,
+  OutsideZonePolicy,
   PageResult,
   Principal,
+  PublicCompanyBrandingDTO,
+  RamadanScheduleDTO,
+  RawPunchEventDTO,
+  ResolvedDayScheduleDTO,
+  SchedulingPolicyDTO,
+  SessionDeviceDTO,
   SetupStatus,
   ShiftConfig,
+  ShiftDefinitionDTO,
+  ShiftSwapRequestDTO,
+  ShiftType,
   SignInPolicy,
   TestResult,
   WizardDraftPayload,
   WorkSite,
+  LatLng,
 } from '../types/api';
 
-let accessToken: string | null = null;
 let csrfToken: string | null = null;
 let activeCompanyHeader: string | null = null;
+let directWorkspaceMode = false;
+let directWorkspaceRole: 'SuperAdmin' | 'Manager' | 'Employee' = 'SuperAdmin';
 
 export function setActiveCompanyHeader(companyId: string | null) {
   activeCompanyHeader = companyId;
 }
 
+export function isDirectWorkspace(): boolean {
+  return directWorkspaceMode;
+}
+
 export function clearAuthMemory() {
-  accessToken = null;
+  csrfToken = null;
+  activeCompanyHeader = null;
+  directWorkspaceMode = false;
+  directWorkspaceRole = 'SuperAdmin';
 }
 
 async function ensureCsrf(): Promise<string> {
   if (csrfToken) return csrfToken;
   const res = await fetch('/api/v1/auth/csrf', { credentials: 'include' });
-  const data = (await res.json()) as { csrfToken: string };
-  csrfToken = data.csrfToken;
+  const data = (await res.json()) as { csrfToken?: string };
+  csrfToken = data.csrfToken || '';
   return csrfToken;
 }
 
-async function request<T>(path: string, init: RequestInit = {}, retry = true): Promise<T> {
+async function request<T>(path: string, init: RequestInit = {}, allowCompanyRetry = true): Promise<T> {
   const method = (init.method || 'GET').toUpperCase();
   const headers = new Headers(init.headers);
   if (init.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  if (accessToken) {
-    headers.set('Authorization', `Bearer ${accessToken}`);
-  }
+  const sentCompanyHeader = Boolean(activeCompanyHeader);
   if (activeCompanyHeader) {
     headers.set('X-Company-ID', activeCompanyHeader);
+  }
+  if (directWorkspaceMode) {
+    headers.set('X-Direct-Workspace', '1');
+    headers.set('X-Direct-Role', directWorkspaceRole);
   }
   const isSetupPublic = path.startsWith('/setup/');
   if (
     !['GET', 'HEAD', 'OPTIONS'].includes(method) &&
     !path.endsWith('/auth/login') &&
     !path.endsWith('/auth/bootstrap') &&
+    !path.endsWith('/auth/direct-workspace') &&
+    !path.endsWith('/activation/verify') &&
     !isSetupPublic
   ) {
-    headers.set('X-CSRF-Token', await ensureCsrf());
+    const tok = await ensureCsrf().catch(() => '');
+    if (tok) {
+      headers.set('X-CSRF-Token', tok);
+    }
   }
 
   const res = await fetch(`/api/v1${path}`, {
@@ -67,47 +105,41 @@ async function request<T>(path: string, init: RequestInit = {}, retry = true): P
     credentials: 'include',
   });
 
-  if (res.status === 401 && retry && !path.startsWith('/auth/') && !isSetupPublic) {
-    const refreshed = await tryRefresh();
-    if (refreshed) {
-      return request<T>(path, init, false);
-    }
-  }
-
   if (res.status === 204) {
     return undefined as T;
   }
 
   const payload = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error((payload as { error?: string }).error || `Request failed (${res.status})`);
+    const code = (payload as { code?: string }).code;
+    if (allowCompanyRetry && res.status === 404 && code === 'COMPANY_NOT_FOUND' && sentCompanyHeader) {
+      activeCompanyHeader = null;
+      const retryHeaders = new Headers(init.headers);
+      retryHeaders.delete('X-Company-ID');
+      return request<T>(path, { ...init, headers: retryHeaders }, false);
+    }
+    const err = new Error((payload as { error?: string }).error || `Request failed (${res.status})`) as Error & {
+      code?: string;
+    };
+    err.code = code;
+    throw err;
   }
   return payload as T;
 }
 
-export async function tryRefresh(): Promise<boolean> {
+export async function tryRestoreSession(): Promise<boolean> {
   try {
-    const tok = await ensureCsrf();
-    const res = await fetch('/api/v1/auth/refresh', {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'X-CSRF-Token': tok },
-    });
-    if (!res.ok) {
-      accessToken = null;
-      return false;
-    }
-    const data = (await res.json()) as { accessToken: string };
-    accessToken = data.accessToken;
+    const res = await fetch('/api/v1/auth/me', { credentials: 'include' });
+    if (!res.ok) return false;
+    await ensureCsrf();
     return true;
   } catch {
-    accessToken = null;
     return false;
   }
 }
 
 export const api = {
-  bootstrapStatus: () => request<{ needsBootstrap: boolean }>('/auth/bootstrap-status', {}, false),
+  bootstrapStatus: () => request<{ needsBootstrap: boolean }>('/auth/bootstrap-status'),
   bootstrap: async (body: {
     fullName: string;
     email: string;
@@ -115,50 +147,48 @@ export const api = {
     companyName: string;
     seedSampleWorkspace: boolean;
   }) => {
-    const res = await request<{ accessToken: string; csrfToken?: string; user: Principal }>(
-      '/auth/bootstrap',
-      { method: 'POST', body: JSON.stringify(body) },
-      false,
-    );
-    accessToken = res.accessToken;
+    const res = await request<{ csrfToken?: string; user: Principal }>('/auth/bootstrap', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
     if (res.csrfToken) csrfToken = res.csrfToken;
     return res.user;
   },
+
   // First-Run Setup Wizard endpoints (protected by X-Setup-Token)
-  setupStatus: () => request<SetupStatus>('/setup/status', {}, false),
+  setupStatus: () => request<SetupStatus>('/setup/status'),
   verifySetupToken: (setupToken: string) =>
-    request<{ valid: boolean }>(
-      '/setup/verify-token',
-      { method: 'POST', headers: { 'X-Setup-Token': setupToken }, body: JSON.stringify({ setupToken }) },
-      false,
-    ),
+    request<{ valid: boolean }>('/setup/verify-token', {
+      method: 'POST',
+      headers: { 'X-Setup-Token': setupToken },
+      body: JSON.stringify({ setupToken }),
+    }),
   getSetupDraft: (setupToken: string) =>
-    request<WizardDraftPayload>('/setup/draft', { headers: { 'X-Setup-Token': setupToken } }, false),
+    request<WizardDraftPayload>('/setup/draft', { headers: { 'X-Setup-Token': setupToken } }),
   saveSetupDraft: (setupToken: string, draft: WizardDraftPayload) =>
-    request<WizardDraftPayload>(
-      '/setup/draft',
-      { method: 'PUT', headers: { 'X-Setup-Token': setupToken }, body: JSON.stringify(draft) },
-      false,
-    ),
+    request<WizardDraftPayload>('/setup/draft', {
+      method: 'PUT',
+      headers: { 'X-Setup-Token': setupToken },
+      body: JSON.stringify(draft),
+    }),
   testSetupDb: (setupToken: string, body: DatabaseConfigInput) =>
-    request<TestResult>(
-      '/setup/test-db',
-      { method: 'POST', headers: { 'X-Setup-Token': setupToken }, body: JSON.stringify(body) },
-      false,
-    ),
+    request<TestResult>('/setup/test-db', {
+      method: 'POST',
+      headers: { 'X-Setup-Token': setupToken },
+      body: JSON.stringify(body),
+    }),
   testSetupEmail: (setupToken: string, body: EmailSettings & { password?: string }) =>
-    request<TestResult>(
-      '/setup/test-email',
-      { method: 'POST', headers: { 'X-Setup-Token': setupToken }, body: JSON.stringify(body) },
-      false,
-    ),
+    request<TestResult>('/setup/test-email', {
+      method: 'POST',
+      headers: { 'X-Setup-Token': setupToken },
+      body: JSON.stringify(body),
+    }),
   applyFirstRunSetup: async (setupToken: string, draft: WizardDraftPayload) => {
-    const res = await request<{ accessToken: string; csrfToken?: string; user: Principal; company: Company }>(
-      '/setup/apply',
-      { method: 'POST', headers: { 'X-Setup-Token': setupToken }, body: JSON.stringify(draft) },
-      false,
-    );
-    accessToken = res.accessToken;
+    const res = await request<{ csrfToken?: string; user: Principal; company: Company }>('/setup/apply', {
+      method: 'POST',
+      headers: { 'X-Setup-Token': setupToken },
+      body: JSON.stringify(draft),
+    });
     if (res.csrfToken) csrfToken = res.csrfToken;
     return res;
   },
@@ -172,21 +202,50 @@ export const api = {
   applyCompanyOnboarding: (draft: WizardDraftPayload) =>
     request<Company>('/onboarding/apply', { method: 'POST', body: JSON.stringify(draft) }),
 
-  login: async (identifier: string, password: string) => {
-    const res = await request<{ accessToken: string; csrfToken?: string; user: Principal }>(
-      '/auth/login',
-      { method: 'POST', body: JSON.stringify({ identifier, email: identifier, password }) },
-      false,
-    );
-    accessToken = res.accessToken;
+  // Identity & Direct Workspace Mode
+  enterDirectWorkspace: async (role: 'SuperAdmin' | 'Manager' | 'Employee' = 'SuperAdmin') => {
+    directWorkspaceMode = true;
+    directWorkspaceRole = role;
+    const res = await request<{ csrfToken?: string; user: Principal }>('/auth/direct-workspace', {
+      method: 'POST',
+      body: JSON.stringify({ role }),
+    });
+    if (res.csrfToken) csrfToken = res.csrfToken;
+    return res.user;
+  },
+  login: async (identifier: string, password: string, companyCode?: string) => {
+    directWorkspaceMode = false;
+    const res = await request<{ csrfToken?: string; user: Principal }>('/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ companyCode: companyCode?.trim() || undefined, identifier, email: identifier, password }),
+    });
     if (res.csrfToken) csrfToken = res.csrfToken;
     return res.user;
   },
   logout: async () => {
-    await request<void>('/auth/logout', { method: 'POST' }, false).catch(() => undefined);
-    accessToken = null;
+    await request<void>('/auth/logout', { method: 'POST' }).catch(() => undefined);
+    clearAuthMemory();
   },
   me: () => request<{ user: Principal; menu: MenuEntry[] }>('/auth/me'),
+  changePassword: (currentPassword: string, newPassword: string) =>
+    request<{ ok: boolean; mustChangePassword: boolean }>('/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword }),
+    }),
+  sessions: () => request<{ items: SessionDeviceDTO[] }>('/auth/sessions'),
+  revokeSession: (sessionId: string) => request<void>(`/auth/sessions/${sessionId}`, { method: 'DELETE' }),
+  revokeOtherSessions: () => request<{ revokedCount: number }>('/auth/sessions/revoke-others', { method: 'POST', body: '{}' }),
+  permissionsCatalog: () =>
+    request<{ allPermissions: Array<{ code: string; moduleId: string; description: string }>; rolePermissions: string[]; role: string }>(
+      '/auth/permissions',
+    ),
+  resetEmployeePassword: (employeeId: string) =>
+    request<{ userId: string; employeeId: string; employeeCode?: string; temporaryPassword: string }>(
+      `/employees/${employeeId}/reset-password`,
+      { method: 'POST', body: '{}' },
+    ),
+
+  // Core Admin & Companies
   modules: () => request<{ items: ModuleDescriptor[] }>('/modules'),
   getDatabaseConfig: () => request<DatabaseConfigState>('/system/database'),
   testDatabaseConfig: (body: DatabaseConfigInput) =>
@@ -200,25 +259,131 @@ export const api = {
     companyId: string,
     body: {
       name?: string;
-      logoDataUrl?: string;
+      nameAr?: string;
+      registrationNumber?: string;
+      address?: string;
+      contactEmail?: string;
+      contactPhone?: string;
       defaultTimezone?: string;
       defaultLanguage?: 'en' | 'ar';
       weekendDays?: string[];
       retentionDays?: number;
+      locationRetentionDays?: number;
       enabledModules?: string[];
       departments?: string[];
       defaultShift?: ShiftConfig;
       signInPolicy?: SignInPolicy;
       emailSettings?: EmailSettings;
+      onboardingConfig?: OnboardingConfig;
+      reason?: string;
     },
   ) => request<Company>(`/companies/${companyId}/settings`, { method: 'PATCH', body: JSON.stringify(body) }),
+  uploadCompanyLogo: async (companyId: string, file: File): Promise<Company> => {
+    const buffer = await file.arrayBuffer();
+    let binary = '';
+    const bytes = new Uint8Array(buffer);
+    const chunkSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+    }
+    const dataBase64 = btoa(binary);
+    return request<Company>(`/companies/${companyId}/logo`, {
+      method: 'POST',
+      body: JSON.stringify({
+        originalName: file.name,
+        mimeType: file.type,
+        dataBase64,
+      }),
+    });
+  },
+  removeCompanyLogo: (companyId: string) =>
+    request<Company>(`/companies/${companyId}/logo`, { method: 'DELETE' }),
+  publicCompanyBranding: (companyCode?: string) =>
+    request<PublicCompanyBrandingDTO>(
+      `/public/company-branding${companyCode ? `?companyCode=${encodeURIComponent(companyCode.trim())}` : ''}`,
+    ),
   exportCompanyTemplate: (companyId: string) => request<CompanyTemplate>(`/companies/${companyId}/template`),
   importCompanyTemplate: (companyId: string, template: CompanyTemplate) =>
     request<Company>(`/companies/${companyId}/template/import`, { method: 'POST', body: JSON.stringify(template) }),
 
   workSites: () => request<{ items: WorkSite[] }>('/worksites'),
-  createWorkSite: (body: Omit<WorkSite, 'id' | 'companyId' | 'active'>) =>
-    request<WorkSite>('/worksites', { method: 'POST', body: JSON.stringify(body) }),
+  createWorkSite: (body: {
+    code: string;
+    name: string;
+    nameAr?: string;
+    address?: string;
+    department?: string;
+    siteType: 'office' | 'remote_area';
+    timezone: string;
+    latitude?: number;
+    longitude?: number;
+    radiusMeters?: number;
+    verificationMode?: 'geofence' | 'remote_reason' | 'supervisor_approval';
+    defaultShiftId?: string;
+    shiftStartLocal: string;
+    shiftEndLocal: string;
+    weekendDaysOverride?: string[];
+    managerId?: string;
+    managerName?: string;
+    contactPhone?: string;
+    notes?: string;
+    active?: boolean;
+    zones?: Array<{
+      id?: string;
+      name: string;
+      shape: 'circle' | 'polygon';
+      centerLat: number;
+      centerLng: number;
+      radiusMeters: number;
+      vertices: LatLng[];
+      outsidePolicy: OutsideZonePolicy;
+      maxAccuracyMeters: number;
+      active?: boolean;
+    }>;
+  }) => request<WorkSite>('/worksites', { method: 'POST', body: JSON.stringify(body) }),
+  updateWorkSite: (
+    id: string,
+    body: {
+      code?: string;
+      name?: string;
+      nameAr?: string;
+      address?: string;
+      department?: string;
+      siteType?: 'office' | 'remote_area';
+      timezone?: string;
+      latitude?: number;
+      longitude?: number;
+      radiusMeters?: number;
+      verificationMode?: 'geofence' | 'remote_reason' | 'supervisor_approval';
+      defaultShiftId?: string;
+      shiftStartLocal?: string;
+      shiftEndLocal?: string;
+      weekendDaysOverride?: string[];
+      managerId?: string;
+      managerName?: string;
+      contactPhone?: string;
+      notes?: string;
+      active?: boolean;
+      zones?: Array<{
+        id?: string;
+        name: string;
+        shape: 'circle' | 'polygon';
+        centerLat: number;
+        centerLng: number;
+        radiusMeters: number;
+        vertices: LatLng[];
+        outsidePolicy: OutsideZonePolicy;
+        maxAccuracyMeters: number;
+        active?: boolean;
+      }>;
+    },
+  ) => request<WorkSite>(`/worksites/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deactivateWorkSite: (id: string) =>
+    request<WorkSite>(`/worksites/${encodeURIComponent(id)}/deactivate`, { method: 'POST', body: '{}' }),
+  activateWorkSite: (id: string) =>
+    request<WorkSite>(`/worksites/${encodeURIComponent(id)}/activate`, { method: 'POST', body: '{}' }),
+  deleteWorkSite: (id: string) =>
+    request<void>(`/worksites/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   employees: (q = '') => request<{ items: EmployeeDTO[] }>(`/employees${q ? `?q=${encodeURIComponent(q)}` : ''}`),
   createEmployee: (body: {
     fullName: string;
@@ -233,6 +398,175 @@ export const api = {
     consentVersion: string;
     password?: string;
   }) => request<EmployeeDTO>('/employees', { method: 'POST', body: JSON.stringify(body) }),
+
+  // Invitations & Onboarding (Tasks 5 & 6)
+  invitations: () => request<{ items: InvitationDTO[] }>('/invitations'),
+  createInvitation: (body: {
+    email: string;
+    mobile: string;
+    nationalIdType: NationalIdType;
+    nationalId: string;
+    fullName?: string;
+    department?: string;
+    workSiteId?: string;
+    managerId?: string;
+    joiningDate?: string;
+    expiresInDays?: number;
+  }) => request<InvitationDTO>('/invitations', { method: 'POST', body: JSON.stringify(body) }),
+  importInvitations: (body: { text?: string; base64?: string; filename?: string; expiresInDays?: number }) =>
+    request<{ importedCount: number; errorCount: number; results: ImportRowResult[] }>('/invitations/import', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  resendInvitation: (id: string) => request<InvitationDTO>(`/invitations/${id}/resend`, { method: 'POST', body: '{}' }),
+  revokeInvitation: (id: string) => request<InvitationDTO>(`/invitations/${id}/revoke`, { method: 'POST', body: '{}' }),
+  issueActivation: (id: string, expiresInHours = 48) =>
+    request<{ ticketId: string; invitationId: string; code: string; linkToken: string; activationPath: string; expiresAtUtc: string }>(
+      `/invitations/${id}/activation`,
+      { method: 'POST', body: JSON.stringify({ expiresInHours }) },
+    ),
+  verifyActivation: async (body: { code: string; linkToken?: string; email: string; mobile: string; nationalId: string }) => {
+    const res = await request<{
+      csrfToken: string;
+      invitation: InvitationDTO;
+      draft: OnboardingSubmissionDTO;
+      company: {
+        id: string;
+        name: string;
+        onboardingConfig: OnboardingConfig;
+        departments: string[];
+        workSites: WorkSite[];
+      };
+    }>('/activation/verify', { method: 'POST', body: JSON.stringify(body) });
+    if (res.csrfToken) csrfToken = res.csrfToken;
+    return res;
+  },
+  getOnboardingPortalForm: () =>
+    request<{
+      invitation: InvitationDTO;
+      draft: OnboardingSubmissionDTO;
+      company: {
+        id: string;
+        name: string;
+        onboardingConfig: OnboardingConfig;
+        departments: string[];
+        workSites: WorkSite[];
+      };
+    }>('/onboarding-portal/form'),
+  saveOnboardingPortalDraft: (body: Partial<OnboardingSubmissionDTO>) =>
+    request<{ draft: OnboardingSubmissionDTO }>('/onboarding-portal/draft', { method: 'PUT', body: JSON.stringify(body) }),
+  uploadOnboardingFile: (body: { originalName: string; mimeType: string; dataBase64: string; kind: 'photo' | 'id_document' }) =>
+    request<{ file: { id: string; originalName: string; mimeType: string; sizeBytes: number } }>('/onboarding-portal/upload', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  submitOnboardingPortal: (body: Partial<OnboardingSubmissionDTO>) =>
+    request<{ submission: OnboardingSubmissionDTO; invitation: InvitationDTO }>('/onboarding-portal/submit', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  onboardingReviews: () => request<{ items: Array<{ submission: OnboardingSubmissionDTO; invitation: InvitationDTO | null }> }>('/onboarding-reviews'),
+  decideOnboardingReview: (
+    invitationId: string,
+    body: {
+      decision: 'approve' | 'reject' | 'request_changes';
+      comment?: string;
+      workSiteId?: string;
+      shiftId?: string;
+      geofenceZoneId?: string;
+      managerId?: string;
+      role?: string;
+    },
+  ) =>
+    request<{
+      submission: OnboardingSubmissionDTO;
+      invitation: InvitationDTO;
+      employeeCode?: string;
+      temporaryPassword?: string;
+    }>(`/onboarding-reviews/${invitationId}/decision`, { method: 'POST', body: JSON.stringify(body) }),
+
+  // Scheduling (Task 7)
+  schedulingShifts: () => request<{ items: ShiftDefinitionDTO[]; activePolicy: SchedulingPolicyDTO }>('/scheduling/shifts'),
+  createShift: (body: {
+    name: string;
+    type: ShiftType;
+    startLocal: string;
+    endLocal: string;
+    requiredMinutes: number;
+    breakMinutes: number;
+    lateGraceMinutes: number;
+    earlyLeaveGraceMinutes: number;
+    halfDayThresholdMinutes: number;
+    overtimeEnabled: boolean;
+    overtimeMultiplier: number;
+    rotationOnDays?: number;
+    rotationOffDays?: number;
+    rotationAnchorDate?: string;
+  }) => request<{ shift: ShiftDefinitionDTO; warnings: string[] }>('/scheduling/shifts', { method: 'POST', body: JSON.stringify(body) }),
+  schedulingPolicy: () => request<{ active: SchedulingPolicyDTO; history: SchedulingPolicyDTO[] }>('/scheduling/policy'),
+  updateSchedulingPolicy: (body: Partial<SchedulingPolicyDTO>) =>
+    request<SchedulingPolicyDTO>('/scheduling/policy', { method: 'PUT', body: JSON.stringify(body) }),
+  holidays: () => request<{ items: HolidayEntryDTO[] }>('/scheduling/holidays'),
+  addHoliday: (body: { siteId: string; date: string; name: string; paid: boolean }) =>
+    request<HolidayEntryDTO>('/scheduling/holidays', { method: 'POST', body: JSON.stringify(body) }),
+  ramadanSchedules: () => request<{ items: RamadanScheduleDTO[] }>('/scheduling/ramadan'),
+  addRamadanSchedule: (body: {
+    name: string;
+    startDate: string;
+    endDate: string;
+    dailyMinutes: number;
+    weeklyMinutes: number;
+    eligibility: 'all' | 'selected';
+    eligibleEmployeeIds: string[];
+  }) => request<RamadanScheduleDTO>('/scheduling/ramadan', { method: 'POST', body: JSON.stringify(body) }),
+  roster: (startDate?: string, days = 7) => {
+    const qs = new URLSearchParams();
+    if (startDate) qs.set('startDate', startDate);
+    qs.set('days', String(days));
+    return request<{
+      startDate: string;
+      days: number;
+      dates: string[];
+      shifts: ShiftDefinitionDTO[];
+      roster: Array<{
+        employeeId: string;
+        employeeCode?: string;
+        fullName: string;
+        department: string;
+        workSiteId: string;
+        days: ResolvedDayScheduleDTO[];
+      }>;
+      notifications: Array<{ id: string; employeeId: string; message: string; createdAtUtc: string }>;
+    }>(`/scheduling/roster?${qs.toString()}`);
+  },
+  assignShift: (body: {
+    employeeId?: string;
+    employeeIds?: string[];
+    department?: string;
+    shiftId: string;
+    effectiveFrom: string;
+    effectiveTo?: string;
+    weeklyOffDays?: string[];
+    published?: boolean;
+  }) =>
+    request<{ assignments: unknown[]; warnings: Array<{ employeeId: string; type: string; message: string }> }>(
+      '/scheduling/assign',
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  publishRoster: (employeeIds?: string[]) =>
+    request<{ publishedCount: number }>('/scheduling/publish', { method: 'POST', body: JSON.stringify({ employeeIds }) }),
+  shiftSwaps: () => request<{ items: ShiftSwapRequestDTO[] }>('/scheduling/swaps'),
+  createShiftSwap: (body: {
+    targetUserId: string;
+    date: string;
+    requesterShiftId: string;
+    targetShiftId: string;
+    reason: string;
+  }) => request<ShiftSwapRequestDTO>('/scheduling/swaps', { method: 'POST', body: JSON.stringify(body) }),
+  reviewShiftSwap: (id: string, approve: boolean) =>
+    request<ShiftSwapRequestDTO>(`/scheduling/swaps/${id}/review`, { method: 'POST', body: JSON.stringify({ approve }) }),
+
+  // Attendance & Rules Engine (Tasks 8 & 9)
   attendance: () => request<{ items: AttendanceRecord[] }>('/attendance'),
   checkIn: (body: {
     workSiteId: string;
@@ -244,6 +578,149 @@ export const api = {
   checkOut: () => request<AttendanceRecord>('/attendance/check-out', { method: 'POST', body: '{}' }),
   reviewAttendance: (recordId: string, approve: boolean) =>
     request<AttendanceRecord>(`/attendance/${recordId}/review`, { method: 'POST', body: JSON.stringify({ approve }) }),
+  punch: (body: {
+    workSiteId: string;
+    punchType: 'check_in' | 'check_out' | 'break_start' | 'break_end';
+    source: 'web' | 'mobile' | 'manual' | 'biometric' | 'kiosk' | 'qr';
+    latitude?: number;
+    longitude?: number;
+    accuracyMeters?: number;
+    deviceId: string;
+    deviceTimeUtc: string;
+    idempotencyKey: string;
+    remoteNote?: string;
+    isMockedLocation?: boolean;
+    photoDataUrl?: string;
+  }) =>
+    request<{
+      punch: RawPunchEventDTO;
+      deduplicated: boolean;
+      geofence: GeofenceDecisionDTO;
+      summary: DailySummaryDTO | null;
+    }>('/attendance/punch', { method: 'POST', body: JSON.stringify(body) }),
+  attendanceTimeline: (params?: { yearMonth?: string; employeeId?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.yearMonth) qs.set('yearMonth', params.yearMonth);
+    if (params?.employeeId) qs.set('employeeId', params.employeeId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{
+      punches: RawPunchEventDTO[];
+      summaries: DailySummaryDTO[];
+      monthLocks: Array<{ companyId: string; yearMonth: string; lockedBy: string; lockedAtUtc: string }>;
+      leaves: Array<{ id: string; employeeId: string; startDate: string; endDate: string; type: string }>;
+    }>(`/attendance/timeline${suffix}`);
+  },
+  recalculateDaily: (employeeId: string, workDateLocal: string, reason: string) =>
+    request<DailySummaryDTO>('/attendance/recalculate', {
+      method: 'POST',
+      body: JSON.stringify({ employeeId, workDateLocal, reason }),
+    }),
+  toggleMonthLock: (yearMonth: string, locked: boolean) =>
+    request<{ yearMonth: string; locked: boolean }>('/attendance/month-locks', {
+      method: 'POST',
+      body: JSON.stringify({ yearMonth, locked }),
+    }),
+  missedPunchReminders: (maxOpenHours = 12) =>
+    request<{
+      items: Array<{
+        punchId: string;
+        employeeId: string;
+        employeeName: string;
+        workDateLocal: string;
+        checkInUtc: string;
+        message: string;
+      }>;
+    }>(`/attendance/reminders?maxOpenHours=${maxOpenHours}`),
+  autoCloseMissedPunches: (maxOpenHours = 12) =>
+    request<{ closedCount: number; summaries: DailySummaryDTO[] }>('/attendance/auto-close', {
+      method: 'POST',
+      body: JSON.stringify({ maxOpenHours }),
+    }),
+
+  // Geofence (Task 9)
+  geofenceZones: (workSiteId?: string) =>
+    request<{ zones: GeofenceZoneDTO[]; mapProvider: MapProviderConfig; spoofNotice: string }>(
+      `/geofence/zones${workSiteId ? `?workSiteId=${encodeURIComponent(workSiteId)}` : ''}`,
+    ),
+  createGeofenceZone: (body: {
+    workSiteId: string;
+    name: string;
+    shape: 'circle' | 'polygon';
+    centerLat: number;
+    centerLng: number;
+    radiusMeters: number;
+    vertices: LatLng[];
+    outsidePolicy: OutsideZonePolicy;
+    maxAccuracyMeters: number;
+    temporary?: boolean;
+    expiresAtUtc?: string;
+    assignedEmployeeIds?: string[];
+    assignedDepartments?: string[];
+    assignedShiftIds?: string[];
+  }) => request<GeofenceZoneDTO>('/geofence/zones', { method: 'POST', body: JSON.stringify(body) }),
+  updateGeofenceZone: (
+    id: string,
+    body: Partial<{
+      workSiteId: string;
+      name: string;
+      shape: 'circle' | 'polygon';
+      centerLat: number;
+      centerLng: number;
+      radiusMeters: number;
+      vertices: LatLng[];
+      outsidePolicy: OutsideZonePolicy;
+      maxAccuracyMeters: number;
+      temporary: boolean;
+      expiresAtUtc?: string;
+      assignedEmployeeIds: string[];
+      assignedDepartments: string[];
+      assignedShiftIds: string[];
+      active: boolean;
+    }>,
+  ) => request<GeofenceZoneDTO>(`/geofence/zones/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteGeofenceZone: (id: string) => request<void>(`/geofence/zones/${id}`, { method: 'DELETE' }),
+  geocodeLocation: (query: string) =>
+    request<GeocodeResponseDTO>(`/geofence/geocode?q=${encodeURIComponent(query)}`),
+  evaluateGeofence: (body: { workSiteId: string; latitude?: number; longitude?: number; accuracyMeters?: number }) =>
+    request<{ decision: GeofenceDecisionDTO; zones: GeofenceZoneDTO[]; spoofNotice: string }>('/geofence/evaluate', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  // Live Monitoring (Task 10)
+  monitoringDashboard: (filters?: { workSiteId?: string; department?: string; shiftId?: string; staleMinutes?: number }) => {
+    const qs = new URLSearchParams();
+    if (filters?.workSiteId) qs.set('workSiteId', filters.workSiteId);
+    if (filters?.department) qs.set('department', filters.department);
+    if (filters?.shiftId) qs.set('shiftId', filters.shiftId);
+    if (filters?.staleMinutes) qs.set('staleMinutes', String(filters.staleMinutes));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ snapshot: LiveDashboardSnapshotDTO; mapProvider: MapProviderConfig; workSites: WorkSite[] }>(
+      `/monitoring/dashboard${suffix}`,
+    );
+  },
+  sendMonitoringHeartbeat: (pings: Array<{ latitude: number; longitude: number; accuracyMeters?: number; capturedAtUtc?: string }>) =>
+    request<{ acceptedCount: number }>('/monitoring/heartbeat', { method: 'POST', body: JSON.stringify({ pings }) }),
+  rollCallJson: (filters?: { workSiteId?: string; department?: string }) => {
+    const qs = new URLSearchParams();
+    if (filters?.workSiteId) qs.set('workSiteId', filters.workSiteId);
+    if (filters?.department) qs.set('department', filters.department);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{
+      generatedAtUtc: string;
+      counts: LiveDashboardSnapshotDTO['counts'];
+      onSitePresent: LiveDashboardSnapshotDTO['employees'];
+      unaccountedAbsent: LiveDashboardSnapshotDTO['employees'];
+      all: LiveDashboardSnapshotDTO['employees'];
+    }>(`/monitoring/roll-call${suffix}`);
+  },
+  purgeLocations: (retentionDays?: number) =>
+    request<{ purgedCount: number; retentionDays: number }>('/monitoring/purge-locations', {
+      method: 'POST',
+      body: JSON.stringify({ retentionDays }),
+    }),
+
+  // Audit & Hello
   auditLogs: (params?: { cursor?: string; limit?: number; action?: string }) => {
     const qs = new URLSearchParams();
     if (params?.cursor) qs.set('cursor', params.cursor);

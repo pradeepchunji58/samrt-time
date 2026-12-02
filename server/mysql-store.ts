@@ -9,6 +9,7 @@ import {
   type AuditEntry,
   type AuditPage,
   type AuditQueryParams,
+  type CheckedZoneSnapshot,
   type Company,
   type DataStore,
   type EmailSettings,
@@ -137,6 +138,7 @@ export class MysqlStore implements DataStore {
         name VARCHAR(255) NOT NULL,
         slug VARCHAR(191) NOT NULL,
         logo_data_url MEDIUMTEXT NULL,
+        profile_json JSON NULL,
         default_timezone VARCHAR(128) NOT NULL,
         default_language VARCHAR(8) NOT NULL,
         weekend_days_json JSON NOT NULL,
@@ -182,18 +184,30 @@ export class MysqlStore implements DataStore {
       `CREATE TABLE IF NOT EXISTS worksites (
         id VARCHAR(64) NOT NULL PRIMARY KEY,
         company_id VARCHAR(64) NOT NULL,
+        code VARCHAR(64) NULL,
         name VARCHAR(191) NOT NULL,
+        name_ar VARCHAR(191) NULL,
+        address VARCHAR(512) NULL,
+        department VARCHAR(128) NULL,
         site_type VARCHAR(32) NOT NULL,
         timezone VARCHAR(128) NOT NULL,
         latitude DOUBLE NOT NULL,
         longitude DOUBLE NOT NULL,
         radius_meters INT NOT NULL,
         verification_mode VARCHAR(32) NOT NULL,
+        default_shift_id VARCHAR(64) NULL,
         shift_start_local VARCHAR(16) NOT NULL,
         shift_end_local VARCHAR(16) NOT NULL,
+        weekend_days_override_json JSON NULL,
+        manager_id VARCHAR(64) NULL,
+        manager_name VARCHAR(191) NULL,
+        contact_phone VARCHAR(64) NULL,
+        notes TEXT NULL,
         active TINYINT(1) NOT NULL DEFAULT 1,
         created_at_utc DATETIME(3) NOT NULL,
-        KEY idx_ws_company_name (company_id, name)
+        updated_at_utc DATETIME(3) NULL,
+        KEY idx_ws_company_name (company_id, name),
+        KEY idx_ws_company_code (company_id, code)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
       `CREATE TABLE IF NOT EXISTS employees (
@@ -236,6 +250,9 @@ export class MysqlStore implements DataStore {
         status VARCHAR(32) NOT NULL,
         approval_status VARCHAR(32) NOT NULL,
         distance_meters DOUBLE NULL,
+        checked_zone_id VARCHAR(64) NULL,
+        checked_zone_name VARCHAR(191) NULL,
+        checked_zone_snapshot_json JSON NULL,
         remote_note TEXT NOT NULL,
         worked_minutes INT NOT NULL DEFAULT 0,
         reviewed_by VARCHAR(64) NULL,
@@ -279,6 +296,25 @@ export class MysqlStore implements DataStore {
 
     for (const sql of statements) {
       await this.pool.query(sql);
+    }
+    const alterStatements = [
+      'ALTER TABLE worksites ADD COLUMN code VARCHAR(64) NULL',
+      'ALTER TABLE worksites ADD COLUMN name_ar VARCHAR(191) NULL',
+      'ALTER TABLE worksites ADD COLUMN address VARCHAR(512) NULL',
+      'ALTER TABLE worksites ADD COLUMN department VARCHAR(128) NULL',
+      'ALTER TABLE worksites ADD COLUMN default_shift_id VARCHAR(64) NULL',
+      'ALTER TABLE worksites ADD COLUMN weekend_days_override_json JSON NULL',
+      'ALTER TABLE worksites ADD COLUMN manager_id VARCHAR(64) NULL',
+      'ALTER TABLE worksites ADD COLUMN manager_name VARCHAR(191) NULL',
+      'ALTER TABLE worksites ADD COLUMN contact_phone VARCHAR(64) NULL',
+      'ALTER TABLE worksites ADD COLUMN notes TEXT NULL',
+      'ALTER TABLE worksites ADD COLUMN updated_at_utc DATETIME(3) NULL',
+      'ALTER TABLE attendance_records ADD COLUMN checked_zone_id VARCHAR(64) NULL',
+      'ALTER TABLE attendance_records ADD COLUMN checked_zone_name VARCHAR(191) NULL',
+      'ALTER TABLE attendance_records ADD COLUMN checked_zone_snapshot_json JSON NULL',
+    ];
+    for (const alter of alterStatements) {
+      await this.pool.query(alter).catch(() => undefined);
     }
   }
 
@@ -341,6 +377,13 @@ export class MysqlStore implements DataStore {
         user.active ? 1 : 0,
         toMysqlUtc(user.createdAtUtc),
       ],
+    );
+  }
+
+  async updateUserPassword(userId: string, passwordHash: string, _mustChangePassword: boolean): Promise<void> {
+    await this.pool.query(
+      'UPDATE users SET password_hash = ? WHERE id = ?',
+      [passwordHash, assertString(userId, 'userId')],
     );
   }
 
@@ -417,17 +460,27 @@ export class MysqlStore implements DataStore {
   }
 
   async createCompany(company: Company): Promise<void> {
+    const profileMeta = {
+      nameAr: company.nameAr,
+      registrationNumber: company.registrationNumber,
+      address: company.address,
+      contactEmail: company.contactEmail,
+      contactPhone: company.contactPhone,
+      logoFileId: company.logoFileId,
+      logoVersion: company.logoVersion,
+    };
     await this.pool.query(
       `INSERT INTO companies (
-        id, name, slug, logo_data_url, default_timezone, default_language,
+        id, name, slug, logo_data_url, profile_json, default_timezone, default_language,
         weekend_days_json, retention_days, enabled_modules_json, departments_json,
         default_shift_json, sign_in_policy_json, email_settings_json, created_at_utc, updated_at_utc
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         company.id,
         company.name,
         company.slug.trim().toLowerCase(),
         company.logoDataUrl ?? null,
+        JSON.stringify(profileMeta),
         company.defaultTimezone,
         company.defaultLanguage,
         JSON.stringify(company.weekendDays),
@@ -444,9 +497,18 @@ export class MysqlStore implements DataStore {
   }
 
   async updateCompany(company: Company): Promise<void> {
+    const profileMeta = {
+      nameAr: company.nameAr,
+      registrationNumber: company.registrationNumber,
+      address: company.address,
+      contactEmail: company.contactEmail,
+      contactPhone: company.contactPhone,
+      logoFileId: company.logoFileId,
+      logoVersion: company.logoVersion,
+    };
     await this.pool.query(
       `UPDATE companies SET
-        name = ?, slug = ?, logo_data_url = ?, default_timezone = ?, default_language = ?,
+        name = ?, slug = ?, logo_data_url = ?, profile_json = ?, default_timezone = ?, default_language = ?,
         weekend_days_json = ?, retention_days = ?, enabled_modules_json = ?, departments_json = ?,
         default_shift_json = ?, sign_in_policy_json = ?, email_settings_json = ?, updated_at_utc = ?
        WHERE id = ?`,
@@ -454,6 +516,7 @@ export class MysqlStore implements DataStore {
         company.name,
         company.slug.trim().toLowerCase(),
         company.logoDataUrl ?? null,
+        JSON.stringify(profileMeta),
         company.defaultTimezone,
         company.defaultLanguage,
         JSON.stringify(company.weekendDays),
@@ -491,25 +554,83 @@ export class MysqlStore implements DataStore {
     const cid = assertCompanyId(site.companyId);
     await this.pool.query(
       `INSERT INTO worksites (
-        id, company_id, name, site_type, timezone, latitude, longitude,
-        radius_meters, verification_mode, shift_start_local, shift_end_local, active, created_at_utc
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id, company_id, code, name, name_ar, address, department, site_type, timezone, latitude, longitude,
+        radius_meters, verification_mode, default_shift_id, shift_start_local, shift_end_local,
+        weekend_days_override_json, manager_id, manager_name, contact_phone, notes, active, created_at_utc, updated_at_utc
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         site.id,
         cid,
+        site.code ?? null,
         site.name,
+        site.nameAr ?? null,
+        site.address ?? null,
+        site.department ?? null,
         site.siteType,
         site.timezone,
         site.latitude,
         site.longitude,
         site.radiusMeters,
         site.verificationMode,
+        site.defaultShiftId ?? null,
         site.shiftStartLocal,
         site.shiftEndLocal,
+        site.weekendDaysOverride?.length ? JSON.stringify(site.weekendDaysOverride) : null,
+        site.managerId ?? null,
+        site.managerName ?? null,
+        site.contactPhone ?? null,
+        site.notes ?? null,
         site.active ? 1 : 0,
         toMysqlUtc(site.createdAtUtc),
+        site.updatedAtUtc ? toMysqlUtc(site.updatedAtUtc) : null,
       ],
     );
+  }
+
+  async updateWorkSite(site: WorkSite): Promise<void> {
+    const cid = assertCompanyId(site.companyId);
+    await this.pool.query(
+      `UPDATE worksites SET
+        code = ?, name = ?, name_ar = ?, address = ?, department = ?, site_type = ?, timezone = ?,
+        latitude = ?, longitude = ?, radius_meters = ?, verification_mode = ?, default_shift_id = ?,
+        shift_start_local = ?, shift_end_local = ?, weekend_days_override_json = ?,
+        manager_id = ?, manager_name = ?, contact_phone = ?, notes = ?, active = ?, updated_at_utc = ?
+       WHERE id = ? AND company_id = ?`,
+      [
+        site.code ?? null,
+        site.name,
+        site.nameAr ?? null,
+        site.address ?? null,
+        site.department ?? null,
+        site.siteType,
+        site.timezone,
+        site.latitude,
+        site.longitude,
+        site.radiusMeters,
+        site.verificationMode,
+        site.defaultShiftId ?? null,
+        site.shiftStartLocal,
+        site.shiftEndLocal,
+        site.weekendDaysOverride?.length ? JSON.stringify(site.weekendDaysOverride) : null,
+        site.managerId ?? null,
+        site.managerName ?? null,
+        site.contactPhone ?? null,
+        site.notes ?? null,
+        site.active ? 1 : 0,
+        site.updatedAtUtc ? toMysqlUtc(site.updatedAtUtc) : toMysqlUtc(new Date().toISOString()),
+        site.id,
+        cid,
+      ],
+    );
+  }
+
+  async deleteWorkSite(companyId: string, workSiteId: string): Promise<boolean> {
+    const cid = assertCompanyId(companyId);
+    const [res] = await this.pool.query<mysql.ResultSetHeader>(
+      'DELETE FROM worksites WHERE id = ? AND company_id = ?',
+      [assertString(workSiteId, 'workSiteId'), cid],
+    );
+    return (res.affectedRows ?? 0) > 0;
   }
 
   async listEmployees(companyId: string, query: string, searchHash: string): Promise<EmployeeRecord[]> {
@@ -622,8 +743,9 @@ export class MysqlStore implements DataStore {
       `INSERT INTO attendance_records (
         id, company_id, employee_id, employee_name, work_site_id, work_site_name, site_timezone,
         check_in_utc, check_out_utc, mode, status, approval_status, distance_meters,
+        checked_zone_id, checked_zone_name, checked_zone_snapshot_json,
         remote_note, worked_minutes, reviewed_by, reviewed_at_utc
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         rec.id,
         cid,
@@ -638,6 +760,9 @@ export class MysqlStore implements DataStore {
         rec.status,
         rec.approvalStatus,
         rec.distanceMeters,
+        rec.checkedZoneId ?? null,
+        rec.checkedZoneName ?? null,
+        rec.checkedZoneSnapshot ? JSON.stringify(rec.checkedZoneSnapshot) : null,
         rec.remoteNote,
         rec.workedMinutes,
         rec.reviewedBy ?? null,
@@ -787,12 +912,35 @@ function toCompany(r: RowDataPacket): Company {
   const rawShift = parseJsonField<Partial<ShiftConfig>>(r.default_shift_json, defaults.defaultShift);
   const rawPolicy = parseJsonField<Partial<SignInPolicy>>(r.sign_in_policy_json, defaults.signInPolicy);
   const rawEmail = parseJsonField<Partial<EmailSettings>>(r.email_settings_json, defaults.emailSettings);
+  const rawProfile = parseJsonField<Record<string, unknown>>(r.profile_json, {});
+  const id = String(r.id);
+  const logoFileId = typeof rawProfile.logoFileId === 'string' && rawProfile.logoFileId ? rawProfile.logoFileId : undefined;
+  const logoVersion = typeof rawProfile.logoVersion === 'number' ? rawProfile.logoVersion : undefined;
+  const logoDataUrl = typeof r.logo_data_url === 'string' && r.logo_data_url ? r.logo_data_url : undefined;
 
   return {
-    id: String(r.id),
+    id,
     name: String(r.name),
+    ...(typeof rawProfile.nameAr === 'string' && rawProfile.nameAr ? { nameAr: rawProfile.nameAr } : {}),
     slug: String(r.slug),
-    ...(typeof r.logo_data_url === 'string' && r.logo_data_url ? { logoDataUrl: r.logo_data_url } : {}),
+    ...(typeof rawProfile.registrationNumber === 'string' && rawProfile.registrationNumber
+      ? { registrationNumber: rawProfile.registrationNumber }
+      : {}),
+    ...(typeof rawProfile.address === 'string' && rawProfile.address ? { address: rawProfile.address } : {}),
+    ...(typeof rawProfile.contactEmail === 'string' && rawProfile.contactEmail
+      ? { contactEmail: rawProfile.contactEmail }
+      : {}),
+    ...(typeof rawProfile.contactPhone === 'string' && rawProfile.contactPhone
+      ? { contactPhone: rawProfile.contactPhone }
+      : {}),
+    ...(logoDataUrl ? { logoDataUrl } : {}),
+    ...(logoFileId ? { logoFileId } : {}),
+    ...(typeof logoVersion === 'number' ? { logoVersion } : {}),
+    ...(logoFileId
+      ? { logoUrl: `/api/v1/companies/${encodeURIComponent(id)}/logo?v=${logoVersion || 1}` }
+      : logoDataUrl
+        ? { logoUrl: logoDataUrl }
+        : {}),
     defaultTimezone: String(r.default_timezone),
     defaultLanguage: r.default_language === 'ar' ? 'ar' : 'en',
     weekendDays: parseJsonField<string[]>(r.weekend_days_json, ['FRI', 'SAT']),
@@ -829,10 +977,15 @@ function toCompany(r: RowDataPacket): Company {
 }
 
 function toWorkSite(r: RowDataPacket): WorkSite {
+  const weekendOverride = parseJsonField<string[] | undefined>(r.weekend_days_override_json, undefined);
   return {
     id: String(r.id),
     companyId: String(r.company_id),
+    ...(r.code ? { code: String(r.code) } : {}),
     name: String(r.name),
+    ...(r.name_ar ? { nameAr: String(r.name_ar) } : {}),
+    ...(r.address ? { address: String(r.address) } : {}),
+    ...(r.department ? { department: String(r.department) } : {}),
     siteType: r.site_type === 'remote_area' ? 'remote_area' : 'office',
     timezone: String(r.timezone),
     latitude: Number(r.latitude),
@@ -841,10 +994,17 @@ function toWorkSite(r: RowDataPacket): WorkSite {
     verificationMode: (['geofence', 'remote_reason', 'supervisor_approval'].includes(String(r.verification_mode))
       ? String(r.verification_mode)
       : 'geofence') as WorkSite['verificationMode'],
+    ...(r.default_shift_id ? { defaultShiftId: String(r.default_shift_id) } : {}),
     shiftStartLocal: String(r.shift_start_local),
     shiftEndLocal: String(r.shift_end_local),
+    ...(Array.isArray(weekendOverride) && weekendOverride.length > 0 ? { weekendDaysOverride: weekendOverride } : {}),
+    ...(r.manager_id ? { managerId: String(r.manager_id) } : {}),
+    ...(r.manager_name ? { managerName: String(r.manager_name) } : {}),
+    ...(r.contact_phone ? { contactPhone: String(r.contact_phone) } : {}),
+    ...(r.notes ? { notes: String(r.notes) } : {}),
     active: Boolean(r.active),
     createdAtUtc: toIsoUtc(r.created_at_utc),
+    ...(r.updated_at_utc ? { updatedAtUtc: toIsoUtc(r.updated_at_utc) } : {}),
   };
 }
 
@@ -874,6 +1034,7 @@ function toEmployee(r: RowDataPacket): EmployeeRecord {
 }
 
 function toAttendance(r: RowDataPacket): AttendanceRecord {
+  const checkedZoneSnapshot = parseJsonField<CheckedZoneSnapshot | undefined>(r.checked_zone_snapshot_json, undefined);
   return {
     id: String(r.id),
     companyId: String(r.company_id),
@@ -888,6 +1049,9 @@ function toAttendance(r: RowDataPacket): AttendanceRecord {
     status: String(r.status) as AttendanceRecord['status'],
     approvalStatus: String(r.approval_status) as AttendanceRecord['approvalStatus'],
     distanceMeters: r.distance_meters === null || r.distance_meters === undefined ? null : Number(r.distance_meters),
+    ...(r.checked_zone_id ? { checkedZoneId: String(r.checked_zone_id) } : {}),
+    ...(r.checked_zone_name ? { checkedZoneName: String(r.checked_zone_name) } : {}),
+    ...(checkedZoneSnapshot ? { checkedZoneSnapshot } : {}),
     remoteNote: String(r.remote_note ?? ''),
     workedMinutes: Number(r.worked_minutes) || 0,
     ...(r.reviewed_by ? { reviewedBy: String(r.reviewed_by) } : {}),

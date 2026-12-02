@@ -28,32 +28,36 @@ func NewService(repo repository.CompanyRepository, unit uow.UnitOfWork, bus even
 }
 
 type CreateInput struct {
-	Name            string
-	Slug            string
-	LogoDataURL     string
-	DefaultTimezone string
-	DefaultLanguage string
-	WeekendDays     []string
-	RetentionDays   int
-	EnabledModules  []string
-	Departments     []string
-	DefaultShift    *domain.ShiftConfig
-	SignInPolicy    *domain.SignInPolicy
-	EmailSettings   *domain.EmailSettings
+	Name                  string
+	Slug                  string
+	LogoDataURL           string
+	DefaultTimezone       string
+	DefaultLanguage       string
+	WeekendDays           []string
+	RetentionDays         int
+	LocationRetentionDays int
+	EnabledModules        []string
+	Departments           []string
+	DefaultShift          *domain.ShiftConfig
+	SignInPolicy          *domain.SignInPolicy
+	EmailSettings         *domain.EmailSettings
+	OnboardingConfig      *domain.OnboardingConfig
 }
 
 type UpdateSettingsInput struct {
-	Name            *string
-	LogoDataURL     *string
-	DefaultTimezone *string
-	DefaultLanguage *string
-	WeekendDays     []string
-	RetentionDays   *int
-	EnabledModules  []string
-	Departments     []string
-	DefaultShift    *domain.ShiftConfig
-	SignInPolicy    *domain.SignInPolicy
-	EmailSettings   *domain.EmailSettings
+	Name                  *string
+	LogoDataURL           *string
+	DefaultTimezone       *string
+	DefaultLanguage       *string
+	WeekendDays           []string
+	RetentionDays         *int
+	LocationRetentionDays *int
+	EnabledModules        []string
+	Departments           []string
+	DefaultShift          *domain.ShiftConfig
+	SignInPolicy          *domain.SignInPolicy
+	EmailSettings         *domain.EmailSettings
+	OnboardingConfig      *domain.OnboardingConfig
 }
 
 func normalizeLanguage(lang string) string {
@@ -95,9 +99,17 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (domain.Company, e
 	if ret < 30 {
 		ret = 365
 	}
+	locRet := in.LocationRetentionDays
+	if locRet < 1 {
+		locRet = 30
+	}
 	mods := in.EnabledModules
 	if len(mods) == 0 {
-		mods = []string{"companies", "auth", "worksites", "employees", "attendance", "audit", "hello"}
+		mods = []string{
+			"companies", "auth", "invitations", "worksites",
+			"employees", "scheduling", "attendance", "geofence",
+			"monitoring", "audit", "hello",
+		}
 	}
 	depts := slices.Clone(in.Departments)
 	if len(depts) == 0 {
@@ -118,23 +130,29 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (domain.Company, e
 	if in.EmailSettings != nil {
 		emailCfg = *in.EmailSettings
 	}
+	onbCfg := domain.DefaultOnboardingConfig()
+	if in.OnboardingConfig != nil && strings.TrimSpace(in.OnboardingConfig.EmployeeIDFormat) != "" {
+		onbCfg = *in.OnboardingConfig
+	}
 	now := time.Now().UTC()
 	c := domain.Company{
-		ID:              id.MustNewV7(),
-		Name:            name,
-		Slug:            slug,
-		LogoDataURL:     sanitizeLogoDataURL(in.LogoDataURL),
-		DefaultTimezone: tz,
-		DefaultLanguage: normalizeLanguage(in.DefaultLanguage),
-		WeekendDays:     wknd,
-		RetentionDays:   ret,
-		EnabledModules:  mods,
-		Departments:     depts,
-		DefaultShift:    shift,
-		SignInPolicy:    policy,
-		EmailSettings:   emailCfg,
-		CreatedAtUTC:    now,
-		UpdatedAtUTC:    now,
+		ID:                    id.MustNewV7(),
+		Name:                  name,
+		Slug:                  slug,
+		LogoDataURL:           sanitizeLogoDataURL(in.LogoDataURL),
+		DefaultTimezone:       tz,
+		DefaultLanguage:       normalizeLanguage(in.DefaultLanguage),
+		WeekendDays:           wknd,
+		RetentionDays:         ret,
+		LocationRetentionDays: locRet,
+		EnabledModules:        mods,
+		Departments:           depts,
+		DefaultShift:          shift,
+		SignInPolicy:          policy,
+		EmailSettings:         emailCfg,
+		OnboardingConfig:      onbCfg,
+		CreatedAtUTC:          now,
+		UpdatedAtUTC:          now,
 	}
 	err = s.uow.Do(ctx, func(txCtx context.Context) error {
 		if err := s.repo.Create(txCtx, c); err != nil {
@@ -167,22 +185,28 @@ func (s *Service) UpsertBySlug(ctx context.Context, in CreateInput) (domain.Comp
 	}
 	name := strings.TrimSpace(in.Name)
 	return s.UpdateSettings(ctx, existing.ID, UpdateSettingsInput{
-		Name:            &name,
-		LogoDataURL:     &in.LogoDataURL,
-		DefaultTimezone: &in.DefaultTimezone,
-		DefaultLanguage: &in.DefaultLanguage,
-		WeekendDays:     in.WeekendDays,
-		RetentionDays:   &in.RetentionDays,
-		EnabledModules:  in.EnabledModules,
-		Departments:     in.Departments,
-		DefaultShift:    in.DefaultShift,
-		SignInPolicy:    in.SignInPolicy,
-		EmailSettings:   in.EmailSettings,
+		Name:                  &name,
+		LogoDataURL:           &in.LogoDataURL,
+		DefaultTimezone:       &in.DefaultTimezone,
+		DefaultLanguage:       &in.DefaultLanguage,
+		WeekendDays:           in.WeekendDays,
+		RetentionDays:         &in.RetentionDays,
+		LocationRetentionDays: &in.LocationRetentionDays,
+		EnabledModules:        in.EnabledModules,
+		Departments:           in.Departments,
+		DefaultShift:          in.DefaultShift,
+		SignInPolicy:          in.SignInPolicy,
+		EmailSettings:         in.EmailSettings,
+		OnboardingConfig:      in.OnboardingConfig,
 	})
 }
 
 func (s *Service) GetByID(ctx context.Context, id string) (domain.Company, error) {
 	return s.repo.GetByID(ctx, id)
+}
+
+func (s *Service) GetBySlug(ctx context.Context, slug string) (domain.Company, error) {
+	return s.repo.GetBySlug(ctx, slug)
 }
 
 func (s *Service) List(ctx context.Context) ([]domain.Company, error) {
@@ -239,6 +263,9 @@ func (s *Service) UpdateSettings(ctx context.Context, companyID string, in Updat
 			}
 			c.RetentionDays = *in.RetentionDays
 		}
+		if in.LocationRetentionDays != nil && *in.LocationRetentionDays >= 1 {
+			c.LocationRetentionDays = *in.LocationRetentionDays
+		}
 		if in.EnabledModules != nil {
 			c.EnabledModules = slices.Clone(in.EnabledModules)
 		}
@@ -253,6 +280,9 @@ func (s *Service) UpdateSettings(ctx context.Context, companyID string, in Updat
 		}
 		if in.EmailSettings != nil {
 			c.EmailSettings = *in.EmailSettings
+		}
+		if in.OnboardingConfig != nil {
+			c.OnboardingConfig = *in.OnboardingConfig
 		}
 		c.UpdatedAtUTC = time.Now().UTC()
 		if err := s.repo.Update(txCtx, c); err != nil {

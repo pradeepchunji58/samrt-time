@@ -18,20 +18,34 @@
 .brand {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
-  font-size: 16px;
+  gap: 10px;
+  font-size: 15px;
   font-weight: 700;
   color: var(--color-text);
-  padding: var(--space-2) var(--space-2);
+  padding: var(--space-1) var(--space-1);
+  min-width: 0;
+}
+
+.brandText {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.brandName {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--color-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.brandLogo {
-  width: 22px;
-  height: 22px;
-  object-fit: contain;
-  border-radius: 4px;
-  flex-shrink: 0;
+.brandSub {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--color-text-muted);
+  white-space: nowrap;
 }
 
 .nav {
@@ -98,20 +112,27 @@
 }
 
 .topbar {
-  height: var(--topbar-height);
+  min-height: var(--topbar-height);
   background-color: var(--color-surface);
   border-bottom: 1px solid var(--color-border);
-  padding: 0 var(--space-6);
+  padding: 8px var(--space-6);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-4);
+  gap: var(--space-3);
 }
 
 .topbarLeft {
   display: flex;
   align-items: center;
-  gap: var(--space-4);
+  gap: 10px;
+  min-width: 0;
+}
+
+.topbarTitleWrap {
+  display: flex;
+  flex-direction: column;
   min-width: 0;
 }
 
@@ -119,16 +140,29 @@
   font-size: 15px;
   font-weight: 600;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.topbarCompanyName {
+  font-size: 12px;
+  color: var(--color-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .topbarActions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-3);
+  gap: var(--space-2);
+  max-width: 100%;
 }
 
 .companySelect {
   min-height: 32px;
+  max-width: 100%;
   padding: 4px 10px;
   border-radius: var(--radius-md);
   border: 1px solid var(--color-border-strong);
@@ -162,7 +196,10 @@
   .navLink {
     width: auto;
   }
+  .topbar {
+    padding: 8px var(--space-4);
+  }
   .content {
-    padding: var(--space-4);
+    padding: var(--space-3);
   }
 }

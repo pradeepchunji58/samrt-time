@@ -38,22 +38,46 @@ type EmailSettings struct {
 	HasPassword bool   `json:"hasPassword"`
 }
 
+type OnboardingSectionConfig struct {
+	Photo            bool `json:"photo"`
+	NamesEnAr        bool `json:"namesEnAr"`
+	PersonalDetails  bool `json:"personalDetails"`
+	EmergencyContact bool `json:"emergencyContact"`
+	JobDetails       bool `json:"jobDetails"`
+	IDDocument       bool `json:"idDocument"`
+	CustomFields     bool `json:"customFields"`
+}
+
+type CustomFieldDefinition struct {
+	Key      string `json:"key"`
+	Label    string `json:"label"`
+	Required bool   `json:"required"`
+}
+
+type OnboardingConfig struct {
+	EmployeeIDFormat       string                  `json:"employeeIdFormat"`
+	Sections               OnboardingSectionConfig `json:"sections"`
+	CustomFieldDefinitions []CustomFieldDefinition `json:"customFieldDefinitions"`
+}
+
 type Company struct {
-	ID              string        `json:"id"`
-	Name            string        `json:"name"`
-	Slug            string        `json:"slug"`
-	LogoDataURL     string        `json:"logoDataUrl,omitempty"`
-	DefaultTimezone string        `json:"defaultTimezone"`
-	DefaultLanguage string        `json:"defaultLanguage"`
-	WeekendDays     []string      `json:"weekendDays"`
-	RetentionDays   int           `json:"retentionDays"`
-	EnabledModules  []string      `json:"enabledModules"`
-	Departments     []string      `json:"departments"`
-	DefaultShift    ShiftConfig   `json:"defaultShift"`
-	SignInPolicy    SignInPolicy  `json:"signInPolicy"`
-	EmailSettings   EmailSettings `json:"emailSettings"`
-	CreatedAtUTC    time.Time     `json:"createdAtUtc"`
-	UpdatedAtUTC    time.Time     `json:"updatedAtUtc"`
+	ID                    string           `json:"id"`
+	Name                  string           `json:"name"`
+	Slug                  string           `json:"slug"`
+	LogoDataURL           string           `json:"logoDataUrl,omitempty"`
+	DefaultTimezone       string           `json:"defaultTimezone"`
+	DefaultLanguage       string           `json:"defaultLanguage"`
+	WeekendDays           []string         `json:"weekendDays"`
+	RetentionDays         int              `json:"retentionDays"`
+	LocationRetentionDays int              `json:"locationRetentionDays"`
+	EnabledModules        []string         `json:"enabledModules"`
+	Departments           []string         `json:"departments"`
+	DefaultShift          ShiftConfig      `json:"defaultShift"`
+	SignInPolicy          SignInPolicy     `json:"signInPolicy"`
+	EmailSettings         EmailSettings    `json:"emailSettings"`
+	OnboardingConfig      OnboardingConfig `json:"onboardingConfig"`
+	CreatedAtUTC          time.Time        `json:"createdAtUtc"`
+	UpdatedAtUTC          time.Time        `json:"updatedAtUtc"`
 }
 
 type CompanyTemplate struct {
@@ -81,7 +105,26 @@ func DefaultSignInPolicy() SignInPolicy {
 		MinPasswordLength:     10,
 		RequireUppercase:      true,
 		RequireNumber:         true,
-		SessionTimeoutMinutes: 15,
+		SessionTimeoutMinutes: 30,
 		SSOStatus:             "coming_soon",
+	}
+}
+
+func DefaultOnboardingConfig() OnboardingConfig {
+	return OnboardingConfig{
+		EmployeeIDFormat: "EMP-{SEQ4}",
+		Sections: OnboardingSectionConfig{
+			Photo:            true,
+			NamesEnAr:        true,
+			PersonalDetails:  true,
+			EmergencyContact: true,
+			JobDetails:       true,
+			IDDocument:       true,
+			CustomFields:     true,
+		},
+		CustomFieldDefinitions: []CustomFieldDefinition{
+			{Key: "tshirtSize", Label: "PPE / Uniform Size", Required: false},
+			{Key: "drivingLicense", Label: "Field Driving Permit Number", Required: false},
+		},
 	}
 }

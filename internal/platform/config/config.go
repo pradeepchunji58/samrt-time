@@ -9,30 +9,30 @@ import (
 )
 
 type Config struct {
-	Port              string
-	AppEnv            string
-	AppURL            string
-	DefaultTimezone   string
-	DBAdapter         string
-	MongoURI          string
-	MongoDB           string
-	MysqlHost         string
-	MysqlPort         int
-	MysqlDatabase     string
-	MysqlUser         string
-	MysqlPassword     string
-	JWTSecret         []byte
-	DataEncryptionKey []byte
-	SearchHashKey     []byte
-	CSRFSecret        []byte
-	CookieSecure      bool
-	StaticDir         string
-	AccessTokenTTL    time.Duration
-	RefreshTokenTTL   time.Duration
-	ShutdownTimeout   time.Duration
-	SetupToken        string
-	ServerConfigFile  string
-	EnableSetupWizard bool
+	Port                 string
+	AppEnv               string
+	AppURL               string
+	DefaultTimezone      string
+	DBAdapter            string
+	MongoURI             string
+	MongoDB              string
+	MysqlHost            string
+	MysqlPort            int
+	MysqlDatabase        string
+	MysqlUser            string
+	MysqlPassword        string
+	DataEncryptionKey    []byte
+	SearchHashKey        []byte
+	CSRFSecret           []byte
+	CookieSecure         bool
+	StaticDir            string
+	FileStorageDir       string
+	SessionIdleTTL       time.Duration
+	SessionAbsoluteTTL   time.Duration
+	ShutdownTimeout      time.Duration
+	SetupToken           string
+	ServerConfigFile     string
+	EnableSetupWizard    bool
 }
 
 func LoadFromEnv() Config {
@@ -49,30 +49,30 @@ func LoadFromEnv() Config {
 		}
 	}
 	return Config{
-		Port:              envOr("PORT", "8080"),
-		AppEnv:            envOr("APP_ENV", "development"),
-		AppURL:            envOr("APP_URL", "http://localhost:8080"),
-		DefaultTimezone:   envOr("DEFAULT_TIMEZONE", "Asia/Riyadh"),
-		DBAdapter:         adapter,
-		MongoURI:          mongoURI,
-		MongoDB:           envAny("smart_attendance", "DB_NAME", "MONGODB_DB"),
-		MysqlHost:         mysqlHost,
-		MysqlPort:         intOr("MYSQL_PORT", 3306),
-		MysqlDatabase:     envOr("MYSQL_DATABASE", "time_db"),
-		MysqlUser:         strings.TrimSpace(os.Getenv("MYSQL_USER")),
-		MysqlPassword:     os.Getenv("MYSQL_PASSWORD"),
-		JWTSecret:         secretOrRandom("JWT_SECRET"),
-		DataEncryptionKey: secretOrRandom("DATA_ENCRYPTION_KEY"),
-		SearchHashKey:     secretOrRandom("SEARCH_HASH_KEY"),
-		CSRFSecret:        secretOrRandom("CSRF_SECRET"),
-		CookieSecure:      os.Getenv("COOKIE_SECURE") == "true",
-		StaticDir:         os.Getenv("STATIC_DIR"),
-		AccessTokenTTL:    time.Duration(intOr("ACCESS_TOKEN_TTL_MINUTES", 15)) * time.Minute,
-		RefreshTokenTTL:   time.Duration(intOr("REFRESH_TOKEN_TTL_HOURS", 168)) * time.Hour,
-		ShutdownTimeout:   time.Duration(intOr("SHUTDOWN_TIMEOUT_SECONDS", 10)) * time.Second,
-		SetupToken:        strings.TrimSpace(os.Getenv("SETUP_TOKEN")),
-		ServerConfigFile:  envOr("SERVER_CONFIG_FILE", ".smart-attendance.config.enc.json"),
-		EnableSetupWizard: os.Getenv("ENABLE_SETUP_WIZARD") == "true",
+		Port:                 envOr("PORT", "8080"),
+		AppEnv:               envOr("APP_ENV", "development"),
+		AppURL:               envOr("APP_URL", "http://localhost:8080"),
+		DefaultTimezone:      envOr("DEFAULT_TIMEZONE", "Asia/Riyadh"),
+		DBAdapter:            adapter,
+		MongoURI:             mongoURI,
+		MongoDB:              envAny("smart_attendance", "DB_NAME", "MONGODB_DB"),
+		MysqlHost:            mysqlHost,
+		MysqlPort:            intOr("MYSQL_PORT", 3306),
+		MysqlDatabase:        envOr("MYSQL_DATABASE", "time_db"),
+		MysqlUser:            strings.TrimSpace(os.Getenv("MYSQL_USER")),
+		MysqlPassword:        os.Getenv("MYSQL_PASSWORD"),
+		DataEncryptionKey:    secretOrRandom("DATA_ENCRYPTION_KEY"),
+		SearchHashKey:        secretOrRandom("SEARCH_HASH_KEY"),
+		CSRFSecret:           secretOrRandom("CSRF_SECRET"),
+		CookieSecure:         os.Getenv("COOKIE_SECURE") == "true",
+		StaticDir:            os.Getenv("STATIC_DIR"),
+		FileStorageDir:       envOr("FILE_STORAGE_DIR", "./data/uploads"),
+		SessionIdleTTL:       time.Duration(intOr("SESSION_IDLE_MINUTES", 30)) * time.Minute,
+		SessionAbsoluteTTL:   time.Duration(intOr("SESSION_ABSOLUTE_HOURS", 12)) * time.Hour,
+		ShutdownTimeout:      time.Duration(intOr("SHUTDOWN_TIMEOUT_SECONDS", 10)) * time.Second,
+		SetupToken:           strings.TrimSpace(os.Getenv("SETUP_TOKEN")),
+		ServerConfigFile:     envOr("SERVER_CONFIG_FILE", ".smart-attendance.config.enc.json"),
+		EnableSetupWizard:    os.Getenv("ENABLE_SETUP_WIZARD") == "true",
 	}
 }
 

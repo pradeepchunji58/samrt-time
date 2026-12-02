@@ -1,7 +1,20 @@
 import type { ReactNode } from 'react';
-import { Building2, Clock, FileCheck2, LayoutDashboard, MapPin, ShieldCheck, Users } from 'lucide-react';
+import {
+  Activity,
+  Building2,
+  CalendarDays,
+  Clock,
+  FileCheck2,
+  LayoutDashboard,
+  MapPin,
+  Radar,
+  ShieldCheck,
+  UserPlus,
+  Users,
+} from 'lucide-react';
 import { translations, type Lang } from '../i18n/translations';
 import type { Company, MenuEntry, Principal } from '../types/api';
+import { CompanyLogo } from './CompanyLogo';
 import { Button } from './ui/Button';
 import styles from './Layout.module.css';
 
@@ -15,6 +28,9 @@ interface LayoutProps {
   companies: Company[];
   activeCompanyId: string;
   onSelectCompany: (companyId: string) => void;
+  directMode?: boolean;
+  onSwitchDirectRole?: (role: 'SuperAdmin' | 'Manager' | 'Employee') => void;
+  onOpenSecurity?: () => void;
   onLogout: () => void;
   children: ReactNode;
 }
@@ -23,10 +39,18 @@ function menuIcon(id: string) {
   switch (id) {
     case 'dashboard':
       return <LayoutDashboard size={16} aria-hidden="true" />;
+    case 'monitoring':
+      return <Activity size={16} aria-hidden="true" />;
     case 'attendance':
       return <Clock size={16} aria-hidden="true" />;
+    case 'scheduling':
+      return <CalendarDays size={16} aria-hidden="true" />;
+    case 'geofence':
+      return <Radar size={16} aria-hidden="true" />;
     case 'employees':
       return <Users size={16} aria-hidden="true" />;
+    case 'invitations':
+      return <UserPlus size={16} aria-hidden="true" />;
     case 'worksites':
       return <MapPin size={16} aria-hidden="true" />;
     case 'audit':
@@ -48,6 +72,9 @@ export function Layout({
   companies,
   activeCompanyId,
   onSelectCompany,
+  directMode,
+  onSwitchDirectRole,
+  onOpenSecurity,
   onLogout,
   children,
 }: LayoutProps) {
@@ -55,19 +82,18 @@ export function Layout({
   const currentEntry = menu.find((m) => m.path === activePath);
   const pageTitle = currentEntry ? (lang === 'ar' ? currentEntry.labelAr : currentEntry.labelEn) : t.appName;
   const activeCompany = companies.find((c) => c.id === activeCompanyId);
+  const companyDisplayName =
+    lang === 'ar' && activeCompany?.nameAr ? activeCompany.nameAr : activeCompany?.name || t.appName;
 
   return (
     <div className={styles.shell}>
       <aside className={styles.sidebar}>
         <div className={styles.brand}>
-          {activeCompany?.logoDataUrl && (
-            <img
-              src={activeCompany.logoDataUrl}
-              alt={`${activeCompany.name} logo`}
-              className={styles.brandLogo}
-            />
-          )}
-          <span>{t.appName}</span>
+          <CompanyLogo company={activeCompany} size="sm" />
+          <div className={styles.brandText}>
+            <span className={styles.brandName}>{companyDisplayName}</span>
+            {activeCompany?.name && <span className={styles.brandSub}>{t.appName}</span>}
+          </div>
         </div>
         <nav className={styles.nav} aria-label="Main navigation">
           {menu.map((item) => (
@@ -90,8 +116,27 @@ export function Layout({
               {user.role} · {user.email}
             </span>
           </div>
+          {directMode && onSwitchDirectRole && (
+            <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+              {(['SuperAdmin', 'Manager', 'Employee'] as const).map((r) => (
+                <Button
+                  key={r}
+                  variant={user.role === r ? 'primary' : 'secondary'}
+                  size="sm"
+                  onClick={() => onSwitchDirectRole(r)}
+                >
+                  {r === 'SuperAdmin' ? 'Admin' : r}
+                </Button>
+              ))}
+            </div>
+          )}
+          {onOpenSecurity && !directMode && (
+            <Button variant="secondary" size="sm" onClick={onOpenSecurity}>
+              {t.sessionsAndSecurity}
+            </Button>
+          )}
           <Button variant="secondary" size="sm" onClick={onLogout}>
-            {t.signOut}
+            {directMode ? 'Sign In / Activate' : t.signOut}
           </Button>
         </div>
       </aside>
@@ -99,7 +144,13 @@ export function Layout({
       <div className={styles.main}>
         <header className={styles.topbar}>
           <div className={styles.topbarLeft}>
-            <h1 className={styles.pageHeading}>{pageTitle}</h1>
+            <CompanyLogo company={activeCompany} size="sm" />
+            <div className={styles.topbarTitleWrap}>
+              <h1 className={styles.pageHeading}>{pageTitle}</h1>
+              {activeCompany?.name && (
+                <span className={styles.topbarCompanyName}>{companyDisplayName}</span>
+              )}
+            </div>
           </div>
           <div className={styles.topbarActions}>
             {companies.length > 0 && (

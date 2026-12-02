@@ -37,11 +37,23 @@ func TestSetupWizardTokenGateDraftAndLock(t *testing.T) {
 	bus := events.NewInMemoryBus()
 	compService := compSvc.NewService(compMem.NewCompanyRepo(), uow.NoopUnitOfWork{}, bus)
 	authRepo := authMem.NewAuthRepo()
-	tm := security.NewTokenManager([]byte("test-jwt-secret-key-32-bytes-minimum"), 15*time.Minute)
-	authService := authSvc.NewService(authRepo, authRepo, tm, uow.NoopUnitOfWork{}, bus, time.Hour, func(ctx context.Context, name, slug string) (string, error) {
-		c, err := compService.Create(ctx, compSvc.CreateInput{Name: name, Slug: slug})
-		return c.ID, err
-	})
+	authService := authSvc.NewService(
+		authRepo,
+		authRepo,
+		authRepo,
+		uow.NoopUnitOfWork{},
+		bus,
+		30*time.Minute,
+		12*time.Hour,
+		func(ctx context.Context, name, slug string) (string, error) {
+			c, err := compService.Create(ctx, compSvc.CreateInput{Name: name, Slug: slug})
+			return c.ID, err
+		},
+		func(ctx context.Context, slug string) (string, error) {
+			c, err := compService.GetBySlug(ctx, slug)
+			return c.ID, err
+		},
+	)
 	wsService := wsSvc.NewService(wsMem.NewWorkSiteRepo(), uow.NoopUnitOfWork{}, bus)
 	svc := setupSvc.NewService(setupMem.NewDraftRepo(), compService, authService, wsService, cfgStore, tokMgr, nil)
 

@@ -18,7 +18,7 @@ import (
 	"smart-attendance/internal/platform/security"
 )
 
-func runAuthRepoContract(t *testing.T, users repository.UserRepository, tokens repository.RefreshTokenRepository) {
+func runAuthRepoContract(t *testing.T, users repository.UserRepository, sessions repository.SessionRepository) {
 	t.Helper()
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Millisecond)
@@ -26,6 +26,7 @@ func runAuthRepoContract(t *testing.T, users repository.UserRepository, tokens r
 	u := domain.User{
 		ID:           id.MustNewV7(),
 		CompanyID:    id.MustNewV7(),
+		EmployeeCode: "ADM-01",
 		Email:        "Admin@Example.com",
 		FullName:     "Admin User",
 		PasswordHash: "hash",
@@ -43,34 +44,37 @@ func runAuthRepoContract(t *testing.T, users repository.UserRepository, tokens r
 	if err != nil || cnt < 1 {
 		t.Fatalf("expected count >= 1, got %d err=%v", cnt, err)
 	}
-	got, err := users.FindByEmail(ctx, "admin@example.com")
+	got, err := users.FindByCompanyIdentifier(ctx, u.CompanyID, "ADM-01")
 	if err != nil || got.ID != u.ID {
-		t.Fatalf("find by email failed: %v", err)
+		t.Fatalf("find by employeeCode failed: %v", err)
 	}
 	byID, err := users.FindByID(ctx, u.ID)
 	if err != nil || byID.Email != "admin@example.com" {
 		t.Fatalf("find by id failed: %v", err)
 	}
 
-	fam := id.MustNewV7()
-	tok := domain.RefreshToken{
-		ID:           id.MustNewV7(),
-		FamilyID:     fam,
-		UserID:       u.ID,
-		CompanyID:    u.CompanyID,
-		TokenHash:    "abc123-" + id.MustNewV7()[:8],
-		ExpiresAtUTC: now.Add(time.Hour),
-		CreatedAtUTC: now,
+	sess := domain.Session{
+		ID:                   id.MustNewV7(),
+		UserID:               u.ID,
+		CompanyID:            u.CompanyID,
+		Scope:                security.ScopeWorkspace,
+		TokenHash:            "sesshash-" + id.MustNewV7()[:8],
+		DeviceLabel:          "Chrome Linux",
+		IPAddress:            "127.0.0.1",
+		IdleExpiresAtUTC:     now.Add(30 * time.Minute),
+		AbsoluteExpiresAtUTC: now.Add(12 * time.Hour),
+		LastSeenAtUTC:        now,
+		CreatedAtUTC:         now,
 	}
-	if err := tokens.Save(ctx, tok); err != nil {
-		t.Fatalf("save token failed: %v", err)
+	if err := sessions.Save(ctx, sess); err != nil {
+		t.Fatalf("save session failed: %v", err)
 	}
-	if err := tokens.RevokeFamily(ctx, fam); err != nil {
-		t.Fatalf("revoke family failed: %v", err)
+	if err := sessions.RevokeByID(ctx, sess.ID); err != nil {
+		t.Fatalf("revoke session failed: %v", err)
 	}
-	loaded, err := tokens.FindByHash(ctx, tok.TokenHash)
+	loaded, err := sessions.FindByHash(ctx, sess.TokenHash)
 	if err != nil || loaded.RevokedAtUTC == nil {
-		t.Fatalf("expected token to be revoked, err=%v", err)
+		t.Fatalf("expected session to be revoked, err=%v", err)
 	}
 }
 

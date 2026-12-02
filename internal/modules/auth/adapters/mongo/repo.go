@@ -16,49 +16,65 @@ import (
 )
 
 type userDoc struct {
-	ID           string    `bson:"_id"`
-	CompanyID    string    `bson:"companyId"`
-	Email        string    `bson:"email"`
-	FullName     string    `bson:"fullName"`
-	PasswordHash string    `bson:"passwordHash"`
-	Role         string    `bson:"role"`
-	Active       bool      `bson:"active"`
-	CreatedAtUTC time.Time `bson:"createdAtUtc"`
+	ID                 string    `bson:"_id"`
+	CompanyID          string    `bson:"companyId"`
+	EmployeeCode       string    `bson:"employeeCode,omitempty"`
+	Email              string    `bson:"email"`
+	FullName           string    `bson:"fullName"`
+	PasswordHash       string    `bson:"passwordHash"`
+	MustChangePassword bool      `bson:"mustChangePassword"`
+	Role               string    `bson:"role"`
+	Active             bool      `bson:"active"`
+	CreatedAtUTC       time.Time `bson:"createdAtUtc"`
 }
 
-type refreshDoc struct {
-	ID           string     `bson:"_id"`
-	FamilyID     string     `bson:"familyId"`
-	UserID       string     `bson:"userId"`
-	CompanyID    string     `bson:"companyId"`
-	TokenHash    string     `bson:"tokenHash"`
-	ExpiresAtUTC time.Time  `bson:"expiresAtUtc"`
-	RevokedAtUTC *time.Time `bson:"revokedAtUtc,omitempty"`
-	CreatedAtUTC time.Time  `bson:"createdAtUtc"`
+type sessionDoc struct {
+	ID                   string     `bson:"_id"`
+	UserID               string     `bson:"userId"`
+	CompanyID            string     `bson:"companyId"`
+	Scope                string     `bson:"scope"`
+	InvitationID         string     `bson:"invitationId,omitempty"`
+	TokenHash            string     `bson:"tokenHash"`
+	DeviceLabel          string     `bson:"deviceLabel"`
+	IPAddress            string     `bson:"ipAddress"`
+	IdleExpiresAtUTC     time.Time  `bson:"idleExpiresAtUtc"`
+	AbsoluteExpiresAtUTC time.Time  `bson:"absoluteExpiresAtUtc"`
+	LastSeenAtUTC        time.Time  `bson:"lastSeenAtUtc"`
+	RevokedAtUTC         *time.Time `bson:"revokedAtUtc,omitempty"`
+	CreatedAtUTC         time.Time  `bson:"createdAtUtc"`
+}
+
+type lockoutDoc struct {
+	Key            string     `bson:"_id"`
+	FailedAttempts int        `bson:"failedAttempts"`
+	FirstFailedAt  time.Time  `bson:"firstFailedAt"`
+	LockedUntilUTC *time.Time `bson:"lockedUntilUtc,omitempty"`
 }
 
 type AuthRepo struct {
-	users  *mongo.Collection
-	tokens *mongo.Collection
+	users    *mongo.Collection
+	sessions *mongo.Collection
+	lockouts *mongo.Collection
 }
 
 func NewAuthRepo(db *mongo.Database) *AuthRepo {
 	return &AuthRepo{
-		users:  db.Collection("users"),
-		tokens: db.Collection("refresh_tokens"),
+		users:    db.Collection("users"),
+		sessions: db.Collection("sessions"),
+		lockouts: db.Collection("login_attempts"),
 	}
 }
 
 func (r *AuthRepo) EnsureIndexes(ctx context.Context) error {
-	if _, err := r.users.Indexes().CreateOne(ctx, mongo.IndexModel{
-		Keys:    bson.D{{Key: "email", Value: 1}},
-		Options: options.Index().SetUnique(true),
+	if _, err := r.users.Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{Keys: bson.D{{Key: "email", Value: 1}}, Options: options.Index().SetUnique(true)},
+		{Keys: bson.D{{Key: "companyId", Value: 1}, {Key: "employeeCode", Value: 1}}},
 	}); err != nil {
 		return err
 	}
-	_, err := r.tokens.Indexes().CreateMany(ctx, []mongo.IndexModel{
+	_, err := r.sessions.Indexes().CreateMany(ctx, []mongo.IndexModel{
 		{Keys: bson.D{{Key: "tokenHash", Value: 1}}, Options: options.Index().SetUnique(true)},
-		{Keys: bson.D{{Key: "familyId", Value: 1}}},
+		{Keys: bson.D{{Key: "userId", Value: 1}, {Key: "createdAtUtc", Value: -1}}},
 	})
 	return err
 }
@@ -72,14 +88,16 @@ func (r *AuthRepo) Create(ctx context.Context, u domain.User) error {
 		ctx = sess
 	}
 	doc := userDoc{
-		ID:           u.ID,
-		CompanyID:    u.CompanyID,
-		Email:        strings.ToLower(strings.TrimSpace(u.Email)),
-		FullName:     u.FullName,
-		PasswordHash: u.PasswordHash,
-		Role:         string(u.Role),
-		Active:       u.Active,
-		CreatedAtUTC: u.CreatedAtUTC,
+		ID:                 u.ID,
+		CompanyID:          u.CompanyID,
+		EmployeeCode:       strings.TrimSpace(u.EmployeeCode),
+		Email:              strings.ToLower(strings.TrimSpace(u.Email)),
+		FullName:           u.FullName,
+		PasswordHash:       u.PasswordHash,
+		MustChangePassword: u.MustChangePassword,
+		Role:               string(u.Role),
+		Active:             u.Active,
+		CreatedAtUTC:       u.CreatedAtUTC,
 	}
 	_, err := r.users.InsertOne(ctx, doc)
 	if mongo.IsDuplicateKeyError(err) {
@@ -91,6 +109,29 @@ func (r *AuthRepo) Create(ctx context.Context, u domain.User) error {
 func (r *AuthRepo) FindByEmail(ctx context.Context, email string) (domain.User, error) {
 	var doc userDoc
 	err := r.users.FindOne(ctx, bson.M{"email": strings.ToLower(strings.TrimSpace(email))}).Decode(&doc)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return domain.User{}, domain.ErrInvalidCredentials
+	}
+	if err != nil {
+		return domain.User{}, err
+	}
+	return toUser(doc), nil
+}
+
+func (r *AuthRepo) FindByCompanyIdentifier(ctx context.Context, companyID, identifier string) (domain.User, error) {
+	target := strings.TrimSpace(identifier)
+	targetLower := strings.ToLower(target)
+	orCond := bson.A{
+		bson.M{"email": targetLower},
+		bson.M{"employeeCode": target},
+		bson.M{"employeeCode": strings.ToUpper(target)},
+	}
+	filter := bson.M{"$or": orCond}
+	if companyID != "" {
+		filter["companyId"] = companyID
+	}
+	var doc userDoc
+	err := r.users.FindOne(ctx, filter).Decode(&doc)
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		return domain.User{}, domain.ErrInvalidCredentials
 	}
@@ -112,65 +153,163 @@ func (r *AuthRepo) FindByID(ctx context.Context, id string) (domain.User, error)
 	return toUser(doc), nil
 }
 
-func (r *AuthRepo) Save(ctx context.Context, t domain.RefreshToken) error {
+func (r *AuthRepo) UpdatePassword(ctx context.Context, userID, passwordHash string, mustChange bool) error {
+	res, err := r.users.UpdateOne(ctx, bson.M{"_id": userID}, bson.M{
+		"$set": bson.M{"passwordHash": passwordHash, "mustChangePassword": mustChange},
+	})
+	if err != nil {
+		return err
+	}
+	if res.MatchedCount == 0 {
+		return domain.ErrInvalidCredentials
+	}
+	return nil
+}
+
+func (r *AuthRepo) Save(ctx context.Context, s domain.Session) error {
 	if sess := uow.SessionFromContext(ctx); sess != nil {
 		ctx = sess
 	}
-	_, err := r.tokens.InsertOne(ctx, refreshDoc{
-		ID:           t.ID,
-		FamilyID:     t.FamilyID,
-		UserID:       t.UserID,
-		CompanyID:    t.CompanyID,
-		TokenHash:    t.TokenHash,
-		ExpiresAtUTC: t.ExpiresAtUTC,
-		RevokedAtUTC: t.RevokedAtUTC,
-		CreatedAtUTC: t.CreatedAtUTC,
+	_, err := r.sessions.InsertOne(ctx, sessionDoc{
+		ID:                   s.ID,
+		UserID:               s.UserID,
+		CompanyID:            s.CompanyID,
+		Scope:                string(s.Scope),
+		InvitationID:         s.InvitationID,
+		TokenHash:            s.TokenHash,
+		DeviceLabel:          s.DeviceLabel,
+		IPAddress:            s.IPAddress,
+		IdleExpiresAtUTC:     s.IdleExpiresAtUTC,
+		AbsoluteExpiresAtUTC: s.AbsoluteExpiresAtUTC,
+		LastSeenAtUTC:        s.LastSeenAtUTC,
+		RevokedAtUTC:         s.RevokedAtUTC,
+		CreatedAtUTC:         s.CreatedAtUTC,
 	})
 	return err
 }
 
-func (r *AuthRepo) FindByHash(ctx context.Context, tokenHash string) (domain.RefreshToken, error) {
-	var d refreshDoc
-	err := r.tokens.FindOne(ctx, bson.M{"tokenHash": tokenHash}).Decode(&d)
+func (r *AuthRepo) FindByHash(ctx context.Context, tokenHash string) (domain.Session, error) {
+	var d sessionDoc
+	err := r.sessions.FindOne(ctx, bson.M{"tokenHash": tokenHash}).Decode(&d)
 	if errors.Is(err, mongo.ErrNoDocuments) {
-		return domain.RefreshToken{}, domain.ErrRefreshTokenInvalid
+		return domain.Session{}, domain.ErrSessionInvalid
 	}
 	if err != nil {
-		return domain.RefreshToken{}, err
+		return domain.Session{}, err
 	}
-	return domain.RefreshToken{
-		ID:           d.ID,
-		FamilyID:     d.FamilyID,
-		UserID:       d.UserID,
-		CompanyID:    d.CompanyID,
-		TokenHash:    d.TokenHash,
-		ExpiresAtUTC: d.ExpiresAtUTC,
-		RevokedAtUTC: d.RevokedAtUTC,
-		CreatedAtUTC: d.CreatedAtUTC,
-	}, nil
+	return toSession(d), nil
+}
+
+func (r *AuthRepo) Touch(ctx context.Context, sessionID string, seenAt, newIdleExpiry time.Time) error {
+	_, err := r.sessions.UpdateOne(ctx, bson.M{"_id": sessionID}, bson.M{
+		"$set": bson.M{"lastSeenAtUtc": seenAt, "idleExpiresAtUtc": newIdleExpiry},
+	})
+	return err
+}
+
+func (r *AuthRepo) ListByUser(ctx context.Context, userID string) ([]domain.Session, error) {
+	cur, err := r.sessions.Find(ctx, bson.M{"userId": userID}, options.Find().SetSort(bson.D{{Key: "createdAtUtc", Value: -1}}))
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	var out []domain.Session
+	for cur.Next(ctx) {
+		var d sessionDoc
+		if err := cur.Decode(&d); err != nil {
+			return nil, err
+		}
+		out = append(out, toSession(d))
+	}
+	return out, cur.Err()
 }
 
 func (r *AuthRepo) RevokeByID(ctx context.Context, id string) error {
 	now := time.Now().UTC()
-	_, err := r.tokens.UpdateOne(ctx, bson.M{"_id": id}, bson.M{"$set": bson.M{"revokedAtUtc": now}})
+	_, err := r.sessions.UpdateOne(ctx, bson.M{"_id": id, "revokedAtUtc": nil}, bson.M{"$set": bson.M{"revokedAtUtc": now}})
 	return err
 }
 
-func (r *AuthRepo) RevokeFamily(ctx context.Context, familyID string) error {
+func (r *AuthRepo) RevokeAllForUser(ctx context.Context, userID string) error {
 	now := time.Now().UTC()
-	_, err := r.tokens.UpdateMany(ctx, bson.M{"familyId": familyID, "revokedAtUtc": nil}, bson.M{"$set": bson.M{"revokedAtUtc": now}})
+	_, err := r.sessions.UpdateMany(ctx, bson.M{"userId": userID, "revokedAtUtc": nil}, bson.M{"$set": bson.M{"revokedAtUtc": now}})
+	return err
+}
+
+func (r *AuthRepo) RevokeOtherForUser(ctx context.Context, userID, keepSessionID string) (int, error) {
+	now := time.Now().UTC()
+	res, err := r.sessions.UpdateMany(ctx, bson.M{"userId": userID, "_id": bson.M{"$ne": keepSessionID}, "revokedAtUtc": nil}, bson.M{"$set": bson.M{"revokedAtUtc": now}})
+	if err != nil {
+		return 0, err
+	}
+	return int(res.ModifiedCount), nil
+}
+
+func (r *AuthRepo) GetLockout(ctx context.Context, key string) (domain.LoginAttemptState, bool, error) {
+	var d lockoutDoc
+	err := r.lockouts.FindOne(ctx, bson.M{"_id": key}).Decode(&d)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return domain.LoginAttemptState{}, false, nil
+	}
+	if err != nil {
+		return domain.LoginAttemptState{}, false, err
+	}
+	return domain.LoginAttemptState{
+		Key:            d.Key,
+		FailedAttempts: d.FailedAttempts,
+		FirstFailedAt:  d.FirstFailedAt,
+		LockedUntilUTC: d.LockedUntilUTC,
+	}, true, nil
+}
+
+func (r *AuthRepo) SaveLockout(ctx context.Context, state domain.LoginAttemptState) error {
+	_, err := r.lockouts.ReplaceOne(ctx, bson.M{"_id": state.Key}, lockoutDoc{
+		Key:            state.Key,
+		FailedAttempts: state.FailedAttempts,
+		FirstFailedAt:  state.FirstFailedAt,
+		LockedUntilUTC: state.LockedUntilUTC,
+	}, options.Replace().SetUpsert(true))
+	return err
+}
+
+func (r *AuthRepo) DeleteLockout(ctx context.Context, key string) error {
+	_, err := r.lockouts.DeleteOne(ctx, bson.M{"_id": key})
 	return err
 }
 
 func toUser(d userDoc) domain.User {
 	return domain.User{
-		ID:           d.ID,
-		CompanyID:    d.CompanyID,
-		Email:        d.Email,
-		FullName:     d.FullName,
-		PasswordHash: d.PasswordHash,
-		Role:         security.Role(d.Role),
-		Active:       d.Active,
-		CreatedAtUTC: d.CreatedAtUTC,
+		ID:                 d.ID,
+		CompanyID:          d.CompanyID,
+		EmployeeCode:       d.EmployeeCode,
+		Email:              d.Email,
+		FullName:           d.FullName,
+		PasswordHash:       d.PasswordHash,
+		MustChangePassword: d.MustChangePassword,
+		Role:               security.Role(d.Role),
+		Active:             d.Active,
+		CreatedAtUTC:       d.CreatedAtUTC,
+	}
+}
+
+func toSession(d sessionDoc) domain.Session {
+	scope := security.SessionScope(d.Scope)
+	if scope == "" {
+		scope = security.ScopeWorkspace
+	}
+	return domain.Session{
+		ID:                   d.ID,
+		UserID:               d.UserID,
+		CompanyID:            d.CompanyID,
+		Scope:                scope,
+		InvitationID:         d.InvitationID,
+		TokenHash:            d.TokenHash,
+		DeviceLabel:          d.DeviceLabel,
+		IPAddress:            d.IPAddress,
+		IdleExpiresAtUTC:     d.IdleExpiresAtUTC,
+		AbsoluteExpiresAtUTC: d.AbsoluteExpiresAtUTC,
+		LastSeenAtUTC:        d.LastSeenAtUTC,
+		RevokedAtUTC:         d.RevokedAtUTC,
+		CreatedAtUTC:         d.CreatedAtUTC,
 	}
 }

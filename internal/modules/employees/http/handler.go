@@ -37,11 +37,17 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 
 type createReq struct {
 	UserID          string        `json:"userId"`
+	EmployeeCode    string        `json:"employeeCode"`
 	FullName        string        `json:"fullName"`
+	FullNameAR      string        `json:"fullNameAr"`
 	Email           string        `json:"email"`
 	Role            security.Role `json:"role"`
 	Department      string        `json:"department"`
 	WorkSiteID      string        `json:"workSiteId"`
+	ManagerID       string        `json:"managerId"`
+	JoiningDate     string        `json:"joiningDate"`
+	ShiftID         string        `json:"shiftId"`
+	GeofenceZoneID  string        `json:"geofenceZoneId"`
 	NationalID      string        `json:"nationalId"`
 	Mobile          string        `json:"mobile"`
 	ConsentAccepted bool          `json:"consentAccepted"`
@@ -60,11 +66,17 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 	}
 	dto, err := h.svc.Create(r.Context(), service.CreateInput{
 		UserID:          req.UserID,
+		EmployeeCode:    req.EmployeeCode,
 		FullName:        req.FullName,
+		FullNameAR:      req.FullNameAR,
 		Email:           req.Email,
 		Role:            role,
 		Department:      req.Department,
 		WorkSiteID:      req.WorkSiteID,
+		ManagerID:       req.ManagerID,
+		JoiningDate:     req.JoiningDate,
+		ShiftID:         req.ShiftID,
+		GeofenceZoneID:  req.GeofenceZoneID,
 		NationalID:      req.NationalID,
 		Mobile:          req.Mobile,
 		ConsentAccepted: req.ConsentAccepted,

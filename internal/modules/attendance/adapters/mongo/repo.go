@@ -3,7 +3,7 @@ package mongo
 import (
 	"context"
 	"errors"
-	"time"
+	"strings"
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -14,38 +14,43 @@ import (
 	"smart-attendance/internal/platform/uow"
 )
 
-type attendanceDoc struct {
-	ID             string     `bson:"_id"`
-	CompanyID      string     `bson:"companyId"`
-	EmployeeID     string     `bson:"employeeId"`
-	EmployeeName   string     `bson:"employeeName"`
-	WorkSiteID     string     `bson:"workSiteId"`
-	WorkSiteName   string     `bson:"workSiteName"`
-	SiteTimezone   string     `bson:"siteTimezone"`
-	CheckInUTC     time.Time  `bson:"checkInUtc"`
-	CheckOutUTC    *time.Time `bson:"checkOutUtc,omitempty"`
-	Mode           string     `bson:"mode"`
-	Status         string     `bson:"status"`
-	ApprovalStatus string     `bson:"approvalStatus"`
-	DistanceMeters *float64   `bson:"distanceMeters,omitempty"`
-	RemoteNote     string     `bson:"remoteNote"`
-	WorkedMinutes  int        `bson:"workedMinutes"`
-	ReviewedBy     string     `bson:"reviewedBy,omitempty"`
-	ReviewedAtUTC  *time.Time `bson:"reviewedAtUtc,omitempty"`
-}
-
 type AttendanceRepo struct {
-	col *mongo.Collection
+	col      *mongo.Collection
+	punchCol *mongo.Collection
+	dailyCol *mongo.Collection
+	lockCol  *mongo.Collection
+	leaveCol *mongo.Collection
 }
 
 func NewAttendanceRepo(db *mongo.Database) *AttendanceRepo {
-	return &AttendanceRepo{col: db.Collection("attendance_records")}
+	return &AttendanceRepo{
+		col:      db.Collection("attendance_records"),
+		punchCol: db.Collection("raw_punch_events"),
+		dailyCol: db.Collection("attendance_daily_summaries"),
+		lockCol:  db.Collection("payroll_month_locks"),
+		leaveCol: db.Collection("attendance_leaves"),
+	}
 }
 
 func (r *AttendanceRepo) EnsureIndexes(ctx context.Context) error {
-	_, err := r.col.Indexes().CreateMany(ctx, []mongo.IndexModel{
+	if _, err := r.col.Indexes().CreateMany(ctx, []mongo.IndexModel{
 		{Keys: bson.D{{Key: "companyId", Value: 1}, {Key: "checkInUtc", Value: -1}}},
 		{Keys: bson.D{{Key: "companyId", Value: 1}, {Key: "employeeId", Value: 1}, {Key: "checkOutUtc", Value: 1}}},
+	}); err != nil {
+		return err
+	}
+	if _, err := r.punchCol.Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{Keys: bson.D{{Key: "companyId", Value: 1}, {Key: "employeeId", Value: 1}, {Key: "workDate", Value: 1}}},
+		{
+			Keys:    bson.D{{Key: "companyId", Value: 1}, {Key: "idempotencyKey", Value: 1}},
+			Options: options.Index().SetUnique(true).SetPartialFilterExpression(bson.M{"idempotencyKey": bson.M{"$type": "string", "$gt": ""}}),
+		},
+	}); err != nil {
+		return err
+	}
+	_, err := r.dailyCol.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys:    bson.D{{Key: "companyId", Value: 1}, {Key: "employeeId", Value: 1}, {Key: "date", Value: 1}},
+		Options: options.Index().SetUnique(true),
 	})
 	return err
 }
@@ -55,10 +60,11 @@ func (r *AttendanceRepo) Create(ctx context.Context, rec domain.AttendanceRecord
 	if err != nil {
 		return err
 	}
+	rec.CompanyID = cid
 	if sess := uow.SessionFromContext(ctx); sess != nil {
 		ctx = sess
 	}
-	_, err = r.col.InsertOne(ctx, toDoc(cid, rec))
+	_, err = r.col.InsertOne(ctx, rec)
 	return err
 }
 
@@ -67,15 +73,12 @@ func (r *AttendanceRepo) GetByID(ctx context.Context, id string) (domain.Attenda
 	if err != nil {
 		return domain.AttendanceRecord{}, err
 	}
-	var d attendanceDoc
+	var d domain.AttendanceRecord
 	err = r.col.FindOne(ctx, bson.M{"_id": id, "companyId": cid}).Decode(&d)
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		return domain.AttendanceRecord{}, domain.ErrRecordNotFound
 	}
-	if err != nil {
-		return domain.AttendanceRecord{}, err
-	}
-	return toDomain(d), nil
+	return d, err
 }
 
 func (r *AttendanceRepo) FindOpenByEmployee(ctx context.Context, employeeID string) (domain.AttendanceRecord, error) {
@@ -83,15 +86,12 @@ func (r *AttendanceRepo) FindOpenByEmployee(ctx context.Context, employeeID stri
 	if err != nil {
 		return domain.AttendanceRecord{}, err
 	}
-	var d attendanceDoc
+	var d domain.AttendanceRecord
 	err = r.col.FindOne(ctx, bson.M{"companyId": cid, "employeeId": employeeID, "checkOutUtc": nil}).Decode(&d)
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		return domain.AttendanceRecord{}, domain.ErrNoOpenCheckIn
 	}
-	if err != nil {
-		return domain.AttendanceRecord{}, err
-	}
-	return toDomain(d), nil
+	return d, err
 }
 
 func (r *AttendanceRepo) List(ctx context.Context, employeeIDFilter string) ([]domain.AttendanceRecord, error) {
@@ -110,11 +110,11 @@ func (r *AttendanceRepo) List(ctx context.Context, employeeIDFilter string) ([]d
 	defer cur.Close(ctx)
 	var out []domain.AttendanceRecord
 	for cur.Next(ctx) {
-		var d attendanceDoc
+		var d domain.AttendanceRecord
 		if err := cur.Decode(&d); err != nil {
 			return nil, err
 		}
-		out = append(out, toDomain(d))
+		out = append(out, d)
 	}
 	return out, cur.Err()
 }
@@ -124,10 +124,11 @@ func (r *AttendanceRepo) Update(ctx context.Context, rec domain.AttendanceRecord
 	if err != nil {
 		return err
 	}
+	rec.CompanyID = cid
 	if sess := uow.SessionFromContext(ctx); sess != nil {
 		ctx = sess
 	}
-	res, err := r.col.ReplaceOne(ctx, bson.M{"_id": rec.ID, "companyId": cid}, toDoc(cid, rec))
+	res, err := r.col.ReplaceOne(ctx, bson.M{"_id": rec.ID, "companyId": cid}, rec)
 	if err != nil {
 		return err
 	}
@@ -137,46 +138,181 @@ func (r *AttendanceRepo) Update(ctx context.Context, rec domain.AttendanceRecord
 	return nil
 }
 
-func toDoc(cid string, r domain.AttendanceRecord) attendanceDoc {
-	return attendanceDoc{
-		ID:             r.ID,
-		CompanyID:      cid,
-		EmployeeID:     r.EmployeeID,
-		EmployeeName:   r.EmployeeName,
-		WorkSiteID:     r.WorkSiteID,
-		WorkSiteName:   r.WorkSiteName,
-		SiteTimezone:   r.SiteTimezone,
-		CheckInUTC:     r.CheckInUTC,
-		CheckOutUTC:    r.CheckOutUTC,
-		Mode:           string(r.Mode),
-		Status:         string(r.Status),
-		ApprovalStatus: string(r.ApprovalStatus),
-		DistanceMeters: r.DistanceMeters,
-		RemoteNote:     r.RemoteNote,
-		WorkedMinutes:  r.WorkedMinutes,
-		ReviewedBy:     r.ReviewedBy,
-		ReviewedAtUTC:  r.ReviewedAtUTC,
+func (r *AttendanceRepo) RecordRawPunch(ctx context.Context, p domain.RawPunchEvent) (domain.RawPunchEvent, bool, error) {
+	cid, err := tenant.RequireCompanyID(ctx)
+	if err != nil {
+		return domain.RawPunchEvent{}, false, err
 	}
+	p.CompanyID = cid
+	if strings.TrimSpace(p.IdempotencyKey) != "" {
+		var existing domain.RawPunchEvent
+		if err := r.punchCol.FindOne(ctx, bson.M{"companyId": cid, "idempotencyKey": p.IdempotencyKey}).Decode(&existing); err == nil {
+			return existing, true, nil
+		}
+	}
+	if sess := uow.SessionFromContext(ctx); sess != nil {
+		ctx = sess
+	}
+	_, err = r.punchCol.InsertOne(ctx, p)
+	if mongo.IsDuplicateKeyError(err) && strings.TrimSpace(p.IdempotencyKey) != "" {
+		var existing domain.RawPunchEvent
+		if ferr := r.punchCol.FindOne(ctx, bson.M{"companyId": cid, "idempotencyKey": p.IdempotencyKey}).Decode(&existing); ferr == nil {
+			return existing, true, nil
+		}
+	}
+	return p, false, err
 }
 
-func toDomain(d attendanceDoc) domain.AttendanceRecord {
-	return domain.AttendanceRecord{
-		ID:             d.ID,
-		CompanyID:      d.CompanyID,
-		EmployeeID:     d.EmployeeID,
-		EmployeeName:   d.EmployeeName,
-		WorkSiteID:     d.WorkSiteID,
-		WorkSiteName:   d.WorkSiteName,
-		SiteTimezone:   d.SiteTimezone,
-		CheckInUTC:     d.CheckInUTC,
-		CheckOutUTC:    d.CheckOutUTC,
-		Mode:           domain.PunchMode(d.Mode),
-		Status:         domain.AttendanceStatus(d.Status),
-		ApprovalStatus: domain.ApprovalStatus(d.ApprovalStatus),
-		DistanceMeters: d.DistanceMeters,
-		RemoteNote:     d.RemoteNote,
-		WorkedMinutes:  d.WorkedMinutes,
-		ReviewedBy:     d.ReviewedBy,
-		ReviewedAtUTC:  d.ReviewedAtUTC,
+func (r *AttendanceRepo) ListRawPunches(ctx context.Context, employeeID, dateStr string) ([]domain.RawPunchEvent, error) {
+	cid, err := tenant.RequireCompanyID(ctx)
+	if err != nil {
+		return nil, err
 	}
+	filter := bson.M{"companyId": cid}
+	if employeeID != "" {
+		filter["employeeId"] = employeeID
+	}
+	if dateStr != "" {
+		filter["workDate"] = dateStr
+	}
+	cur, err := r.punchCol.Find(ctx, filter, options.Find().SetSort(bson.D{{Key: "serverTimeUtc", Value: 1}}))
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	var out []domain.RawPunchEvent
+	for cur.Next(ctx) {
+		var p domain.RawPunchEvent
+		if err := cur.Decode(&p); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, cur.Err()
+}
+
+func (r *AttendanceRepo) UpsertDailySummary(ctx context.Context, s domain.DailySummary) error {
+	cid, err := tenant.RequireCompanyID(ctx)
+	if err != nil {
+		return err
+	}
+	s.CompanyID = cid
+	_, err = r.dailyCol.ReplaceOne(ctx, bson.M{"companyId": cid, "employeeId": s.EmployeeID, "date": s.Date}, s, options.Replace().SetUpsert(true))
+	return err
+}
+
+func (r *AttendanceRepo) GetDailySummary(ctx context.Context, employeeID, dateStr string) (domain.DailySummary, bool, error) {
+	cid, err := tenant.RequireCompanyID(ctx)
+	if err != nil {
+		return domain.DailySummary{}, false, err
+	}
+	var s domain.DailySummary
+	err = r.dailyCol.FindOne(ctx, bson.M{"companyId": cid, "employeeId": employeeID, "date": dateStr}).Decode(&s)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return domain.DailySummary{}, false, nil
+	}
+	return s, err == nil, err
+}
+
+func (r *AttendanceRepo) ListDailySummaries(ctx context.Context, employeeID, monthPrefix string) ([]domain.DailySummary, error) {
+	cid, err := tenant.RequireCompanyID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	filter := bson.M{"companyId": cid}
+	if employeeID != "" {
+		filter["employeeId"] = employeeID
+	}
+	if monthPrefix != "" {
+		filter["date"] = bson.M{"$regex": "^" + monthPrefix}
+	}
+	cur, err := r.dailyCol.Find(ctx, filter, options.Find().SetSort(bson.D{{Key: "date", Value: -1}}))
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	var out []domain.DailySummary
+	for cur.Next(ctx) {
+		var s domain.DailySummary
+		if err := cur.Decode(&s); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, cur.Err()
+}
+
+func (r *AttendanceRepo) SetMonthLock(ctx context.Context, lock domain.MonthLock) error {
+	cid, err := tenant.RequireCompanyID(ctx)
+	if err != nil {
+		return err
+	}
+	lock.CompanyID = cid
+	_, err = r.lockCol.ReplaceOne(ctx, bson.M{"companyId": cid, "yearMonth": lock.YearMonth}, lock, options.Replace().SetUpsert(true))
+	return err
+}
+
+func (r *AttendanceRepo) IsMonthLocked(ctx context.Context, companyID, yearMonth string) (bool, error) {
+	var l domain.MonthLock
+	err := r.lockCol.FindOne(ctx, bson.M{"companyId": companyID, "yearMonth": yearMonth}).Decode(&l)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return false, nil
+	}
+	return l.Locked, err
+}
+
+func (r *AttendanceRepo) ListMonthLocks(ctx context.Context) ([]domain.MonthLock, error) {
+	cid, err := tenant.RequireCompanyID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cur, err := r.lockCol.Find(ctx, bson.M{"companyId": cid}, options.Find().SetSort(bson.D{{Key: "yearMonth", Value: -1}}))
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	var out []domain.MonthLock
+	for cur.Next(ctx) {
+		var l domain.MonthLock
+		if err := cur.Decode(&l); err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, cur.Err()
+}
+
+func (r *AttendanceRepo) CreateLeave(ctx context.Context, l domain.LeaveEntry) error {
+	cid, err := tenant.RequireCompanyID(ctx)
+	if err != nil {
+		return err
+	}
+	l.CompanyID = cid
+	_, err = r.leaveCol.InsertOne(ctx, l)
+	return err
+}
+
+func (r *AttendanceRepo) ListLeaves(ctx context.Context, employeeID string) ([]domain.LeaveEntry, error) {
+	cid, err := tenant.RequireCompanyID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	filter := bson.M{"companyId": cid}
+	if employeeID != "" {
+		filter["employeeId"] = employeeID
+	}
+	cur, err := r.leaveCol.Find(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	var out []domain.LeaveEntry
+	for cur.Next(ctx) {
+		var l domain.LeaveEntry
+		if err := cur.Decode(&l); err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, cur.Err()
 }

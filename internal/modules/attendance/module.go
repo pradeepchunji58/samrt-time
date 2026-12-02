@@ -30,9 +30,10 @@ func (m *Module) Name() string           { return "Attendance & Time Tracking" }
 func (m *Module) Dependencies() []string { return []string{"companies", "worksites", "employees"} }
 func (m *Module) Permissions() []module.Permission {
 	return []module.Permission{
-		{Code: "attendance:read", Description: "View attendance logs"},
-		{Code: "attendance:checkin", Description: "Check in and check out"},
-		{Code: "attendance:review", Description: "Approve or reject remote-area punches"},
+		{Code: "attendance:read", Description: "View attendance logs and daily rules timeline"},
+		{Code: "attendance:checkin", Description: "Check in, check out, and record break punches"},
+		{Code: "attendance:review", Description: "Approve/reject exceptions and recalculate daily summaries"},
+		{Code: "attendance:lock", Description: "Lock or unlock payroll months"},
 	}
 }
 func (m *Module) MenuEntries() []module.MenuEntry {

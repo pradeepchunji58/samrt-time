@@ -36,7 +36,11 @@ export function EmployeesPage({ lang, user, employees, workSites, loading, onSea
   const [consentAccepted, setConsentAccepted] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [resetResult, setResetResult] = useState<{ employeeName: string; employeeCode?: string; temporaryPassword: string } | null>(null);
+  const [resetBusyId, setResetBusyId] = useState<string | null>(null);
+
   const canWrite = user.permissions.includes('*') || user.permissions.includes('employees:write');
+  const canResetPwd = user.permissions.includes('*') || user.permissions.includes('auth:reset_password');
 
   async function handleCreate(e: FormEvent) {
     e.preventDefault();
@@ -69,6 +73,23 @@ export function EmployeesPage({ lang, user, employees, workSites, loading, onSea
     }
   }
 
+  async function handleResetPassword(emp: EmployeeDTO) {
+    setResetBusyId(emp.id);
+    setError(null);
+    try {
+      const res = await api.resetEmployeePassword(emp.id);
+      setResetResult({
+        employeeName: emp.fullName,
+        employeeCode: res.employeeCode || emp.employeeCode,
+        temporaryPassword: res.temporaryPassword,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Password reset failed');
+    } finally {
+      setResetBusyId(null);
+    }
+  }
+
   const columns: Column<EmployeeDTO>[] = [
     {
       key: 'name',
@@ -98,9 +119,22 @@ export function EmployeesPage({ lang, user, employees, workSites, loading, onSea
     },
   ];
 
+  if (canResetPwd) {
+    columns.push({
+      key: 'actions',
+      header: t.actions,
+      render: (e) => (
+        <Button size="sm" variant="secondary" disabled={resetBusyId === e.id} onClick={() => void handleResetPassword(e)}>
+          {t.resetPasswordHr}
+        </Button>
+      ),
+    });
+  }
+
   return (
     <>
       <Card title={t.employees}>
+        {error && <div className={styles.errorBox} style={{ marginBottom: 12 }}>{error}</div>}
         <div className={styles.toolbar}>
           <div className={styles.toolbarGroup}>
             <input
@@ -183,6 +217,24 @@ export function EmployeesPage({ lang, user, employees, workSites, loading, onSea
             </Button>
           </div>
         </form>
+      </Modal>
+
+      <Modal open={Boolean(resetResult)} title={t.resetPasswordHr} onClose={() => setResetResult(null)}>
+        {resetResult && (
+          <div className={styles.modalForm}>
+            <p className={styles.moduleMeta}>
+              One-time temporary password issued for <strong>{resetResult.employeeName}</strong>
+              {resetResult.employeeCode ? ` (${resetResult.employeeCode})` : ''}. Existing active sessions have been revoked, and the employee will be forced to change this password on first sign-in.
+            </p>
+            <div className={styles.dbStatusRow}>
+              <span className={styles.moduleMeta}>Temporary Password</span>
+              <span className={styles.dbBadge}>{resetResult.temporaryPassword}</span>
+            </div>
+            <div className={styles.actionRow}>
+              <Button onClick={() => setResetResult(null)}>Done</Button>
+            </div>
+          </div>
+        )}
       </Modal>
     </>
   );

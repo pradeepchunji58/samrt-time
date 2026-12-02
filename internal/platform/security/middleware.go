@@ -11,23 +11,35 @@ import (
 	"smart-attendance/internal/platform/tenant"
 )
 
-// AuthMiddleware verifies Bearer JWT access tokens and enforces tenant companyId scoping.
-func AuthMiddleware(tm *TokenManager) func(http.Handler) http.Handler {
+const SessionCookieName = "sa_session_id"
+
+// SessionAuthMiddleware validates opaque HttpOnly session cookies, checks forced password change, and enforces tenant isolation.
+func SessionAuthMiddleware(auth SessionAuthenticator) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			hdr := r.Header.Get("Authorization")
-			if !strings.HasPrefix(hdr, "Bearer ") {
-				httpx.WriteError(w, http.StatusUnauthorized, "UNAUTHORIZED", "missing bearer token")
+			c, err := r.Cookie(SessionCookieName)
+			if err != nil || strings.TrimSpace(c.Value) == "" {
+				httpx.WriteError(w, http.StatusUnauthorized, "UNAUTHORIZED", "missing session cookie")
 				return
 			}
-			tokenStr := strings.TrimSpace(strings.TrimPrefix(hdr, "Bearer "))
-			principal, err := tm.ParseAccessToken(tokenStr)
+			principal, err := auth.AuthenticateSession(r.Context(), c.Value)
 			if err != nil {
-				httpx.WriteError(w, http.StatusUnauthorized, "INVALID_TOKEN", "invalid or expired access token")
+				httpx.WriteError(w, http.StatusUnauthorized, "SESSION_INVALID", "invalid, expired, or revoked session")
 				return
+			}
+			if principal.Scope == ScopeOnboarding {
+				httpx.WriteError(w, http.StatusForbidden, "ONBOARDING_RESTRICTED", "onboarding session cannot access workspace routes")
+				return
+			}
+			if principal.MustChangePassword {
+				p := r.URL.Path
+				if p != "/api/v1/auth/change-password" && p != "/api/v1/auth/logout" && p != "/api/v1/auth/me" && p != "/api/v1/auth/csrf" {
+					httpx.WriteError(w, http.StatusForbidden, "PASSWORD_CHANGE_REQUIRED", "temporary password must be changed before accessing workspace")
+					return
+				}
 			}
 
-			// SuperAdmin may switch company scope via X-Company-ID; all other roles are locked to token CompanyID.
+			// SuperAdmin may switch company scope via X-Company-ID; all other roles are strictly locked to session CompanyID.
 			activeCompanyID := principal.CompanyID
 			if requested := strings.TrimSpace(r.Header.Get("X-Company-ID")); requested != "" {
 				if principal.Role != RoleSuperAdmin && requested != principal.CompanyID {
@@ -41,6 +53,27 @@ func AuthMiddleware(tm *TokenManager) func(http.Handler) http.Handler {
 			if activeCompanyID != "" {
 				ctx = tenant.WithCompanyID(ctx, activeCompanyID)
 			}
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
+}
+
+// OnboardingAuthMiddleware allows only restricted onboarding sessions for activation & onboarding portal endpoints.
+func OnboardingAuthMiddleware(auth SessionAuthenticator) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := r.Cookie(SessionCookieName)
+			if err != nil || strings.TrimSpace(c.Value) == "" {
+				httpx.WriteError(w, http.StatusUnauthorized, "UNAUTHORIZED", "missing onboarding session")
+				return
+			}
+			principal, err := auth.AuthenticateSession(r.Context(), c.Value)
+			if err != nil || principal.Scope != ScopeOnboarding || principal.InvitationID == "" {
+				httpx.WriteError(w, http.StatusUnauthorized, "ONBOARDING_SESSION_INVALID", "invalid or expired onboarding session")
+				return
+			}
+			ctx := WithPrincipal(r.Context(), principal)
+			ctx = tenant.WithCompanyID(ctx, principal.CompanyID)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
@@ -104,3 +137,74 @@ func RequestLoggingMiddleware(logger *slog.Logger) func(http.Handler) http.Handl
 		})
 	}
 }
+
+// IsHTTPSRequest detects whether the client connection is HTTPS directly or via reverse-proxy headers.
+func IsHTTPSRequest(r *http.Request, forceSecure bool) bool {
+	if forceSecure || (r != nil && r.TLS != nil) {
+		return true
+	}
+	if r == nil {
+		return false
+	}
+	for _, part := range strings.Split(r.Header.Get("X-Forwarded-Proto"), ",") {
+		if strings.EqualFold(strings.TrimSpace(part), "https") {
+			return true
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Scheme")), "https") {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Ssl")), "on") {
+		return true
+	}
+	if strings.Contains(strings.ToLower(r.Header.Get("Forwarded")), "proto=https") {
+		return true
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Origin"))), "https://") {
+		return true
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Referer"))), "https://") {
+		return true
+	}
+	host := strings.ToLower(r.Header.Get("X-Forwarded-Host"))
+	if host == "" {
+		host = strings.ToLower(r.Host)
+	}
+	return strings.Contains(host, ".run.app")
+}
+
+// WriteSessionCookie sets or clears the HttpOnly opaque session cookie, enabling SameSite=None; Secure; Partitioned on HTTPS.
+func WriteSessionCookie(w http.ResponseWriter, r *http.Request, forceSecure bool, value string, ttl time.Duration) {
+	writeAppCookie(w, r, forceSecure, SessionCookieName, value, true, ttl)
+}
+
+// WriteCSRFCookie sets or clears the double-submit CSRF cookie.
+func WriteCSRFCookie(w http.ResponseWriter, r *http.Request, forceSecure bool, cookieName, value string, ttl time.Duration) {
+	writeAppCookie(w, r, forceSecure, cookieName, value, false, ttl)
+}
+
+func writeAppCookie(w http.ResponseWriter, r *http.Request, forceSecure bool, name, value string, httpOnly bool, ttl time.Duration) {
+	secure := IsHTTPSRequest(r, forceSecure)
+	sameSite := http.SameSiteLaxMode
+	if secure {
+		sameSite = http.SameSiteNoneMode
+	}
+	maxAge := int(ttl.Seconds())
+	var expires time.Time
+	if ttl <= 0 {
+		maxAge = -1
+		expires = time.Unix(0, 0).UTC()
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:        name,
+		Value:       value,
+		Path:        "/",
+		HttpOnly:    httpOnly,
+		Secure:      secure,
+		SameSite:    sameSite,
+		Partitioned: secure,
+		MaxAge:      maxAge,
+		Expires:     expires,
+	})
+}
+

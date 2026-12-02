@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	RefreshCookieName = "sa_refresh_token"
+	SessionCookieName = security.SessionCookieName
 	CSRFCookieName    = "sa_csrf_token"
 )
 
@@ -39,12 +39,17 @@ func (h *Handler) RegisterPublic(r chi.Router) {
 	r.Post("/auth/bootstrap", h.bootstrap)
 	r.Get("/auth/csrf", h.csrf)
 	r.Post("/auth/login", h.login)
-	r.Post("/auth/refresh", h.refresh)
 }
 
 func (h *Handler) RegisterProtected(r chi.Router) {
 	r.Post("/auth/logout", h.logout)
 	r.Get("/auth/me", h.me)
+	r.Post("/auth/change-password", h.changePassword)
+	r.Get("/auth/sessions", h.listSessions)
+	r.Delete("/auth/sessions/{sessionId}", h.revokeSession)
+	r.Post("/auth/sessions/revoke-others", h.revokeOtherSessions)
+	r.Get("/auth/permissions", h.permissions)
+	r.With(security.RequirePermission("auth:reset_password")).Post("/employees/{employeeId}/reset-password", h.resetEmployeePassword)
 }
 
 func (h *Handler) bootstrapStatus(w http.ResponseWriter, r *http.Request) {
@@ -68,7 +73,7 @@ func (h *Handler) bootstrap(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 		return
 	}
-	res, err := h.svc.BootstrapSuperAdmin(r.Context(), req.FullName, req.Email, req.Password)
+	res, err := h.svc.BootstrapSuperAdmin(r.Context(), req.FullName, req.Email, req.Password, r.UserAgent(), r.RemoteAddr)
 	if err != nil {
 		if errors.Is(err, domain.ErrAlreadyBootstrapped) {
 			httpx.WriteError(w, http.StatusConflict, "ALREADY_BOOTSTRAPPED", err.Error())
@@ -77,40 +82,29 @@ func (h *Handler) bootstrap(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "BOOTSTRAP_FAILED", err.Error())
 		return
 	}
-	h.setRefreshCookie(w, res.RefreshToken, 7*24*time.Hour)
+	h.setSessionCookie(w, r, res.RawSessionToken, 12*time.Hour)
+	csrfTok := h.setCSRFCookie(w, r)
 	httpx.WriteJSON(w, http.StatusCreated, map[string]any{
-		"accessToken": res.AccessToken,
-		"user":        res.Principal,
+		"csrfToken": csrfTok,
+		"user":      res.Principal,
 	})
 }
 
-func (h *Handler) csrf(w http.ResponseWriter, _ *http.Request) {
-	tok, err := crypto.RandomTokenHex(24)
-	if err != nil {
+func (h *Handler) csrf(w http.ResponseWriter, r *http.Request) {
+	tok := h.setCSRFCookie(w, r)
+	if tok == "" {
 		httpx.WriteError(w, http.StatusInternalServerError, "CSRF_FAILED", "failed to generate csrf token")
 		return
 	}
-	sameSite := http.SameSiteLaxMode
-	if h.cookieSecure {
-		sameSite = http.SameSiteNoneMode
-	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     CSRFCookieName,
-		Value:    tok,
-		Path:     "/",
-		HttpOnly: false,
-		Secure:   h.cookieSecure,
-		SameSite: sameSite,
-		MaxAge:   3600,
-	})
 	httpx.WriteJSON(w, http.StatusOK, map[string]string{"csrfToken": tok})
 }
 
 type loginReq struct {
-	Identifier string `json:"identifier"`
-	Username   string `json:"username"`
-	Email      string `json:"email"`
-	Password   string `json:"password"`
+	CompanyCode string `json:"companyCode"`
+	Identifier  string `json:"identifier"`
+	Username    string `json:"username"`
+	Email       string `json:"email"`
+	Password    string `json:"password"`
 }
 
 func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
@@ -126,42 +120,29 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	if loginID == "" {
 		loginID = req.Email
 	}
-	res, err := h.svc.Login(r.Context(), loginID, req.Password)
+	res, err := h.svc.Login(r.Context(), req.CompanyCode, loginID, req.Password, r.UserAgent(), r.RemoteAddr)
 	if err != nil {
-		httpx.WriteError(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "invalid email or password")
+		if errors.Is(err, domain.ErrAccountLocked) {
+			httpx.WriteError(w, http.StatusTooManyRequests, "ACCOUNT_LOCKED", err.Error())
+			return
+		}
+		httpx.WriteError(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "invalid company code, identifier, or password")
 		return
 	}
-	h.setRefreshCookie(w, res.RefreshToken, 7*24*time.Hour)
+	h.setSessionCookie(w, r, res.RawSessionToken, 12*time.Hour)
+	csrfTok := h.setCSRFCookie(w, r)
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
-		"accessToken": res.AccessToken,
-		"user":        res.Principal,
-	})
-}
-
-func (h *Handler) refresh(w http.ResponseWriter, r *http.Request) {
-	c, err := r.Cookie(RefreshCookieName)
-	if err != nil || c.Value == "" {
-		httpx.WriteError(w, http.StatusUnauthorized, "NO_REFRESH_TOKEN", "missing refresh cookie")
-		return
-	}
-	res, err := h.svc.RotateRefresh(r.Context(), c.Value)
-	if err != nil {
-		h.setRefreshCookie(w, "", -1)
-		httpx.WriteError(w, http.StatusUnauthorized, "REFRESH_INVALID", err.Error())
-		return
-	}
-	h.setRefreshCookie(w, res.RefreshToken, 7*24*time.Hour)
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{
-		"accessToken": res.AccessToken,
-		"user":        res.Principal,
+		"csrfToken": csrfTok,
+		"user":      res.Principal,
 	})
 }
 
 func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
-	if c, err := r.Cookie(RefreshCookieName); err == nil {
+	if c, err := r.Cookie(SessionCookieName); err == nil {
 		_ = h.svc.Logout(r.Context(), c.Value)
 	}
-	h.setRefreshCookie(w, "", -1)
+	h.setSessionCookie(w, r, "", -1)
+	security.WriteCSRFCookie(w, r, h.cookieSecure, CSRFCookieName, "", -1)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -187,22 +168,88 @@ func (h *Handler) me(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (h *Handler) setRefreshCookie(w http.ResponseWriter, value string, ttl time.Duration) {
-	sameSite := http.SameSiteLaxMode
-	if h.cookieSecure {
-		sameSite = http.SameSiteNoneMode
+type changePasswordReq struct {
+	CurrentPassword string `json:"currentPassword"`
+	NewPassword     string `json:"newPassword"`
+}
+
+func (h *Handler) changePassword(w http.ResponseWriter, r *http.Request) {
+	p, _ := security.PrincipalFromContext(r.Context())
+	var req changePasswordReq
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
 	}
-	maxAge := int(ttl.Seconds())
-	if ttl < 0 {
-		maxAge = -1
+	if err := h.svc.ChangePassword(r.Context(), p.UserID, req.CurrentPassword, req.NewPassword); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "PASSWORD_CHANGE_FAILED", err.Error())
+		return
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     RefreshCookieName,
-		Value:    value,
-		Path:     "/api/v1/auth",
-		HttpOnly: true,
-		Secure:   h.cookieSecure,
-		SameSite: sameSite,
-		MaxAge:   maxAge,
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "mustChangePassword": false})
+}
+
+func (h *Handler) listSessions(w http.ResponseWriter, r *http.Request) {
+	p, _ := security.PrincipalFromContext(r.Context())
+	items, err := h.svc.ListSessions(r.Context(), p.UserID, p.SessionID)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "SESSIONS_LIST_FAILED", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *Handler) revokeSession(w http.ResponseWriter, r *http.Request) {
+	p, _ := security.PrincipalFromContext(r.Context())
+	sessionID := chi.URLParam(r, "sessionId")
+	if err := h.svc.RevokeSession(r.Context(), p.UserID, sessionID); err != nil {
+		httpx.WriteError(w, http.StatusNotFound, "SESSION_NOT_FOUND", err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) revokeOtherSessions(w http.ResponseWriter, r *http.Request) {
+	p, _ := security.PrincipalFromContext(r.Context())
+	count, err := h.svc.RevokeOtherSessions(r.Context(), p.UserID, p.SessionID)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "REVOKE_FAILED", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"revokedCount": count})
+}
+
+func (h *Handler) permissions(w http.ResponseWriter, r *http.Request) {
+	p, _ := security.PrincipalFromContext(r.Context())
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
+		"allPermissions":  h.svc.PermissionsCatalog(),
+		"rolePermissions": p.Permissions,
+		"role":            p.Role,
 	})
+}
+
+func (h *Handler) resetEmployeePassword(w http.ResponseWriter, r *http.Request) {
+	p, _ := security.PrincipalFromContext(r.Context())
+	targetUserID := chi.URLParam(r, "employeeId")
+	tempPwd, err := h.svc.ResetPasswordByHR(r.Context(), targetUserID, p)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "RESET_PASSWORD_FAILED", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
+		"userId":            targetUserID,
+		"employeeId":        targetUserID,
+		"temporaryPassword": tempPwd,
+	})
+}
+
+func (h *Handler) setCSRFCookie(w http.ResponseWriter, r *http.Request) string {
+	tok, err := crypto.RandomTokenHex(24)
+	if err != nil {
+		return ""
+	}
+	security.WriteCSRFCookie(w, r, h.cookieSecure, CSRFCookieName, tok, time.Hour)
+	return tok
+}
+
+func (h *Handler) setSessionCookie(w http.ResponseWriter, r *http.Request, value string, ttl time.Duration) {
+	security.WriteSessionCookie(w, r, h.cookieSecure, value, ttl)
 }

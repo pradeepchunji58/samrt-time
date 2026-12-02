@@ -113,7 +113,7 @@ func DefaultDraft() domain.WizardDraftPayload {
 			WeekendDays:     []string{"FRI", "SAT"},
 			RetentionDays:   365,
 		},
-		EnabledModules: []string{"companies", "auth", "worksites", "employees", "attendance", "audit", "hello"},
+		EnabledModules: []string{"companies", "auth", "invitations", "worksites", "employees", "scheduling", "attendance", "geofence", "monitoring", "audit", "hello"},
 		WorkSites: []domain.WorkSiteDraft{
 			{
 				Name:             "Riyadh Olaya HQ",

@@ -20,11 +20,17 @@ type employeeDoc struct {
 	ID                   string    `bson:"_id"`
 	CompanyID            string    `bson:"companyId"`
 	UserID               string    `bson:"userId"`
+	EmployeeCode         string    `bson:"employeeCode,omitempty"`
 	FullName             string    `bson:"fullName"`
+	FullNameAR           string    `bson:"fullNameAr,omitempty"`
 	Email                string    `bson:"email"`
 	Role                 string    `bson:"role"`
 	Department           string    `bson:"department"`
 	WorkSiteID           string    `bson:"workSiteId"`
+	ManagerID            string    `bson:"managerId,omitempty"`
+	JoiningDate          string    `bson:"joiningDate,omitempty"`
+	ShiftID              string    `bson:"shiftId,omitempty"`
+	GeofenceZoneID       string    `bson:"geofenceZoneId,omitempty"`
 	NationalIDEncrypted  string    `bson:"nationalIdEncrypted"`
 	NationalIDHash       string    `bson:"nationalIdHash"`
 	NationalIDMasked     string    `bson:"nationalIdMasked"`
@@ -67,11 +73,17 @@ func (r *EmployeeRepo) Create(ctx context.Context, e domain.Employee) error {
 		ID:                   e.ID,
 		CompanyID:            cid,
 		UserID:               e.UserID,
+		EmployeeCode:         e.EmployeeCode,
 		FullName:             e.FullName,
+		FullNameAR:           e.FullNameAR,
 		Email:                strings.ToLower(e.Email),
 		Role:                 string(e.Role),
 		Department:           e.Department,
 		WorkSiteID:           e.WorkSiteID,
+		ManagerID:            e.ManagerID,
+		JoiningDate:          e.JoiningDate,
+		ShiftID:              e.ShiftID,
+		GeofenceZoneID:       e.GeofenceZoneID,
 		NationalIDEncrypted:  e.NationalIDEncrypted,
 		NationalIDHash:       e.NationalIDHash,
 		NationalIDMasked:     e.NationalIDMasked,
@@ -157,11 +169,17 @@ func toDomain(d employeeDoc) domain.Employee {
 		ID:                   d.ID,
 		CompanyID:            d.CompanyID,
 		UserID:               d.UserID,
+		EmployeeCode:         d.EmployeeCode,
 		FullName:             d.FullName,
+		FullNameAR:           d.FullNameAR,
 		Email:                d.Email,
 		Role:                 security.Role(d.Role),
 		Department:           d.Department,
 		WorkSiteID:           d.WorkSiteID,
+		ManagerID:            d.ManagerID,
+		JoiningDate:          d.JoiningDate,
+		ShiftID:              d.ShiftID,
+		GeofenceZoneID:       d.GeofenceZoneID,
 		NationalIDEncrypted:  d.NationalIDEncrypted,
 		NationalIDHash:       d.NationalIDHash,
 		NationalIDMasked:     d.NationalIDMasked,
