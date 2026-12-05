@@ -28,10 +28,22 @@ type Handler struct {
 	svc          *service.Service
 	cookieSecure bool
 	menuFn       MenuProvider
+	loginLimiter *security.RateLimiter
 }
 
 func NewHandler(svc *service.Service, cookieSecure bool, menuFn MenuProvider) *Handler {
-	return &Handler{svc: svc, cookieSecure: cookieSecure, menuFn: menuFn}
+	return &Handler{
+		svc:          svc,
+		cookieSecure: cookieSecure,
+		menuFn:       menuFn,
+		loginLimiter: security.NewRateLimiter(60, 20),
+	}
+}
+
+func (h *Handler) SetLoginRateLimiter(rl *security.RateLimiter) {
+	if rl != nil {
+		h.loginLimiter = rl
+	}
 }
 
 func (h *Handler) RegisterPublic(r chi.Router) {
@@ -44,12 +56,15 @@ func (h *Handler) RegisterPublic(r chi.Router) {
 func (h *Handler) RegisterProtected(r chi.Router) {
 	r.Post("/auth/logout", h.logout)
 	r.Get("/auth/me", h.me)
+	r.Put("/auth/preferences", h.updatePreferences)
 	r.Post("/auth/change-password", h.changePassword)
 	r.Get("/auth/sessions", h.listSessions)
 	r.Delete("/auth/sessions/{sessionId}", h.revokeSession)
 	r.Post("/auth/sessions/revoke-others", h.revokeOtherSessions)
 	r.Get("/auth/permissions", h.permissions)
 	r.With(security.RequirePermission("auth:reset_password")).Post("/employees/{employeeId}/reset-password", h.resetEmployeePassword)
+	r.With(security.RequirePermission("employees:read")).Get("/employees/{employeeId}/sessions", h.listEmployeeSessions)
+	r.With(security.RequirePermission("employees:write")).Delete("/employees/{employeeId}/sessions/{sessionId}", h.revokeEmployeeSession)
 }
 
 func (h *Handler) bootstrapStatus(w http.ResponseWriter, r *http.Request) {
@@ -120,7 +135,19 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	if loginID == "" {
 		loginID = req.Email
 	}
-	res, err := h.svc.Login(r.Context(), req.CompanyCode, loginID, req.Password, r.UserAgent(), r.RemoteAddr)
+	clientIP := security.ClientIP(r)
+	if h.loginLimiter != nil {
+		if !h.loginLimiter.AllowAll(
+			"ip:"+clientIP,
+			"company:"+req.CompanyCode,
+			"ident:"+req.CompanyCode+"|"+loginID,
+			"ipident:"+clientIP+"|"+req.CompanyCode+"|"+loginID,
+		) {
+			httpx.WriteError(w, http.StatusTooManyRequests, "RATE_LIMITED", "too many login attempts, please retry shortly")
+			return
+		}
+	}
+	res, err := h.svc.Login(r.Context(), req.CompanyCode, loginID, req.Password, r.UserAgent(), clientIP)
 	if err != nil {
 		if errors.Is(err, domain.ErrAccountLocked) {
 			httpx.WriteError(w, http.StatusTooManyRequests, "ACCOUNT_LOCKED", err.Error())
@@ -166,6 +193,29 @@ func (h *Handler) me(w http.ResponseWriter, r *http.Request) {
 		"user": p,
 		"menu": allowedMenu,
 	})
+}
+
+type updatePreferencesReq struct {
+	ThemePreference string `json:"themePreference"`
+}
+
+func (h *Handler) updatePreferences(w http.ResponseWriter, r *http.Request) {
+	p, ok := security.PrincipalFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, http.StatusUnauthorized, "UNAUTHORIZED", "authentication required")
+		return
+	}
+	var req updatePreferencesReq
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	saved, err := h.svc.UpdateThemePreference(r.Context(), p.UserID, req.ThemePreference)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "PREFERENCES_UPDATE_FAILED", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"themePreference": saved})
 }
 
 type changePasswordReq struct {
@@ -239,6 +289,40 @@ func (h *Handler) resetEmployeePassword(w http.ResponseWriter, r *http.Request) 
 		"employeeId":        targetUserID,
 		"temporaryPassword": tempPwd,
 	})
+}
+
+func (h *Handler) listEmployeeSessions(w http.ResponseWriter, r *http.Request) {
+	p, _ := security.PrincipalFromContext(r.Context())
+	if p.Role != security.RoleSuperAdmin && p.Role != security.RoleCompanyAdmin && p.Role != security.RoleHR {
+		httpx.WriteError(w, http.StatusForbidden, "FORBIDDEN", "HR or Admin role required")
+		return
+	}
+	targetUserID := chi.URLParam(r, "employeeId")
+	items, err := h.svc.ListSessionsAsHR(r.Context(), targetUserID, p)
+	if err != nil {
+		if errors.Is(err, domain.ErrCrossCompanyDenied) {
+			httpx.WriteError(w, http.StatusForbidden, "FORBIDDEN", "cross-company access denied")
+			return
+		}
+		httpx.WriteError(w, http.StatusNotFound, "EMPLOYEE_NOT_FOUND", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"devices": items})
+}
+
+func (h *Handler) revokeEmployeeSession(w http.ResponseWriter, r *http.Request) {
+	p, _ := security.PrincipalFromContext(r.Context())
+	if p.Role != security.RoleSuperAdmin && p.Role != security.RoleCompanyAdmin && p.Role != security.RoleHR {
+		httpx.WriteError(w, http.StatusForbidden, "FORBIDDEN", "HR or Admin role required")
+		return
+	}
+	targetUserID := chi.URLParam(r, "employeeId")
+	sessionID := chi.URLParam(r, "sessionId")
+	if err := h.svc.RevokeSessionAsHR(r.Context(), targetUserID, sessionID, p); err != nil {
+		httpx.WriteError(w, http.StatusNotFound, "SESSION_NOT_FOUND", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"revoked": true, "sessionId": sessionID})
 }
 
 func (h *Handler) setCSRFCookie(w http.ResponseWriter, r *http.Request) string {

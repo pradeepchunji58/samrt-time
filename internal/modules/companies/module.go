@@ -52,4 +52,5 @@ func (m *Module) SettingsSchema() []module.SettingField {
 }
 func (m *Module) Migrations() []module.Migration    { return m.migrations }
 func (m *Module) EventSubscriptions(_ events.Bus) {}
+func (m *Module) RegisterPublicRoutes(r chi.Router) { m.handler.RegisterPublic(r) }
 func (m *Module) RegisterRoutes(r chi.Router)       { m.handler.Register(r) }

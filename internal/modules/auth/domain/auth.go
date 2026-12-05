@@ -27,6 +27,9 @@ type User struct {
 	PasswordHash       string
 	MustChangePassword bool
 	Role               security.Role
+	AssignedProjectIDs []string
+	ThemePreference    string
+	LanguagePreference string
 	Active             bool
 	CreatedAtUTC       time.Time
 }
@@ -36,10 +39,16 @@ type Session struct {
 	UserID               string
 	CompanyID            string
 	Scope                security.SessionScope
+	SessionKind          string // web | mobile
 	InvitationID         string
 	TokenHash            string
 	DeviceLabel          string
+	DeviceID             string
+	Platform             string
+	AppVersion           string
+	PushToken            string
 	IPAddress            string
+	CustomIdleTTL        time.Duration
 	IdleExpiresAtUTC     time.Time
 	AbsoluteExpiresAtUTC time.Time
 	LastSeenAtUTC        time.Time
@@ -49,7 +58,11 @@ type Session struct {
 
 type SessionDeviceDTO struct {
 	ID                   string    `json:"id"`
+	SessionKind          string    `json:"sessionKind,omitempty"`
 	DeviceLabel          string    `json:"deviceLabel"`
+	DeviceID             string    `json:"deviceId,omitempty"`
+	Platform             string    `json:"platform,omitempty"`
+	AppVersion           string    `json:"appVersion,omitempty"`
 	IPAddress            string    `json:"ipAddress"`
 	CreatedAtUTC         time.Time `json:"createdAtUtc"`
 	LastSeenAtUTC        time.Time `json:"lastSeenAtUtc"`

@@ -99,16 +99,19 @@ type PreviousLocationSample struct {
 }
 
 type GeofenceEvaluation struct {
-	Inside           bool              `json:"inside"`
-	DistanceMeters   float64           `json:"distanceMeters"`
-	AccuracyMeters   float64           `json:"accuracyMeters"`
-	ZoneID           string            `json:"zoneId"`
-	ZoneName         string            `json:"zoneName"`
-	PolicyApplied    OutsideZonePolicy `json:"policyApplied"`
-	Allowed          bool              `json:"allowed"`
-	RequiresApproval bool              `json:"requiresApproval"`
-	RejectionReason  string            `json:"rejectionReason,omitempty"`
-	RiskFlags        []string          `json:"riskFlags"`
+	Inside                      bool              `json:"inside"`
+	DistanceMeters              float64           `json:"distanceMeters"`
+	DistanceToNearestEdgeMeters float64           `json:"distanceToNearestEdgeMeters"`
+	AccuracyMeters              float64           `json:"accuracyMeters"`
+	MaxAccuracyMeters           float64           `json:"maxAccuracyMeters"`
+	AccuracyOK                  bool              `json:"accuracyOk"`
+	ZoneID                      string            `json:"zoneId"`
+	ZoneName                    string            `json:"zoneName"`
+	PolicyApplied               OutsideZonePolicy `json:"policyApplied"`
+	Allowed                     bool              `json:"allowed"`
+	RequiresApproval            bool              `json:"requiresApproval"`
+	RejectionReason             string            `json:"rejectionReason,omitempty"`
+	RiskFlags                   []string          `json:"riskFlags"`
 }
 
 const earthRadiusMeters = 6371000.0
@@ -232,26 +235,34 @@ func EvaluateGeofenceCheck(zone GeofenceZone, in GeofenceCheckInput) GeofenceEva
 
 	var inside bool
 	var dist float64
+	var edgeDist float64
 	if zone.Shape == ShapePolygon {
 		inside = PointInPolygon(GeoPoint{Lat: in.Lat, Lng: in.Lng}, zone.Polygon)
 		dist = DistanceToPolygonMeters(GeoPoint{Lat: in.Lat, Lng: in.Lng}, zone.Polygon)
+		edgeDist = dist
 	} else {
 		dist = HaversineMeters(zone.CenterLat, zone.CenterLng, in.Lat, in.Lng)
 		inside = dist <= zone.RadiusMeters
+		if !inside {
+			edgeDist = dist - zone.RadiusMeters
+		}
 	}
 	if !inside {
 		flags = append(flags, "outside_zone")
 	}
 
 	eval := GeofenceEvaluation{
-		Inside:         inside,
-		DistanceMeters: math.Round(dist*100) / 100,
-		AccuracyMeters: in.AccuracyMeters,
-		ZoneID:         zone.ID,
-		ZoneName:       zone.Name,
-		PolicyApplied:  zone.OutsidePolicy,
-		Allowed:        true,
-		RiskFlags:      flags,
+		Inside:                      inside,
+		DistanceMeters:              math.Round(dist*100) / 100,
+		DistanceToNearestEdgeMeters: math.Round(edgeDist*100) / 100,
+		AccuracyMeters:              in.AccuracyMeters,
+		MaxAccuracyMeters:           maxAcc,
+		AccuracyOK:                  in.AccuracyMeters <= maxAcc,
+		ZoneID:                      zone.ID,
+		ZoneName:                    zone.Name,
+		PolicyApplied:               zone.OutsidePolicy,
+		Allowed:                     true,
+		RiskFlags:                   flags,
 	}
 
 	if zone.RejectOnLowAccuracy && in.AccuracyMeters > maxAcc {

@@ -11,23 +11,25 @@ import (
 )
 
 type AttendanceRepo struct {
-	mu      sync.RWMutex
-	items   map[string]domain.AttendanceRecord
-	punches map[string]domain.RawPunchEvent
-	idemIdx map[string]string
-	daily   map[string]domain.DailySummary
-	locks   map[string]domain.MonthLock
-	leaves  map[string]domain.LeaveEntry
+	mu              sync.RWMutex
+	items           map[string]domain.AttendanceRecord
+	punches         map[string]domain.RawPunchEvent
+	idemIdx         map[string]string
+	daily           map[string]domain.DailySummary
+	locks           map[string]domain.MonthLock
+	leaves          map[string]domain.LeaveEntry
+	fieldActivities map[string]domain.FieldActivityRequest
 }
 
 func NewAttendanceRepo() *AttendanceRepo {
 	return &AttendanceRepo{
-		items:   make(map[string]domain.AttendanceRecord),
-		punches: make(map[string]domain.RawPunchEvent),
-		idemIdx: make(map[string]string),
-		daily:   make(map[string]domain.DailySummary),
-		locks:   make(map[string]domain.MonthLock),
-		leaves:  make(map[string]domain.LeaveEntry),
+		items:           make(map[string]domain.AttendanceRecord),
+		punches:         make(map[string]domain.RawPunchEvent),
+		idemIdx:         make(map[string]string),
+		daily:           make(map[string]domain.DailySummary),
+		locks:           make(map[string]domain.MonthLock),
+		leaves:          make(map[string]domain.LeaveEntry),
+		fieldActivities: make(map[string]domain.FieldActivityRequest),
 	}
 }
 
@@ -93,6 +95,65 @@ func (r *AttendanceRepo) List(ctx context.Context, employeeIDFilter string) ([]d
 		return out[i].CheckInUTC.After(out[j].CheckInUTC)
 	})
 	return out, nil
+}
+
+func (r *AttendanceRepo) CreateFieldActivity(ctx context.Context, fa domain.FieldActivityRequest) error {
+	cid, err := tenant.RequireCompanyID(ctx)
+	if err != nil {
+		return err
+	}
+	fa.CompanyID = cid
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.fieldActivities[fa.ID] = fa
+	return nil
+}
+
+func (r *AttendanceRepo) GetFieldActivity(ctx context.Context, id string) (domain.FieldActivityRequest, error) {
+	cid, err := tenant.RequireCompanyID(ctx)
+	if err != nil {
+		return domain.FieldActivityRequest{}, err
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	fa, ok := r.fieldActivities[id]
+	if !ok || fa.CompanyID != cid {
+		return domain.FieldActivityRequest{}, domain.ErrFieldActivityNotFound
+	}
+	return fa, nil
+}
+
+func (r *AttendanceRepo) ListFieldActivities(ctx context.Context) ([]domain.FieldActivityRequest, error) {
+	cid, err := tenant.RequireCompanyID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var out []domain.FieldActivityRequest
+	for _, fa := range r.fieldActivities {
+		if fa.CompanyID == cid {
+			out = append(out, fa)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAtUTC.After(out[j].CreatedAtUTC) })
+	return out, nil
+}
+
+func (r *AttendanceRepo) UpdateFieldActivity(ctx context.Context, fa domain.FieldActivityRequest) error {
+	cid, err := tenant.RequireCompanyID(ctx)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cur, ok := r.fieldActivities[fa.ID]
+	if !ok || cur.CompanyID != cid {
+		return domain.ErrFieldActivityNotFound
+	}
+	fa.CompanyID = cid
+	r.fieldActivities[fa.ID] = fa
+	return nil
 }
 
 func (r *AttendanceRepo) Update(ctx context.Context, rec domain.AttendanceRecord) error {

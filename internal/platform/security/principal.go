@@ -8,11 +8,13 @@ import (
 type Role string
 
 const (
-	RoleSuperAdmin   Role = "SuperAdmin"
-	RoleCompanyAdmin Role = "CompanyAdmin"
-	RoleHR           Role = "HR"
-	RoleManager      Role = "Manager"
-	RoleEmployee     Role = "Employee"
+	RoleSuperAdmin     Role = "SuperAdmin"
+	RoleCompanyAdmin   Role = "CompanyAdmin"
+	RoleProjectAdmin   Role = "ProjectAdmin"
+	RoleProjectManager Role = "ProjectManager"
+	RoleHR             Role = "HR"
+	RoleManager        Role = "Manager"
+	RoleEmployee       Role = "Employee"
 )
 
 type SessionScope string
@@ -31,8 +33,28 @@ type Principal struct {
 	Email              string       `json:"email"`
 	FullName           string       `json:"fullName"`
 	Role               Role         `json:"role"`
+	AssignedProjectIDs []string     `json:"assignedProjectIds,omitempty"`
 	Permissions        []string     `json:"permissions"`
 	MustChangePassword bool         `json:"mustChangePassword,omitempty"`
+	ThemePreference    string       `json:"themePreference,omitempty"`
+	LanguagePreference string       `json:"languagePreference,omitempty"`
+}
+
+func IsProjectScopedRole(role Role) bool {
+	return role == RoleProjectAdmin || role == RoleProjectManager || role == RoleManager
+}
+
+func AllowedProjectMap(p Principal) map[string]bool {
+	if !IsProjectScopedRole(p.Role) {
+		return nil
+	}
+	out := make(map[string]bool, len(p.AssignedProjectIDs))
+	for _, pid := range p.AssignedProjectIDs {
+		if pid != "" {
+			out[pid] = true
+		}
+	}
+	return out
 }
 
 type SessionAuthenticator interface {
@@ -69,7 +91,7 @@ func RolePermissions(role Role, catalogCodes ...[]string) []string {
 			"invitations:read", "invitations:write",
 			"onboarding:review",
 			"scheduling:read", "scheduling:write",
-			"attendance:read", "attendance:checkin", "attendance:review", "attendance:lock",
+			"attendance:read", "attendance:checkin", "attendance:review", "attendance:approve_stage1", "attendance:approve_stage2", "attendance:lock",
 			"geofence:read", "geofence:write",
 			"monitoring:read", "monitoring:write", "monitoring:purge",
 			"audit:read",
@@ -81,6 +103,30 @@ func RolePermissions(role Role, catalogCodes ...[]string) []string {
 			}
 		}
 		return base
+	case RoleProjectAdmin:
+		return []string{
+			"companies:read",
+			"auth:session",
+			"worksites:read", "worksites:write",
+			"employees:read",
+			"scheduling:read", "scheduling:write",
+			"attendance:read", "attendance:checkin", "attendance:review", "attendance:approve_stage1",
+			"geofence:read", "geofence:write",
+			"monitoring:read", "monitoring:heartbeat",
+			"hello:read", "hello:write",
+		}
+	case RoleProjectManager, RoleManager:
+		return []string{
+			"companies:read",
+			"auth:session",
+			"worksites:read",
+			"employees:read",
+			"scheduling:read", "scheduling:write",
+			"attendance:read", "attendance:checkin", "attendance:review", "attendance:approve_stage2",
+			"geofence:read",
+			"monitoring:read",
+			"hello:read", "hello:write",
+		}
 	case RoleHR:
 		return []string{
 			"companies:read",
@@ -90,22 +136,10 @@ func RolePermissions(role Role, catalogCodes ...[]string) []string {
 			"invitations:read", "invitations:write",
 			"onboarding:review",
 			"scheduling:read", "scheduling:write",
-			"attendance:read", "attendance:checkin", "attendance:review", "attendance:lock",
+			"attendance:read", "attendance:checkin", "attendance:review", "attendance:approve_stage1", "attendance:approve_stage2", "attendance:lock",
 			"geofence:read", "geofence:write",
 			"monitoring:read",
 			"audit:read",
-			"hello:read", "hello:write",
-		}
-	case RoleManager:
-		return []string{
-			"companies:read",
-			"auth:session",
-			"worksites:read",
-			"employees:read",
-			"scheduling:read", "scheduling:write",
-			"attendance:read", "attendance:checkin", "attendance:review",
-			"geofence:read",
-			"monitoring:read",
 			"hello:read", "hello:write",
 		}
 	case RoleEmployee:

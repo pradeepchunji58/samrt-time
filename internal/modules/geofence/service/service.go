@@ -89,10 +89,17 @@ func (s *Service) ListZones(ctx context.Context, workSiteID string) ([]domain.Ge
 	if err != nil {
 		return nil, err
 	}
+	var allowedProjects map[string]bool
+	if actor, ok := security.PrincipalFromContext(ctx); ok {
+		allowedProjects = security.AllowedProjectMap(actor)
+	}
 	now := s.nowFn()
 	active := make([]domain.GeofenceZone, 0, len(zones))
 	for _, z := range zones {
 		if z.IsTemporary && z.ExpiresAtUTC != nil && z.ExpiresAtUTC.Before(now) {
+			continue
+		}
+		if len(allowedProjects) > 0 && !allowedProjects[z.WorkSiteID] {
 			continue
 		}
 		active = append(active, z)

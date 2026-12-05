@@ -58,6 +58,47 @@ func SessionAuthMiddleware(auth SessionAuthenticator) func(http.Handler) http.Ha
 	}
 }
 
+// BearerAuthMiddleware validates opaque Authorization: Bearer tokens for mobile API routes without cookies or JWT.
+func BearerAuthMiddleware(auth SessionAuthenticator) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+			var rawToken string
+			if len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
+				rawToken = strings.TrimSpace(authHeader[7:])
+			}
+			if rawToken == "" {
+				httpx.WriteError(w, http.StatusUnauthorized, "UNAUTHORIZED", "missing bearer token")
+				return
+			}
+			principal, err := auth.AuthenticateSession(r.Context(), rawToken)
+			if err != nil {
+				httpx.WriteError(w, http.StatusUnauthorized, "SESSION_INVALID", "invalid, expired, or revoked device session")
+				return
+			}
+			if principal.Scope == ScopeOnboarding {
+				httpx.WriteError(w, http.StatusForbidden, "ONBOARDING_RESTRICTED", "onboarding session cannot access mobile routes")
+				return
+			}
+			if principal.MustChangePassword {
+				p := r.URL.Path
+				if p != "/api/v1/mobile/auth/change-password" &&
+					p != "/api/v1/mobile/auth/logout" &&
+					p != "/api/v1/mobile/me" &&
+					p != "/api/v1/mobile/me/language" {
+					httpx.WriteError(w, http.StatusForbidden, "PASSWORD_CHANGE_REQUIRED", "temporary password must be changed before accessing mobile workspace")
+					return
+				}
+			}
+			ctx := WithPrincipal(r.Context(), principal)
+			if principal.CompanyID != "" {
+				ctx = tenant.WithCompanyID(ctx, principal.CompanyID)
+			}
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
+}
+
 // OnboardingAuthMiddleware allows only restricted onboarding sessions for activation & onboarding portal endpoints.
 func OnboardingAuthMiddleware(auth SessionAuthenticator) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
@@ -111,6 +152,14 @@ func CSRFMiddleware(cookieName string, exemptPaths ...string) func(http.Handler)
 			if _, ok := exempt[r.URL.Path]; ok {
 				next.ServeHTTP(w, r)
 				return
+			}
+			if strings.HasPrefix(r.URL.Path, "/api/v1/mobile/") {
+				authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+				if r.URL.Path == "/api/v1/mobile/auth/login" ||
+					(len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ")) {
+					next.ServeHTTP(w, r)
+					return
+				}
 			}
 			c, err := r.Cookie(cookieName)
 			headerTok := r.Header.Get("X-CSRF-Token")

@@ -7,11 +7,18 @@ import (
 )
 
 var (
-	ErrRecordNotFound   = errors.New("attendance record not found")
-	ErrAlreadyCheckedIn = errors.New("employee already has an open check-in")
-	ErrNoOpenCheckIn    = errors.New("no open attendance session to check out")
-	ErrInvalidPunch     = errors.New("invalid attendance punch parameters")
-	ErrMonthLocked      = errors.New("payroll month is locked for changes")
+	ErrRecordNotFound           = errors.New("attendance record not found")
+	ErrAlreadyCheckedIn         = errors.New("employee already has an open check-in")
+	ErrNoOpenCheckIn            = errors.New("no open attendance session to check out")
+	ErrInvalidPunch             = errors.New("invalid attendance punch parameters")
+	ErrMonthLocked              = errors.New("payroll month is locked for changes")
+	ErrPayrollDayLocked         = errors.New("day is locked after final approval; provide a correction reason")
+	ErrCorrectionReasonRequired = errors.New("a written reason is required to modify a locked day")
+	ErrReturnCommentRequired    = errors.New("a comment is required when returning a record")
+	ErrRejectReasonRequired     = errors.New("a reason is required when rejecting a record")
+	ErrWebPunchBlocked          = errors.New("Open the Workspace app to punch")
+	ErrFieldActivityNotFound    = errors.New("field activity request not found")
+	ErrFieldActivityRequired    = errors.New("outside geofence zone: field activity category and comment are required")
 )
 
 type PunchMode string
@@ -37,6 +44,34 @@ const (
 	ApprovalPendingReview ApprovalStatus = "pending_review"
 	ApprovalApproved      ApprovalStatus = "approved"
 	ApprovalRejected      ApprovalStatus = "rejected"
+)
+
+// R7 1- or 2-stage daily attendance approval lifecycle states.
+type DailyApprovalState string
+
+const (
+	ApprovalStatePending                  DailyApprovalState = "Pending"
+	ApprovalStateApprovedByProjectAdmin   DailyApprovalState = "Approved by Project Admin"
+	ApprovalStateApprovedByProjectManager DailyApprovalState = "Approved by Project Manager"
+	ApprovalStateRejected                 DailyApprovalState = "Rejected"
+	ApprovalStateReturned                 DailyApprovalState = "Returned"
+)
+
+type FieldActivityCategory string
+
+const (
+	FieldCatVisit      FieldActivityCategory = "Field visit"
+	FieldCatGovOffice  FieldActivityCategory = "Government office"
+	FieldCatClientSite FieldActivityCategory = "Client site"
+	FieldCatOther      FieldActivityCategory = "Other"
+)
+
+type FieldActivityStatus string
+
+const (
+	FieldStatusPending  FieldActivityStatus = "Pending"
+	FieldStatusApproved FieldActivityStatus = "Approved"
+	FieldStatusRejected FieldActivityStatus = "Rejected"
 )
 
 type PunchAction string
@@ -85,6 +120,8 @@ const (
 	DailyOnLeave      DailyStatus = "OnLeave"
 	DailyHoliday      DailyStatus = "Holiday"
 	DailyWeeklyOff    DailyStatus = "WeeklyOff"
+	DailyOnDutyField  DailyStatus = "OnDutyOutside"
+	DailyUnapproved   DailyStatus = "Unapproved"
 )
 
 type AttendanceRecord struct {
@@ -98,6 +135,7 @@ type AttendanceRecord struct {
 	CheckInUTC     time.Time        `json:"checkInUtc" bson:"checkInUtc"`
 	CheckOutUTC    *time.Time       `json:"checkOutUtc,omitempty" bson:"checkOutUtc,omitempty"`
 	Mode           PunchMode        `json:"mode" bson:"mode"`
+	Source         PunchSourceType  `json:"source" bson:"source"`
 	Status         AttendanceStatus `json:"status" bson:"status"`
 	ApprovalStatus ApprovalStatus   `json:"approvalStatus" bson:"approvalStatus"`
 	DistanceMeters *float64         `json:"distanceMeters,omitempty" bson:"distanceMeters,omitempty"`
@@ -116,7 +154,9 @@ type RawPunchEvent struct {
 	ID             string          `json:"id" bson:"_id"`
 	CompanyID      string          `json:"companyId" bson:"companyId"`
 	EmployeeID     string          `json:"employeeId" bson:"employeeId"`
+	EmployeeName   string          `json:"employeeName,omitempty" bson:"employeeName,omitempty"`
 	WorkSiteID     string          `json:"workSiteId" bson:"workSiteId"`
+	WorkSiteName   string          `json:"workSiteName,omitempty" bson:"workSiteName,omitempty"`
 	WorkDate       string          `json:"workDate" bson:"workDate"` // YYYY-MM-DD in site timezone
 	Action         PunchAction     `json:"action" bson:"action"`
 	Source         PunchSourceType `json:"source" bson:"source"`
@@ -145,35 +185,111 @@ type CalculationHistoryEntry struct {
 	AtUTC         time.Time   `json:"atUtc" bson:"atUtc"`
 }
 
+type DailyCorrectionEntry struct {
+	ID            string             `json:"id" bson:"id"`
+	ActorUserID   string             `json:"actorUserId" bson:"actorUserId"`
+	ActorName     string             `json:"actorName" bson:"actorName"`
+	ActorRole     string             `json:"actorRole" bson:"actorRole"`
+	Reason        string             `json:"reason" bson:"reason"`
+	PreviousState DailyApprovalState `json:"previousState" bson:"previousState"`
+	NewState      DailyApprovalState `json:"newState" bson:"newState"`
+	PreviousMins  int                `json:"previousWorkedMinutes" bson:"previousWorkedMinutes"`
+	NewMins       int                `json:"newWorkedMinutes" bson:"newWorkedMinutes"`
+	AtUTC         time.Time          `json:"atUtc" bson:"atUtc"`
+}
+
 type DailySummary struct {
-	ID              string                    `json:"id" bson:"_id"`
-	CompanyID       string                    `json:"companyId" bson:"companyId"`
-	EmployeeID      string                    `json:"employeeId" bson:"employeeId"`
-	EmployeeName    string                    `json:"employeeName" bson:"employeeName"`
-	Date            string                    `json:"date" bson:"date"` // YYYY-MM-DD
-	Timezone        string                    `json:"timezone" bson:"timezone"`
-	Status          DailyStatus               `json:"status" bson:"status"`
-	FirstInUTC      *time.Time                `json:"firstInUtc,omitempty" bson:"firstInUtc,omitempty"`
-	LastOutUTC      *time.Time                `json:"lastOutUtc,omitempty" bson:"lastOutUtc,omitempty"`
-	WorkedMinutes   int                       `json:"workedMinutes" bson:"workedMinutes"`
-	BreakMinutes    int                       `json:"breakMinutes" bson:"breakMinutes"`
-	OvertimeMinutes int                       `json:"overtimeMinutes" bson:"overtimeMinutes"`
-	LateMinutes     int                       `json:"lateMinutes" bson:"lateMinutes"`
-	EarlyLeaveMins  int                       `json:"earlyLeaveMinutes" bson:"earlyLeaveMinutes"`
-	NeedsReview     bool                      `json:"needsReview" bson:"needsReview"`
-	AutoClosed      bool                      `json:"autoClosed" bson:"autoClosed"`
-	LockedForPayroll bool                     `json:"lockedForPayroll" bson:"lockedForPayroll"`
-	History         []CalculationHistoryEntry `json:"history" bson:"history"`
-	UpdatedAtUTC    time.Time                 `json:"updatedAtUtc" bson:"updatedAtUtc"`
+	ID                    string                    `json:"id" bson:"_id"`
+	CompanyID             string                    `json:"companyId" bson:"companyId"`
+	EmployeeID            string                    `json:"employeeId" bson:"employeeId"`
+	EmployeeName          string                    `json:"employeeName" bson:"employeeName"`
+	WorkSiteID            string                    `json:"workSiteId,omitempty" bson:"workSiteId,omitempty"`
+	WorkSiteName          string                    `json:"workSiteName,omitempty" bson:"workSiteName,omitempty"`
+	Date                  string                    `json:"date" bson:"date"` // YYYY-MM-DD
+	Timezone              string                    `json:"timezone" bson:"timezone"`
+	Status                DailyStatus               `json:"status" bson:"status"`
+	FirstInUTC            *time.Time                `json:"firstInUtc,omitempty" bson:"firstInUtc,omitempty"`
+	LastOutUTC            *time.Time                `json:"lastOutUtc,omitempty" bson:"lastOutUtc,omitempty"`
+	WorkedMinutes         int                       `json:"workedMinutes" bson:"workedMinutes"`
+	BreakMinutes          int                       `json:"breakMinutes" bson:"breakMinutes"`
+	OvertimeMinutes       int                       `json:"overtimeMinutes" bson:"overtimeMinutes"`
+	LateMinutes           int                       `json:"lateMinutes" bson:"lateMinutes"`
+	EarlyLeaveMins        int                       `json:"earlyLeaveMinutes" bson:"earlyLeaveMinutes"`
+	NeedsReview           bool                      `json:"needsReview" bson:"needsReview"`
+	AutoClosed            bool                      `json:"autoClosed" bson:"autoClosed"`
+	LockedForPayroll      bool                      `json:"lockedForPayroll" bson:"lockedForPayroll"`
+	ApprovalState         DailyApprovalState        `json:"approvalState" bson:"approvalState"`
+	Stage1ApprovedBy      string                    `json:"stage1ApprovedBy,omitempty" bson:"stage1ApprovedBy,omitempty"`
+	Stage1ApprovedAtUTC   *time.Time                `json:"stage1ApprovedAtUtc,omitempty" bson:"stage1ApprovedAtUtc,omitempty"`
+	Stage2ApprovedBy      string                    `json:"stage2ApprovedBy,omitempty" bson:"stage2ApprovedBy,omitempty"`
+	Stage2ApprovedAtUTC   *time.Time                `json:"stage2ApprovedAtUtc,omitempty" bson:"stage2ApprovedAtUtc,omitempty"`
+	ReturnComment         string                    `json:"returnComment,omitempty" bson:"returnComment,omitempty"`
+	RejectionReason       string                    `json:"rejectionReason,omitempty" bson:"rejectionReason,omitempty"`
+	ExceptionFlags        []string                  `json:"exceptionFlags,omitempty" bson:"exceptionFlags,omitempty"`
+	FieldActivityID       string                    `json:"fieldActivityId,omitempty" bson:"fieldActivityId,omitempty"`
+	FieldActivityStatus   FieldActivityStatus       `json:"fieldActivityStatus,omitempty" bson:"fieldActivityStatus,omitempty"`
+	CorrectionHistory     []DailyCorrectionEntry    `json:"correctionHistory,omitempty" bson:"correctionHistory,omitempty"`
+	History               []CalculationHistoryEntry `json:"history" bson:"history"`
+	UpdatedAtUTC          time.Time                 `json:"updatedAtUtc" bson:"updatedAtUtc"`
+}
+
+type FieldActivityRequest struct {
+	ID              string                `json:"id" bson:"_id"`
+	CompanyID       string                `json:"companyId" bson:"companyId"`
+	EmployeeID      string                `json:"employeeId" bson:"employeeId"`
+	EmployeeName    string                `json:"employeeName" bson:"employeeName"`
+	WorkSiteID      string                `json:"workSiteId" bson:"workSiteId"`
+	WorkSiteName    string                `json:"workSiteName" bson:"workSiteName"`
+	WorkDate        string                `json:"workDate" bson:"workDate"`
+	PunchID         string                `json:"punchId" bson:"punchId"`
+	Source          PunchSourceType       `json:"source" bson:"source"`
+	Category        FieldActivityCategory `json:"category" bson:"category"`
+	Comment         string                `json:"comment" bson:"comment"`
+	AttachmentID    string                `json:"attachmentId,omitempty" bson:"attachmentId,omitempty"`
+	AttachmentName  string                `json:"attachmentName,omitempty" bson:"attachmentName,omitempty"`
+	Latitude        *float64              `json:"latitude,omitempty" bson:"latitude,omitempty"`
+	Longitude       *float64              `json:"longitude,omitempty" bson:"longitude,omitempty"`
+	DistanceMeters  float64               `json:"distanceMeters" bson:"distanceMeters"`
+	ApproverRole    string                `json:"approverRole" bson:"approverRole"`
+	Status          FieldActivityStatus   `json:"status" bson:"status"`
+	ReviewedBy      string                `json:"reviewedBy,omitempty" bson:"reviewedBy,omitempty"`
+	ReviewedByName  string                `json:"reviewedByName,omitempty" bson:"reviewedByName,omitempty"`
+	ReviewComment   string                `json:"reviewComment,omitempty" bson:"reviewComment,omitempty"`
+	ReviewedAtUTC   *time.Time            `json:"reviewedAtUtc,omitempty" bson:"reviewedAtUtc,omitempty"`
+	CreatedAtUTC    time.Time             `json:"createdAtUtc" bson:"createdAtUtc"`
+}
+
+type OverviewTileCounts struct {
+	CheckedInToday       int `json:"checkedInToday"`
+	CheckedOutToday      int `json:"checkedOutToday"`
+	PendingRemoteReviews int `json:"pendingRemoteReviews"`
+	ActiveEmployees      int `json:"activeEmployees"`
+	ConfiguredSites      int `json:"configuredSites"`
+}
+
+type RecentPunchCard struct {
+	ID             string          `json:"id"`
+	EmployeeID     string          `json:"employeeId"`
+	EmployeeName   string          `json:"employeeName"`
+	PhotoURL       string          `json:"photoUrl,omitempty"`
+	PhotoStatus    string          `json:"photoStatus,omitempty"`
+	Action         PunchAction     `json:"action"`
+	TimeUTC        time.Time       `json:"timeUtc"`
+	TimeLocal      string          `json:"timeLocal"`
+	WorkSiteID     string          `json:"workSiteId"`
+	WorkSiteName   string          `json:"workSiteName"`
+	Source         PunchSourceType `json:"source"`
+	Status         string          `json:"status"`
+	ApprovalStatus string          `json:"approvalStatus"`
 }
 
 type MonthLock struct {
-	ID           string    `json:"id" bson:"_id"`
-	CompanyID    string    `json:"companyId" bson:"companyId"`
-	YearMonth    string    `json:"yearMonth" bson:"yearMonth"` // YYYY-MM
-	Locked       bool      `json:"locked" bson:"locked"`
-	LockedBy     string    `json:"lockedBy" bson:"lockedBy"`
-	LockedAtUTC  time.Time `json:"lockedAtUtc" bson:"lockedAtUtc"`
+	ID          string    `json:"id" bson:"_id"`
+	CompanyID   string    `json:"companyId" bson:"companyId"`
+	YearMonth   string    `json:"yearMonth" bson:"yearMonth"` // YYYY-MM
+	Locked      bool      `json:"locked" bson:"locked"`
+	LockedBy    string    `json:"lockedBy" bson:"lockedBy"`
+	LockedAtUTC time.Time `json:"lockedAtUtc" bson:"lockedAtUtc"`
 }
 
 type LeaveEntry struct {

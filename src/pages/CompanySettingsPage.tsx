@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'r
 import { api } from '../api/client';
 import { CompanyLogo } from '../components/CompanyLogo';
 import { OnboardingWizard } from '../components/OnboardingWizard';
+import { QrCodeMatrix } from '../components/QrCodeMatrix';
 import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
 import { SelectField, TextField } from '../components/ui/Input';
@@ -37,8 +38,12 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
   const t = translations[lang];
 
   // Profile fields
+  const isSuperAdmin = user.role === 'SuperAdmin';
   const [name, setName] = useState(company.name);
   const [nameAr, setNameAr] = useState(company.nameAr || '');
+  const [companyCode, setCompanyCode] = useState(company.code || '');
+  const [appName, setAppName] = useState(company.appName || 'Workspace');
+  const [workSiteLabel, setWorkSiteLabel] = useState(company.workSiteLabel || 'Project');
   const [registrationNumber, setRegistrationNumber] = useState(company.registrationNumber || '');
   const [address, setAddress] = useState(company.address || '');
   const [contactEmail, setContactEmail] = useState(company.contactEmail || '');
@@ -61,6 +66,14 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
   const [allowEmail, setAllowEmail] = useState(company.signInPolicy?.allowEmail ?? true);
   const [allowEmployeeId, setAllowEmployeeId] = useState(company.signInPolicy?.allowEmployeeId ?? true);
   const [minPwdLen, setMinPwdLen] = useState(String(company.signInPolicy?.minPasswordLength ?? 10));
+  const [chinCropRatio, setChinCropRatio] = useState(String(company.photoSettings?.chinCropRatio ?? 0.7));
+  const [requireHrApproval, setRequireHrApproval] = useState(Boolean(company.photoSettings?.requireHrApproval));
+  const [approvalStages, setApprovalStages] = useState<'1' | '2'>(
+    company.attendanceWorkflow?.approvalStages === 1 ? '1' : '2',
+  );
+  const [fieldActivityApprover, setFieldActivityApprover] = useState<'ProjectManager' | 'ProjectAdmin' | 'HR'>(
+    company.attendanceWorkflow?.fieldActivityApprover || 'ProjectManager',
+  );
 
   // Logo upload & feedback state
   const [logoUploading, setLogoUploading] = useState(false);
@@ -70,6 +83,7 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
+  const [qrCopied, setQrCopied] = useState(false);
 
   // SuperAdmin Database Engine & Connection state
   const [dbState, setDbState] = useState<DatabaseConfigState | null>(null);
@@ -91,6 +105,9 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
   function syncFormFromCompany(c: Company) {
     setName(c.name);
     setNameAr(c.nameAr || '');
+    setCompanyCode(c.code || '');
+    setAppName(c.appName || 'Workspace');
+    setWorkSiteLabel(c.workSiteLabel || 'Project');
     setRegistrationNumber(c.registrationNumber || '');
     setAddress(c.address || '');
     setContactEmail(c.contactEmail || '');
@@ -109,6 +126,10 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
     setAllowEmail(c.signInPolicy?.allowEmail ?? true);
     setAllowEmployeeId(c.signInPolicy?.allowEmployeeId ?? true);
     setMinPwdLen(String(c.signInPolicy?.minPasswordLength ?? 10));
+    setChinCropRatio(String(c.photoSettings?.chinCropRatio ?? 0.7));
+    setRequireHrApproval(Boolean(c.photoSettings?.requireHrApproval));
+    setApprovalStages(c.attendanceWorkflow?.approvalStages === 1 ? '1' : '2');
+    setFieldActivityApprover(c.attendanceWorkflow?.fieldActivityApprover || 'ProjectManager');
   }
 
   useEffect(() => {
@@ -171,9 +192,31 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
     if (cleanPhone && (!PHONE_RE.test(cleanPhone) || cleanPhone.replace(/\D/g, '').length < 5)) {
       errs.contactPhone = 'Contact phone must contain 5 to 32 valid phone characters.';
     }
+    if (isSuperAdmin) {
+      const cleanCode = companyCode.trim().toUpperCase();
+      const unchangedSeededTdc = cleanCode === 'TDC' && company.code === 'TDC';
+      if (cleanCode && !unchangedSeededTdc && !/^[A-Z]{4,5}$/.test(cleanCode)) {
+        errs.companyCode = 'Company code must be 4 or 5 uppercase English letters (A–Z).';
+      }
+      if (cleanCode === 'DEMO' && !company.isDemo) {
+        errs.companyCode = 'DEMO is reserved exclusively for the demo company.';
+      }
+      const cleanApp = appName.trim();
+      if (cleanApp.length < 2 || cleanApp.length > 60) {
+        errs.appName = 'Application name must be 2 to 60 characters.';
+      }
+      const cleanWsLabel = workSiteLabel.trim();
+      if (cleanWsLabel.length < 2 || cleanWsLabel.length > 40) {
+        errs.workSiteLabel = 'Work site label must be 2 to 40 characters.';
+      }
+    }
     const retNum = Number(retentionDays);
     if (!Number.isFinite(retNum) || retNum < 30 || retNum > 36500) {
       errs.retentionDays = 'Data retention must be between 30 and 36,500 days.';
+    }
+    const cropNum = Number(chinCropRatio);
+    if (!Number.isFinite(cropNum) || cropNum < 0.25 || cropNum > 1.5) {
+      errs.chinCropRatio = 'Chin-to-chest crop ratio must be between 0.25 and 1.50.';
     }
     return errs;
   }
@@ -249,6 +292,13 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
       await api.updateCompanySettings(company.id, {
         name: name.trim(),
         nameAr: nameAr.trim(),
+        ...(isSuperAdmin
+          ? {
+              ...(companyCode.trim() ? { code: companyCode.trim().toUpperCase() } : {}),
+              appName: appName.trim(),
+              workSiteLabel: workSiteLabel.trim(),
+            }
+          : {}),
         registrationNumber: registrationNumber.trim(),
         address: address.trim(),
         contactEmail: contactEmail.trim(),
@@ -275,6 +325,17 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
           employeeIdFormat: employeeIdFormat.trim() || 'EMP-{SEQ4}',
           sections: onboardingSections,
           customFieldDefinitions: company.onboardingConfig?.customFieldDefinitions || [],
+        },
+        photoSettings: {
+          chinCropRatio: Number(chinCropRatio) || 0.7,
+          chinCropRationale:
+            company.photoSettings?.chinCropRationale ||
+            '0.70 corresponds to ~15 cm below the chin divided by ~21.5 cm average adult head height.',
+          requireHrApproval,
+        },
+        attendanceWorkflow: {
+          approvalStages: approvalStages === '1' ? 1 : 2,
+          fieldActivityApprover,
         },
       });
       setFieldErrors({});
@@ -392,6 +453,19 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
   }
 
   const hasLogo = Boolean(logoPreviewUrl || company.logoUrl || company.logoDataUrl);
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const codeParam = company.code || company.slug;
+  const mobileOnboardingUrl = `${origin}/api/v1/mobile/config${codeParam ? `?companyCode=${encodeURIComponent(codeParam)}` : ''}`;
+
+  async function handleCopyMobileUrl() {
+    try {
+      await navigator.clipboard.writeText(mobileOnboardingUrl);
+      setQrCopied(true);
+      setTimeout(() => setQrCopied(false), 2000);
+    } catch {
+      setNotice(mobileOnboardingUrl);
+    }
+  }
 
   return (
     <Card
@@ -483,6 +557,50 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
               dir="rtl"
             />
             {fieldErrors.nameAr && <div className={styles.fieldError}>{fieldErrors.nameAr}</div>}
+          </div>
+        </div>
+
+        <div className={styles.twoCol}>
+          <div>
+            <TextField
+              id="comp-code"
+              label={t.companyCodeRuleLabel}
+              value={companyCode}
+              onChange={(e) => setCompanyCode(e.target.value.toUpperCase())}
+              placeholder="ACME"
+              maxLength={5}
+              disabled={!isSuperAdmin}
+            />
+            {fieldErrors.companyCode ? (
+              <div className={styles.fieldError}>{fieldErrors.companyCode}</div>
+            ) : (
+              <div className={styles.moduleMeta}>{isSuperAdmin ? t.companyCodeHint : t.superAdminOnlyHint}</div>
+            )}
+          </div>
+          <div>
+            <TextField
+              id="comp-app-name"
+              label={t.appNameLabel}
+              value={appName}
+              onChange={(e) => setAppName(e.target.value)}
+              placeholder="Workspace"
+              disabled={!isSuperAdmin}
+            />
+            {fieldErrors.appName && <div className={styles.fieldError}>{fieldErrors.appName}</div>}
+          </div>
+        </div>
+
+        <div className={styles.twoCol}>
+          <div>
+            <TextField
+              id="comp-worksite-label"
+              label={t.workSiteLabelField}
+              value={workSiteLabel}
+              onChange={(e) => setWorkSiteLabel(e.target.value)}
+              placeholder="Project"
+              disabled={!isSuperAdmin}
+            />
+            {fieldErrors.workSiteLabel && <div className={styles.fieldError}>{fieldErrors.workSiteLabel}</div>}
           </div>
         </div>
 
@@ -670,6 +788,69 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
         </div>
 
         <div>
+          <p className={styles.sectionHeading}>{t.photoSettingsTitle}</p>
+          <div className={styles.twoCol}>
+            <div>
+              <TextField
+                id="comp-chin-crop-ratio"
+                type="number"
+                step="0.05"
+                min={0.25}
+                max={1.5}
+                label={t.chinCropRatioLabel}
+                value={chinCropRatio}
+                onChange={(e) => setChinCropRatio(e.target.value)}
+              />
+              {fieldErrors.chinCropRatio ? (
+                <div className={styles.fieldError}>{fieldErrors.chinCropRatio}</div>
+              ) : (
+                <div className={styles.moduleMeta}>
+                  {company.photoSettings?.chinCropRationale ||
+                    'Default 0.70 corresponds to ~15 cm below the chin divided by ~21.5 cm average adult head height.'}
+                </div>
+              )}
+            </div>
+            <label className={styles.checkboxRow}>
+              <input
+                id="comp-require-hr-photo-approval"
+                type="checkbox"
+                checked={requireHrApproval}
+                onChange={(e) => setRequireHrApproval(e.target.checked)}
+              />
+              <span>{t.requireHrApprovalLabel}</span>
+            </label>
+          </div>
+        </div>
+
+        <div>
+          <p className={styles.sectionHeading}>{t.workflowSettingsTitle}</p>
+          <div className={styles.twoCol}>
+            <SelectField
+              id="comp-approval-stages"
+              label={t.approvalStagesLabel}
+              value={approvalStages}
+              onChange={(e) => setApprovalStages(e.target.value === '1' ? '1' : '2')}
+            >
+              <option value="2">{t.approvalTwoStages}</option>
+              <option value="1">{t.approvalOneStage}</option>
+            </SelectField>
+            <SelectField
+              id="comp-field-approver"
+              label={t.fieldActivityApproverLabel}
+              value={fieldActivityApprover}
+              onChange={(e) => {
+                const v = e.target.value;
+                setFieldActivityApprover(v === 'ProjectAdmin' || v === 'HR' ? v : 'ProjectManager');
+              }}
+            >
+              <option value="ProjectManager">ProjectManager</option>
+              <option value="ProjectAdmin">ProjectAdmin</option>
+              <option value="HR">HR</option>
+            </SelectField>
+          </div>
+        </div>
+
+        <div>
           <p className={styles.sectionHeading}>{t.weekendDays}</p>
           <div className={styles.dayGrid}>
             {ALL_WEEKDAYS.map((day) => (
@@ -716,6 +897,27 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
           </Button>
         </div>
       </form>
+
+      <div className={styles.mobileQrSection}>
+        <QrCodeMatrix value={mobileOnboardingUrl} label={`${company.name} QR`} />
+        <div className={styles.mobileQrBody}>
+          <p className={styles.sectionHeading} style={{ marginBottom: 0 }}>
+            {t.mobileOnboardingTitle}
+          </p>
+          <p className={styles.moduleMeta}>{t.mobileOnboardingHint}</p>
+          <div className={styles.moduleMeta}>
+            {t.companyCodeLabel}: <strong className={styles.monoCell}>{codeParam}</strong>
+          </div>
+          <div className={styles.urlReadonlyRow}>
+            <div className={styles.urlBox} aria-label={t.mobileServerUrlLabel}>
+              {mobileOnboardingUrl}
+            </div>
+            <Button type="button" variant="secondary" size="sm" onClick={() => void handleCopyMobileUrl()}>
+              {qrCopied ? t.copiedNotice : t.copyUrl}
+            </Button>
+          </div>
+        </div>
+      </div>
 
       {user.role === 'SuperAdmin' && (
         <div className={styles.dbSection}>

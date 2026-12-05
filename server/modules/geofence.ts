@@ -23,6 +23,7 @@ export interface GeofenceZone {
   vertices: LatLng[];   // used for polygon (>= 3 points)
   outsidePolicy: OutsideZonePolicy;
   maxAccuracyMeters: number; // default 150
+  rejectOnLowAccuracy?: boolean;
   temporary: boolean;
   expiresAtUtc?: string;
   assignedEmployeeIds: string[];
@@ -114,6 +115,9 @@ export function distanceToPolygonMeters(point: LatLng, vertices: LatLng[]): numb
 export interface GeofenceDecision {
   inside: boolean;
   distanceMeters: number;
+  distanceToNearestEdgeMeters: number;
+  accuracyOk: boolean;
+  maxAccuracyMeters: number;
   matchedZoneId: string | null;
   matchedZoneName: string | null;
   matchedZone: CheckedZoneSnapshot | null;
@@ -184,7 +188,8 @@ export function evaluateGeofenceCheck(params: {
 
   const primaryZone = activeZones[0] ?? null;
   const maxAccuracy = primaryZone?.maxAccuracyMeters ?? 150;
-  if (typeof params.accuracyMeters === 'number' && params.accuracyMeters > maxAccuracy) {
+  const accuracyBad = typeof params.accuracyMeters === 'number' && params.accuracyMeters > maxAccuracy;
+  if (accuracyBad) {
     riskFlags.push('low_accuracy');
   }
 
@@ -193,52 +198,80 @@ export function evaluateGeofenceCheck(params: {
     return {
       inside: false,
       distanceMeters: 0,
+      distanceToNearestEdgeMeters: 0,
+      accuracyOk: !accuracyBad,
+      maxAccuracyMeters: maxAccuracy,
       matchedZoneId: primaryZone?.id ?? null,
       matchedZoneName: primaryZone?.name ?? null,
       matchedZone: toCheckedZoneSnapshot(primaryZone),
       outsidePolicy: policy,
-      policyAction: policy === 'block' ? 'block' : policy === 'allow_and_flag' ? 'flag' : 'require_reason',
+      policyAction:
+        policy === 'block' || (accuracyBad && primaryZone?.rejectOnLowAccuracy)
+          ? 'block'
+          : policy === 'allow_and_flag'
+            ? 'flag'
+            : 'require_reason',
       riskFlags: params.point ? riskFlags : [...riskFlags, 'outside_zone'],
     };
   }
 
   let bestDistance = Infinity;
+  let bestEdgeDistance = Infinity;
   let bestZone: GeofenceZone | null = null;
   for (const z of activeZones) {
     if (z.shape === 'polygon' && z.vertices.length >= 3) {
       if (isPointInPolygon(params.point, z.vertices)) {
+        const zoneAccuracyBad = typeof params.accuracyMeters === 'number' && params.accuracyMeters > z.maxAccuracyMeters;
+        const zoneFlags = zoneAccuracyBad
+          ? Array.from(new Set([...riskFlags.filter((f) => f !== 'low_accuracy'), 'low_accuracy']))
+          : riskFlags.filter((f) => f !== 'low_accuracy');
+        const blockedByAcc = zoneAccuracyBad && Boolean(z.rejectOnLowAccuracy);
         return {
           inside: true,
           distanceMeters: 0,
+          distanceToNearestEdgeMeters: 0,
+          accuracyOk: !zoneAccuracyBad,
+          maxAccuracyMeters: z.maxAccuracyMeters,
           matchedZoneId: z.id,
           matchedZoneName: z.name,
           matchedZone: toCheckedZoneSnapshot(z),
           outsidePolicy: z.outsidePolicy,
-          policyAction: riskFlags.length > 0 ? 'flag' : 'allow',
-          riskFlags,
+          policyAction: blockedByAcc ? 'block' : zoneFlags.length > 0 ? 'flag' : 'allow',
+          riskFlags: zoneFlags,
         };
       }
       const d = Math.round(distanceToPolygonMeters(params.point, z.vertices));
-      if (d < bestDistance) {
+      if (d < bestEdgeDistance) {
         bestDistance = d;
+        bestEdgeDistance = d;
         bestZone = z;
       }
     } else {
       const dist = Math.round(haversineDistanceMeters(z.centerLat, z.centerLng, params.point.lat, params.point.lng));
+      const edgeDist = Math.max(0, dist - z.radiusMeters);
       if (dist <= z.radiusMeters) {
+        const zoneAccuracyBad = typeof params.accuracyMeters === 'number' && params.accuracyMeters > z.maxAccuracyMeters;
+        const zoneFlags = zoneAccuracyBad
+          ? Array.from(new Set([...riskFlags.filter((f) => f !== 'low_accuracy'), 'low_accuracy']))
+          : riskFlags.filter((f) => f !== 'low_accuracy');
+        const blockedByAcc = zoneAccuracyBad && Boolean(z.rejectOnLowAccuracy);
         return {
           inside: true,
           distanceMeters: dist,
+          distanceToNearestEdgeMeters: 0,
+          accuracyOk: !zoneAccuracyBad,
+          maxAccuracyMeters: z.maxAccuracyMeters,
           matchedZoneId: z.id,
           matchedZoneName: z.name,
           matchedZone: toCheckedZoneSnapshot(z),
           outsidePolicy: z.outsidePolicy,
-          policyAction: riskFlags.length > 0 ? 'flag' : 'allow',
-          riskFlags,
+          policyAction: blockedByAcc ? 'block' : zoneFlags.length > 0 ? 'flag' : 'allow',
+          riskFlags: zoneFlags,
         };
       }
-      if (dist < bestDistance) {
+      if (edgeDist < bestEdgeDistance) {
         bestDistance = dist;
+        bestEdgeDistance = edgeDist;
         bestZone = z;
       }
     }
@@ -246,20 +279,28 @@ export function evaluateGeofenceCheck(params: {
 
   riskFlags.push('outside_zone');
   const outsidePolicy = bestZone?.outsidePolicy ?? 'require_reason_and_approval';
+  const bestMaxAcc = bestZone?.maxAccuracyMeters ?? maxAccuracy;
+  const bestAccBad = typeof params.accuracyMeters === 'number' && params.accuracyMeters > bestMaxAcc;
+  const finalFlags = bestAccBad
+    ? Array.from(new Set([...riskFlags.filter((f) => f !== 'low_accuracy'), 'low_accuracy']))
+    : riskFlags.filter((f) => f !== 'low_accuracy');
+  const blocked = outsidePolicy === 'block' || (bestAccBad && Boolean(bestZone?.rejectOnLowAccuracy));
   return {
     inside: false,
     distanceMeters: Number.isFinite(bestDistance) ? bestDistance : 0,
+    distanceToNearestEdgeMeters: Number.isFinite(bestEdgeDistance) ? bestEdgeDistance : 0,
+    accuracyOk: !bestAccBad,
+    maxAccuracyMeters: bestMaxAcc,
     matchedZoneId: bestZone?.id ?? null,
     matchedZoneName: bestZone?.name ?? null,
     matchedZone: toCheckedZoneSnapshot(bestZone),
     outsidePolicy,
-    policyAction:
-      outsidePolicy === 'block'
-        ? 'block'
-        : outsidePolicy === 'allow_and_flag'
-          ? 'flag'
-          : 'require_reason',
-    riskFlags,
+    policyAction: blocked
+      ? 'block'
+      : outsidePolicy === 'allow_and_flag'
+        ? 'flag'
+        : 'require_reason',
+    riskFlags: finalFlags,
   };
 }
 
@@ -338,6 +379,9 @@ export class GeofenceStore {
   createZone(input: Omit<GeofenceZone, 'id' | 'createdAtUtc'>): GeofenceZone {
     const zone: GeofenceZone = {
       ...input,
+      assignedEmployeeIds: Array.isArray(input.assignedEmployeeIds) ? input.assignedEmployeeIds : [],
+      assignedDepartments: Array.isArray(input.assignedDepartments) ? input.assignedDepartments : [],
+      assignedShiftIds: Array.isArray(input.assignedShiftIds) ? input.assignedShiftIds : [],
       id: uuidv7(),
       createdAtUtc: new Date().toISOString(),
     };
@@ -353,6 +397,15 @@ export class GeofenceStore {
     const updated: GeofenceZone = {
       ...existing,
       ...patch,
+      assignedEmployeeIds: Array.isArray(patch.assignedEmployeeIds)
+        ? patch.assignedEmployeeIds
+        : existing.assignedEmployeeIds ?? [],
+      assignedDepartments: Array.isArray(patch.assignedDepartments)
+        ? patch.assignedDepartments
+        : existing.assignedDepartments ?? [],
+      assignedShiftIds: Array.isArray(patch.assignedShiftIds)
+        ? patch.assignedShiftIds
+        : existing.assignedShiftIds ?? [],
       id: existing.id,
       companyId: existing.companyId,
       createdAtUtc: existing.createdAtUtc,
@@ -380,13 +433,16 @@ export class GeofenceStore {
     const siteZones = this.listZones(params.companyId, params.workSiteId).filter((z) => z.active);
     const targeted = siteZones.filter(
       (z) =>
-        (params.employeeId && z.assignedEmployeeIds.includes(params.employeeId)) ||
-        (params.department && z.assignedDepartments.includes(params.department)) ||
-        (params.shiftId && z.assignedShiftIds.includes(params.shiftId)),
+        (params.employeeId && (z.assignedEmployeeIds ?? []).includes(params.employeeId)) ||
+        (params.department && (z.assignedDepartments ?? []).includes(params.department)) ||
+        (params.shiftId && (z.assignedShiftIds ?? []).includes(params.shiftId)),
     );
     if (targeted.length > 0) return targeted;
     const general = siteZones.filter(
-      (z) => z.assignedEmployeeIds.length === 0 && z.assignedDepartments.length === 0 && z.assignedShiftIds.length === 0,
+      (z) =>
+        (z.assignedEmployeeIds ?? []).length === 0 &&
+        (z.assignedDepartments ?? []).length === 0 &&
+        (z.assignedShiftIds ?? []).length === 0,
     );
     return general.length > 0 ? general : siteZones;
   }

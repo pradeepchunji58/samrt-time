@@ -26,6 +26,7 @@ import (
 	compDomain "smart-attendance/internal/modules/companies/domain"
 	compSvc "smart-attendance/internal/modules/companies/service"
 	"smart-attendance/internal/modules/employees"
+	empDomain "smart-attendance/internal/modules/employees/domain"
 	empSvc "smart-attendance/internal/modules/employees/service"
 	"smart-attendance/internal/modules/geofence"
 	gfDomain "smart-attendance/internal/modules/geofence/domain"
@@ -35,9 +36,14 @@ import (
 	"smart-attendance/internal/modules/invitations"
 	invSvc "smart-attendance/internal/modules/invitations/service"
 	"smart-attendance/internal/modules/invitations/storage"
+	"smart-attendance/internal/modules/mobile"
+	mobSvc "smart-attendance/internal/modules/mobile/service"
 	"smart-attendance/internal/modules/monitoring"
 	"smart-attendance/internal/modules/monitoring/realtime"
 	monSvc "smart-attendance/internal/modules/monitoring/service"
+	"smart-attendance/internal/modules/photos"
+	photoDomain "smart-attendance/internal/modules/photos/domain"
+	photoSvc "smart-attendance/internal/modules/photos/service"
 	"smart-attendance/internal/modules/scheduling"
 	schDomain "smart-attendance/internal/modules/scheduling/domain"
 	schSvc "smart-attendance/internal/modules/scheduling/service"
@@ -144,14 +150,16 @@ func Build(ctx context.Context, cfg Config, logger *slog.Logger) (*Application, 
 				return attSvc.WorkSiteInfo{}, err
 			}
 			return attSvc.WorkSiteInfo{
-				ID:              ws.ID,
-				Name:            ws.Name,
-				Timezone:        ws.Timezone,
-				Latitude:        ws.Latitude,
-				Longitude:       ws.Longitude,
-				RadiusMeters:    ws.RadiusMeters,
-				ShiftStartLocal: ws.ShiftStartLocal,
-				IsRemoteArea:    ws.SiteType == "remote_area",
+				ID:                  ws.ID,
+				Name:                ws.Name,
+				Timezone:            ws.Timezone,
+				Latitude:            ws.Latitude,
+				Longitude:           ws.Longitude,
+				RadiusMeters:        ws.RadiusMeters,
+				ShiftStartLocal:     ws.ShiftStartLocal,
+				IsRemoteArea:        ws.SiteType == "remote_area",
+				WebPunchPolicy:      ws.WebPunchPolicy,
+				AllowedNetworkCIDRs: ws.AllowedNetworkCIDRs,
 			}, nil
 		},
 		func(ctx context.Context, cid string) ([]string, error) {
@@ -186,6 +194,31 @@ func Build(ctx context.Context, cfg Config, logger *slog.Logger) (*Application, 
 			OvertimeThresholdMinutes: rs.OvertimeThresholdMinutes,
 		}, nil
 	})
+	attendanceService.SetWorkflowResolver(func(ctx context.Context, cid string) compDomain.AttendanceWorkflowConfig {
+		c, err := companyService.GetByID(ctx, cid)
+		if err != nil {
+			return compDomain.AttendanceWorkflowConfig{ApprovalStages: 2, FieldActivityApprover: "ProjectManager"}
+		}
+		return c.AttendanceWorkflow
+	})
+	attendanceService.SetOverviewCounters(
+		func(ctx context.Context, workSiteID string) (int, map[string][2]string) {
+			emps, _ := employeeService.List(ctx, "")
+			photosMap := make(map[string][2]string, len(emps))
+			active := 0
+			for _, e := range emps {
+				photosMap[e.UserID] = [2]string{e.PhotoURL, e.PhotoStatus}
+				if e.Active && (workSiteID == "" || e.WorkSiteID == workSiteID) {
+					active++
+				}
+			}
+			return active, photosMap
+		},
+		func(ctx context.Context) int {
+			sites, _ := workSiteService.List(ctx)
+			return len(sites)
+		},
+	)
 
 	monitoringService := monSvc.NewService(
 		stores.Monitoring,
@@ -250,8 +283,11 @@ func Build(ctx context.Context, cfg Config, logger *slog.Logger) (*Application, 
 			}
 			return c.ID, nil
 		},
-		func(ctx context.Context, slug string) (string, error) {
-			c, err := companyService.GetBySlug(ctx, slug)
+		func(ctx context.Context, codeOrSlug string) (string, error) {
+			if c, err := companyService.GetByCode(ctx, codeOrSlug); err == nil {
+				return c.ID, nil
+			}
+			c, err := companyService.GetBySlug(ctx, codeOrSlug)
 			if err != nil {
 				return "", err
 			}
@@ -285,6 +321,33 @@ func Build(ctx context.Context, cfg Config, logger *slog.Logger) (*Application, 
 	monMod := monitoring.NewModule(monitoringService, stores.MonitoringIdx)
 	auMod := audit.NewModule(auditService, stores.AuditIdx)
 	helloMod := hello.NewModule(helloService, stores.HelloIdx)
+	mobileService := mobSvc.NewService(
+		companyService, authService, employeeService, workSiteService,
+		schedulingService, attendanceService, geofenceService, monitoringService,
+		fileStore, bus,
+	)
+	attendanceService.SetNotificationSender(func(companyID, userID, title, titleAr, body, bodyAr, category string) {
+		mobileService.AddNotification(companyID, userID, title, titleAr, body, bodyAr, category)
+	})
+	mobileMod := mobile.NewModule(mobileService, authService)
+
+	var imgProc photoSvc.ImageProcessor = photoSvc.LocalSoftMatteProcessor{}
+	if rembgURL := os.Getenv("REMBG_URL"); rembgURL != "" {
+		imgProc = &photoSvc.RembgSidecarProcessor{BaseURL: rembgURL}
+	}
+	photoService := photoSvc.NewService(imgProc, fileStore, bus, func(ctx context.Context, cid string) photoSvc.CompanyPhotoPolicy {
+		c, err := companyService.GetByID(ctx, cid)
+		if err != nil {
+			return photoSvc.CompanyPhotoPolicy{ChinCropRatio: photoDomain.DefaultChinCropRatio, MaxUploadBytes: photoDomain.MaxUploadBytes, BackgroundRemovalEnabled: true}
+		}
+		return photoSvc.CompanyPhotoPolicy{
+			ChinCropRatio:            c.PhotoSettings.ChinCropRatio,
+			RequireHRApproval:        c.PhotoSettings.RequireHRApproval,
+			MaxUploadBytes:           int64(c.PhotoSettings.MaxUploadBytes),
+			BackgroundRemovalEnabled: c.PhotoSettings.BackgroundRemovalEnabled,
+		}
+	})
+	photoMod := photos.NewModule(photoService, employeeService)
 
 	cfgStore, err := setupcfg.NewStore(cfg.ServerConfigFile, cipher)
 	if err != nil {
@@ -319,7 +382,7 @@ func Build(ctx context.Context, cfg Config, logger *slog.Logger) (*Application, 
 	setupMod := setup.NewModule(setupService, cfg.CookieSecure)
 
 	registry, err = module.NewRegistry(
-		compMod, authMod, wsMod, empMod, invMod, schMod, gfMod, attMod, monMod, auMod, helloMod, setupMod,
+		compMod, authMod, wsMod, empMod, photoMod, invMod, schMod, gfMod, attMod, monMod, auMod, helloMod, setupMod, mobileMod,
 	)
 	if err != nil {
 		return nil, err
@@ -388,6 +451,7 @@ func Build(ctx context.Context, cfg Config, logger *slog.Logger) (*Application, 
 			})
 		})
 
+		compMod.RegisterPublicRoutes(api)
 		authMod.RegisterPublicRoutes(api)
 		setupMod.RegisterPublicRoutes(api)
 		invMod.RegisterPublicRoutes(api)
@@ -397,12 +461,21 @@ func Build(ctx context.Context, cfg Config, logger *slog.Logger) (*Application, 
 			invMod.RegisterOnboardingRoutes(onb)
 		})
 
+		api.Route("/mobile", func(mob chi.Router) {
+			mobileMod.RegisterPublicRoutes(mob)
+			mob.Group(func(mobProtected chi.Router) {
+				mobProtected.Use(security.BearerAuthMiddleware(authService))
+				mobileMod.RegisterProtectedRoutes(mobProtected)
+			})
+		})
+
 		api.Group(func(protected chi.Router) {
 			protected.Use(security.SessionAuthMiddleware(authService))
 			protected.Get("/modules", func(w http.ResponseWriter, _ *http.Request) {
 				httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": registry.Descriptors()})
 			})
-			registry.MountAll(protected, companyService, "companies", "auth", "setup")
+			registry.MountAll(protected, companyService, "companies", "auth", "setup", "mobile")
+			mobileMod.RegisterWebAdminRoutes(protected)
 		})
 	})
 
@@ -435,84 +508,184 @@ func seedDefaultWorkspace(
 	schedulingService *schSvc.Service,
 	geofenceService *gfSvc.Service,
 ) {
-	defComp, cerr := companyService.UpsertBySlug(ctx, compSvc.CreateInput{
-		Name:            "Arabian Desert Operations",
-		Slug:            "arabian-desert-ops",
+	// 1. Primary Demo company ("Demo", code "DEMO") with all 4 demo accounts isolated strictly to DEMO.
+	demoComp, cerr := companyService.UpsertBySlug(ctx, compSvc.CreateInput{
+		Name:            "Demo",
+		Slug:            "demo",
+		Code:            compDomain.DemoCompanyCode,
+		AppName:         compDomain.DefaultAppName,
+		WorkSiteLabel:   compDomain.DefaultWorkSiteLabel,
+		IsDemo:          true,
 		DefaultTimezone: timezone.DefaultTimezone,
 		DefaultLanguage: "en",
 		WeekendDays:     timezone.DefaultWeekendDays,
 		RetentionDays:   365,
 	})
-	if cerr != nil {
-		return
+	if cerr == nil {
+		demoAdmin, _ := authService.RegisterUser(ctx, demoComp.ID, "ADMIN", "Demo Administrator", "admin@demo.sa", "DemoAdmin@123", security.RoleCompanyAdmin, false)
+		demoProj, _ := authService.RegisterUser(ctx, demoComp.ID, "PJM-001", "Nadia Al-Dosari", "nadia.proj@demo.sa", "DemoProj@123", security.RoleProjectAdmin, false)
+		demoMgr, _ := authService.RegisterUser(ctx, demoComp.ID, "MGR-001", "Faisal Al-Harbi", "faisal.mgr@demo.sa", "DemoMgr@123", security.RoleManager, false)
+		demoEmp, _ := authService.RegisterUser(ctx, demoComp.ID, "EMP-001", "Sara Al-Otaibi", "sara@demo.sa", "DemoEmp@123", security.RoleEmployee, false)
+
+		demoCtx := security.WithPrincipal(tenant.WithCompanyID(ctx, demoComp.ID), security.Principal{
+			UserID:    demoAdmin.ID,
+			CompanyID: demoComp.ID,
+			Role:      security.RoleCompanyAdmin,
+		})
+		siteHQ, _ := workSiteService.UpsertByName(demoCtx, wsSvc.CreateInput{
+			Name:             "Riyadh Olaya HQ",
+			SiteType:         wsDomain.SiteOffice,
+			Timezone:         timezone.DefaultTimezone,
+			Latitude:         24.7136,
+			Longitude:        46.6753,
+			RadiusMeters:     300,
+			VerificationMode: wsDomain.VerifyGeofence,
+			ShiftStartLocal:  "08:30",
+			ShiftEndLocal:    "17:00",
+		})
+		_, _ = geofenceService.CreateZone(demoCtx, gfDomain.GeofenceZone{
+			WorkSiteID:        siteHQ.ID,
+			Name:              "Olaya HQ Perimeter",
+			Shape:             gfDomain.ShapeCircle,
+			CenterLat:         24.7136,
+			CenterLng:         46.6753,
+			RadiusMeters:      300,
+			OutsidePolicy:     gfDomain.OutsideRequireReasonAndApproval,
+			MaxAccuracyMeters: 150,
+		})
+		dayShift, _ := schedulingService.CreateShift(demoCtx, schDomain.ShiftTemplate{
+			Name:                 "Standard Office Day (08:30 - 17:00)",
+			Type:                 schDomain.ShiftFixed,
+			StartLocal:           "08:30",
+			EndLocal:             "17:00",
+			RequiredDailyMinutes: 480,
+			BreakMinutes:         30,
+			GraceLateMinutes:     10,
+		})
+		_, _ = employeeService.Create(demoCtx, empSvc.CreateInput{
+			UserID:          demoProj.ID,
+			EmployeeCode:    "PJM-001",
+			FullName:        "Nadia Al-Dosari",
+			Email:           "nadia.proj@demo.sa",
+			Role:            security.RoleProjectAdmin,
+			Department:      "Operations",
+			WorkSiteID:      siteHQ.ID,
+			ShiftID:         dayShift.ID,
+			NationalID:      "1033445566",
+			Mobile:          "+966509998877",
+			ConsentAccepted: true,
+			ConsentVersion:  "v1.0",
+		})
+		_, _ = employeeService.Create(demoCtx, empSvc.CreateInput{
+			UserID:          demoMgr.ID,
+			EmployeeCode:    "MGR-001",
+			FullName:        "Faisal Al-Harbi",
+			Email:           "faisal.mgr@demo.sa",
+			Role:            security.RoleManager,
+			Department:      "Operations",
+			WorkSiteID:      siteHQ.ID,
+			ShiftID:         dayShift.ID,
+			NationalID:      "1044556677",
+			Mobile:          "+966501112233",
+			ConsentAccepted: true,
+			ConsentVersion:  "v1.0",
+		})
+		_, _ = employeeService.Create(demoCtx, empSvc.CreateInput{
+			UserID:          demoEmp.ID,
+			EmployeeCode:    "EMP-001",
+			FullName:        "Sara Al-Otaibi",
+			Email:           "sara@demo.sa",
+			Role:            security.RoleEmployee,
+			Department:      "Operations",
+			WorkSiteID:      siteHQ.ID,
+			ManagerID:       demoMgr.ID,
+			ShiftID:         dayShift.ID,
+			NationalID:      "1088990011",
+			Mobile:          "+966504445566",
+			ConsentAccepted: true,
+			ConsentVersion:  "v1.0",
+		})
 	}
-	adminUser, _ := authService.RegisterUser(ctx, defComp.ID, "ADMIN", "Workspace Administrator", "admin@smartattendance.local", "admin@123", security.RoleSuperAdmin, false)
-	scopedCtx := security.WithPrincipal(tenant.WithCompanyID(ctx, defComp.ID), security.Principal{
-		UserID:    adminUser.ID,
-		CompanyID: defComp.ID,
-		Role:      security.RoleSuperAdmin,
+
+	// 2. Second sample company ("TDC", code "TDC", non-demo) with isolated users & projects.
+	tdcComp, terr := companyService.UpsertBySlug(ctx, compSvc.CreateInput{
+		Name:            "TDC",
+		Slug:            "tdc",
+		Code:            "TDC",
+		AllowSeededCode: true,
+		AppName:         compDomain.DefaultAppName,
+		WorkSiteLabel:   compDomain.DefaultWorkSiteLabel,
+		IsDemo:          false,
+		DefaultTimezone: timezone.DefaultTimezone,
+		DefaultLanguage: "en",
+		WeekendDays:     timezone.DefaultWeekendDays,
+		RetentionDays:   365,
 	})
-	siteHQ, _ := workSiteService.UpsertByName(scopedCtx, wsSvc.CreateInput{
-		Name:             "Riyadh Olaya HQ",
-		SiteType:         wsDomain.SiteOffice,
-		Timezone:         timezone.DefaultTimezone,
-		Latitude:         24.7136,
-		Longitude:        46.6753,
-		RadiusMeters:     300,
-		VerificationMode: wsDomain.VerifyGeofence,
-		ShiftStartLocal:  "08:30",
-		ShiftEndLocal:    "17:00",
+	if terr == nil {
+		tdcAdmin, _ := authService.RegisterUser(ctx, tdcComp.ID, "TDC-ADMIN", "TDC Administrator", "admin@tdc.sa", "TdcAdmin@123", security.RoleCompanyAdmin, false)
+		tdcEmp, _ := authService.RegisterUser(ctx, tdcComp.ID, "TDC-001", "Khaled Al-Zahrani", "khaled@tdc.sa", "TdcEmp@123", security.RoleEmployee, false)
+		tdcCtx := security.WithPrincipal(tenant.WithCompanyID(ctx, tdcComp.ID), security.Principal{
+			UserID:    tdcAdmin.ID,
+			CompanyID: tdcComp.ID,
+			Role:      security.RoleCompanyAdmin,
+		})
+		tdcSite, _ := workSiteService.UpsertByName(tdcCtx, wsSvc.CreateInput{
+			Name:             "TDC Yanbu Project",
+			SiteType:         wsDomain.SiteOffice,
+			Timezone:         timezone.DefaultTimezone,
+			Latitude:         24.0895,
+			Longitude:        38.0618,
+			RadiusMeters:     350,
+			VerificationMode: wsDomain.VerifyGeofence,
+			ShiftStartLocal:  "08:00",
+			ShiftEndLocal:    "16:30",
+		})
+		tdcShift, _ := schedulingService.CreateShift(tdcCtx, schDomain.ShiftTemplate{
+			Name:                 "TDC Day Shift (08:00 - 16:30)",
+			Type:                 schDomain.ShiftFixed,
+			StartLocal:           "08:00",
+			EndLocal:             "16:30",
+			RequiredDailyMinutes: 480,
+			BreakMinutes:         30,
+			GraceLateMinutes:     10,
+		})
+		_, _ = employeeService.Create(tdcCtx, empSvc.CreateInput{
+			UserID:          tdcEmp.ID,
+			EmployeeCode:    "TDC-001",
+			FullName:        "Khaled Al-Zahrani",
+			Email:           "khaled@tdc.sa",
+			Role:            security.RoleEmployee,
+			Department:      "Field Engineering",
+			WorkSiteID:      tdcSite.ID,
+			ShiftID:         tdcShift.ID,
+			NationalID:      "1099887766",
+			Mobile:          "+966551234567",
+			ConsentAccepted: true,
+			ConsentVersion:  "v1.0",
+		})
+	}
+}
+
+// ResetDemoCompany restores baseline demo metadata and settings without touching any real tenant company.
+func ResetDemoCompany(ctx context.Context, companyService *compSvc.Service) error {
+	c, err := companyService.GetByCode(ctx, compDomain.DemoCompanyCode)
+	if err != nil {
+		return err
+	}
+	if !c.IsDemo {
+		return compDomain.ErrReservedCompanyCode
+	}
+	name := "Demo"
+	appName := compDomain.DefaultAppName
+	wsLabel := compDomain.DefaultWorkSiteLabel
+	lang := "en"
+	_, err = companyService.UpdateSettings(ctx, c.ID, compSvc.UpdateSettingsInput{
+		Name:          &name,
+		AppName:       &appName,
+		WorkSiteLabel: &wsLabel,
+		DefaultLanguage: &lang,
 	})
-	_, _ = geofenceService.CreateZone(scopedCtx, gfDomain.GeofenceZone{
-		WorkSiteID:        siteHQ.ID,
-		Name:              "Olaya HQ Perimeter",
-		Shape:             gfDomain.ShapeCircle,
-		CenterLat:         24.7136,
-		CenterLng:         46.6753,
-		RadiusMeters:      300,
-		OutsidePolicy:     gfDomain.OutsideRequireReasonAndApproval,
-		MaxAccuracyMeters: 150,
-	})
-	dayShift, _ := schedulingService.CreateShift(scopedCtx, schDomain.ShiftTemplate{
-		Name:                 "Standard Office Day (08:30 - 17:00)",
-		Type:                 schDomain.ShiftFixed,
-		StartLocal:           "08:30",
-		EndLocal:             "17:00",
-		RequiredDailyMinutes: 480,
-		BreakMinutes:         30,
-		GraceLateMinutes:     10,
-	})
-	mgrUser, _ := authService.RegisterUser(scopedCtx, defComp.ID, "MGR-001", "Faisal Al-Harbi", "faisal.mgr@desert.sa", "Manager@123", security.RoleManager, false)
-	empUser, _ := authService.RegisterUser(scopedCtx, defComp.ID, "EMP-001", "Sara Al-Otaibi", "sara@desert.sa", "Employee@123", security.RoleEmployee, false)
-	_, _ = employeeService.Create(scopedCtx, empSvc.CreateInput{
-		UserID:          mgrUser.ID,
-		EmployeeCode:    "MGR-001",
-		FullName:        "Faisal Al-Harbi",
-		Email:           "faisal.mgr@desert.sa",
-		Role:            security.RoleManager,
-		Department:      "Operations",
-		WorkSiteID:      siteHQ.ID,
-		ShiftID:         dayShift.ID,
-		NationalID:      "1044556677",
-		Mobile:          "+966501112233",
-		ConsentAccepted: true,
-		ConsentVersion:  "v1.0",
-	})
-	_, _ = employeeService.Create(scopedCtx, empSvc.CreateInput{
-		UserID:          empUser.ID,
-		EmployeeCode:    "EMP-001",
-		FullName:        "Sara Al-Otaibi",
-		Email:           "sara@desert.sa",
-		Role:            security.RoleEmployee,
-		Department:      "Operations",
-		WorkSiteID:      siteHQ.ID,
-		ManagerID:       mgrUser.ID,
-		ShiftID:         dayShift.ID,
-		NationalID:      "1088990011",
-		Mobile:          "+966504445566",
-		ConsentAccepted: true,
-		ConsentVersion:  "v1.0",
-	})
+	return err
 }
 
 func spaHandler(staticDir string) http.HandlerFunc {

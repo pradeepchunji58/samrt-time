@@ -1,8 +1,33 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { FieldCipher, hashPassword, uuidv7 } from './crypto.ts';
+import { BASELINE_SCHEMA_VERSION, defaultFeatureFlagsMap } from './version.ts';
 
-export type Role = 'SuperAdmin' | 'CompanyAdmin' | 'HR' | 'Manager' | 'Employee';
+export type Role =
+  | 'SuperAdmin'
+  | 'CompanyAdmin'
+  | 'ProjectAdmin'
+  | 'ProjectManager'
+  | 'HR'
+  | 'Manager'
+  | 'Employee';
+export type ThemePreference = 'light' | 'dark' | 'system';
+
+export const DEFAULT_APP_NAME = 'Workspace';
+export const DEFAULT_WORK_SITE_LABEL = 'Project';
+export const DEMO_COMPANY_CODE = 'DEMO';
+export const COMPANY_CODE_RE = /^[A-Z]{4,5}$/;
+
+export function normalizeCompanyCode(raw: string): string {
+  return (raw || '').trim().toUpperCase();
+}
+
+export function isValidCompanyCode(raw: string, allowSeededCode?: string): boolean {
+  const norm = normalizeCompanyCode(raw);
+  if (!norm) return false;
+  if (allowSeededCode && norm === allowSeededCode.trim().toUpperCase()) return true;
+  return COMPANY_CODE_RE.test(norm);
+}
 
 export interface ShiftConfig {
   startLocal: string;
@@ -47,11 +72,53 @@ export interface OnboardingConfig {
   customFieldDefinitions: Array<{ key: string; label: string; required: boolean }>;
 }
 
+export interface PhotoSettings {
+  chinCropRatio: number;
+  chinCropRationale: string;
+  maxUploadBytes: number;
+  outputWidth: number;
+  outputHeight: number;
+  requireHrApproval: boolean;
+  consentLine: string;
+}
+
+export interface AttendanceWorkflowConfig {
+  approvalStages: 1 | 2;
+  fieldActivityApprover: 'ProjectManager' | 'ProjectAdmin' | 'HR';
+}
+
+export function defaultPhotoSettings(): PhotoSettings {
+  return {
+    chinCropRatio: 0.7,
+    chinCropRationale:
+      'Derived from ~15 cm of upper-chest clearance below the chin divided by ~21.5 cm average adult head height (15 / 21.5 = 0.70), framing head, neck, shoulders, and upper chest at 4:5 (600x750 px).',
+    maxUploadBytes: 2 * 1024 * 1024,
+    outputWidth: 600,
+    outputHeight: 750,
+    requireHrApproval: false,
+    consentLine:
+      'Your photo is used only for employee profiles, attendance cards, and team directories — never for facial recognition.',
+  };
+}
+
+export function defaultAttendanceWorkflow(): AttendanceWorkflowConfig {
+  return {
+    approvalStages: 2,
+    fieldActivityApprover: 'ProjectManager',
+  };
+}
+
 export interface Company {
   id: string;
   name: string;
   nameAr?: string;
   slug: string;
+  code?: string;
+  appName?: string;
+  workSiteLabel?: string;
+  isDemo?: boolean;
+  dedicatedDbConfigured?: boolean;
+  dedicatedDbConfigRef?: string;
   registrationNumber?: string;
   address?: string;
   contactEmail?: string;
@@ -71,28 +138,108 @@ export interface Company {
   signInPolicy: SignInPolicy;
   emailSettings: EmailSettings;
   onboardingConfig?: OnboardingConfig;
+  photoSettings?: PhotoSettings;
+  attendanceWorkflow?: AttendanceWorkflowConfig;
+  featureFlags?: Record<string, boolean>;
   createdAtUtc: string;
   updatedAtUtc: string;
 }
 
+export type SchemaMigrationStatus = 'pending' | 'running' | 'completed' | 'failed' | 'rolled_back';
+
+export interface SchemaMigrationRecord {
+  id: string;
+  version: string;
+  name: string;
+  checksum: string;
+  status: SchemaMigrationStatus;
+  startedAtUtc: string;
+  finishedAtUtc?: string;
+  durationMs?: number;
+  executedBy: string;
+  log: string[];
+  cursorState?: string;
+  processedCount?: number;
+  totalCount?: number;
+}
+
+export interface SchemaLockRecord {
+  lockId: string;
+  ownerId: string;
+  acquiredAtUtc: string;
+  expiresAtUtc: string;
+}
+
+export interface SystemSchemaState {
+  id: string;
+  schemaVersion: string;
+  codeVersionAtUpdate: string;
+  lastUpdateAtUtc: string;
+  maintenanceMode: boolean;
+  maintenanceReason?: string;
+  activeReleaseId?: string;
+}
+
+export interface SystemUpdateHistoryRecord {
+  id: string;
+  type: 'update' | 'rollback' | 'restore' | 'baseline' | 'feature_rollout';
+  fromVersion: string;
+  toVersion: string;
+  status: 'started' | 'completed' | 'failed' | 'rolled_back';
+  executedBy: string;
+  startedAtUtc: string;
+  finishedAtUtc?: string;
+  durationMs?: number;
+  preUpdateBackupId?: string;
+  dryRunAffectedCount?: number;
+  logs: string[];
+  notes?: string;
+}
+
+export type ExportedCollectionMap = Record<string, Record<string, unknown>[]>;
+
 export function withCompanyLogoUrl(c: Company): Company {
+  const defaultPhotos = defaultPhotoSettings();
+  const defaultWorkflow = defaultAttendanceWorkflow();
+  const base: Company = {
+    ...c,
+    appName: c.appName || DEFAULT_APP_NAME,
+    workSiteLabel: c.workSiteLabel || DEFAULT_WORK_SITE_LABEL,
+    isDemo: Boolean(c.isDemo),
+    dedicatedDbConfigured: Boolean(c.dedicatedDbConfigured),
+    photoSettings: {
+      ...defaultPhotos,
+      ...(c.photoSettings ?? {}),
+    },
+    attendanceWorkflow: {
+      ...defaultWorkflow,
+      ...(c.attendanceWorkflow ?? {}),
+    },
+    featureFlags: defaultFeatureFlagsMap(c.featureFlags),
+  };
   if (c.logoFileId) {
     const version = c.logoVersion || 1;
     return {
-      ...c,
+      ...base,
       logoUrl: `/api/v1/companies/${encodeURIComponent(c.id)}/logo?v=${version}`,
     };
   }
   if (c.logoDataUrl) {
     return {
-      ...c,
+      ...base,
       logoUrl: c.logoDataUrl,
     };
   }
   return {
-    ...c,
+    ...base,
     logoUrl: undefined,
   };
+}
+
+export function sanitizeCompanyForClient(c: Company): Company {
+  const enriched = withCompanyLogoUrl(c);
+  const { dedicatedDbConfigRef: _omitted, ...safe } = enriched;
+  return safe;
 }
 
 export interface User {
@@ -103,8 +250,11 @@ export interface User {
   fullName: string;
   passwordHash: string;
   role: Role;
+  assignedProjectIds?: string[];
   active: boolean;
   mustChangePassword?: boolean;
+  themePreference?: ThemePreference;
+  languagePreference?: 'en' | 'ar';
   createdAtUtc: string;
 }
 
@@ -132,6 +282,8 @@ export interface WorkSite {
   longitude: number;
   radiusMeters: number;
   verificationMode: 'geofence' | 'remote_reason' | 'supervisor_approval';
+  webPunchPolicy?: 'allow' | 'allow_network_only' | 'require_mobile_app';
+  allowedNetworkCidrs?: string[];
   defaultShiftId?: string;
   shiftStartLocal: string;
   shiftEndLocal: string;
@@ -145,6 +297,8 @@ export interface WorkSite {
   updatedAtUtc?: string;
 }
 
+export type EmployeePhotoStatus = 'none' | 'approved' | 'pending_hr' | 'needs_review' | 'rejected';
+
 export interface EmployeeRecord {
   id: string;
   companyId: string;
@@ -154,7 +308,19 @@ export interface EmployeeRecord {
   fullNameAr?: string;
   email: string;
   role: Role;
+  assignedProjectIds?: string[];
   department: string;
+  jobTitle?: string;
+  photoFileId?: string;
+  originalPhotoFileId?: string;
+  processedPhotoFileId?: string;
+  pendingPhotoFileId?: string;
+  photoStatus?: EmployeePhotoStatus;
+  photoReviewComment?: string;
+  photoConsentAcceptedAtUtc?: string;
+  photoUpdatedAtUtc?: string;
+  photoChinCropRatio?: number;
+  photoProcessorName?: string;
   workSiteId: string;
   managerId?: string;
   joiningDate?: string;
@@ -206,6 +372,9 @@ export interface WizardDraftPayload {
   company: {
     name: string;
     slug: string;
+    code?: string;
+    appName?: string;
+    workSiteLabel?: string;
     logoDataUrl?: string;
     defaultTimezone: string;
     defaultLanguage: 'en' | 'ar';
@@ -256,7 +425,16 @@ export function defaultOnboardingConfig(): OnboardingConfig {
 
 export function defaultCompanyPolicies(): Pick<
   Company,
-  'defaultLanguage' | 'departments' | 'defaultShift' | 'signInPolicy' | 'emailSettings' | 'onboardingConfig' | 'locationRetentionDays'
+  | 'defaultLanguage'
+  | 'departments'
+  | 'defaultShift'
+  | 'signInPolicy'
+  | 'emailSettings'
+  | 'onboardingConfig'
+  | 'locationRetentionDays'
+  | 'photoSettings'
+  | 'attendanceWorkflow'
+  | 'featureFlags'
 > {
   return {
     defaultLanguage: 'en',
@@ -283,6 +461,9 @@ export function defaultCompanyPolicies(): Pick<
     },
     onboardingConfig: defaultOnboardingConfig(),
     locationRetentionDays: 30,
+    photoSettings: defaultPhotoSettings(),
+    attendanceWorkflow: defaultAttendanceWorkflow(),
+    featureFlags: defaultFeatureFlagsMap(),
   };
 }
 
@@ -317,6 +498,18 @@ export interface AttendanceRecord {
   checkedZoneSnapshot?: CheckedZoneSnapshot | null;
   remoteNote: string;
   workedMinutes: number;
+  source?: 'web' | 'mobile' | 'manual' | 'biometric' | 'kiosk' | 'qr';
+  fieldActivityId?: string;
+  fieldActivityCategory?: 'Field visit' | 'Government office' | 'Client site' | 'Other';
+  fieldActivityStatus?: 'pending' | 'approved' | 'rejected';
+  checkInLatitude?: number;
+  checkInLongitude?: number;
+  checkInAccuracyMeters?: number;
+  checkOutLatitude?: number;
+  checkOutLongitude?: number;
+  checkOutAccuracyMeters?: number;
+  checkOutDistanceMeters?: number | null;
+  checkOutInsideZone?: boolean;
   reviewedBy?: string;
   reviewedAtUtc?: string;
 }
@@ -367,8 +560,11 @@ export interface DataStore {
   getUserById(userId: string): Promise<User | null>;
   findUserByEmail(email: string): Promise<User | null>;
   findUserByEmployeeCode(employeeCode: string): Promise<User | null>;
+  findUserByCompanyIdentifier(companyId: string, identifier: string): Promise<User | null>;
   createUser(user: User): Promise<void>;
   updateUserPassword(userId: string, passwordHash: string, mustChangePassword: boolean): Promise<void>;
+  updateUserThemePreference(userId: string, theme: ThemePreference): Promise<void>;
+  updateUserLanguagePreference(userId: string, lang: 'en' | 'ar'): Promise<void>;
 
   saveRefreshToken(token: RefreshTokenRecord): Promise<void>;
   findRefreshTokenByHash(tokenHash: string): Promise<RefreshTokenRecord | null>;
@@ -378,6 +574,7 @@ export interface DataStore {
   listCompanies(): Promise<Company[]>;
   getCompanyById(companyId: string): Promise<Company | null>;
   findCompanyBySlug(slug: string): Promise<Company | null>;
+  findCompanyByCode(code: string): Promise<Company | null>;
   createCompany(company: Company): Promise<void>;
   updateCompany(company: Company): Promise<void>;
 
@@ -390,6 +587,29 @@ export interface DataStore {
   listEmployees(companyId: string, query: string, searchHash: string): Promise<EmployeeRecord[]>;
   hasDuplicateEmployee(companyId: string, nationalIdHash: string, email: string): Promise<boolean>;
   createEmployee(emp: EmployeeRecord): Promise<void>;
+  updateEmployeeProfile(
+    companyId: string,
+    employeeId: string,
+    patch: {
+      fullName?: string;
+      fullNameAr?: string;
+      jobTitle?: string;
+      photoFileId?: string;
+      originalPhotoFileId?: string;
+      processedPhotoFileId?: string;
+      pendingPhotoFileId?: string;
+      photoStatus?: EmployeePhotoStatus;
+      photoReviewComment?: string;
+      photoConsentAcceptedAtUtc?: string;
+      photoUpdatedAtUtc?: string;
+      photoChinCropRatio?: number;
+      photoProcessorName?: string;
+      department?: string;
+      workSiteId?: string;
+      role?: Role;
+      assignedProjectIds?: string[];
+    },
+  ): Promise<EmployeeRecord | null>;
 
   listAttendance(companyId: string, employeeIdFilter?: string): Promise<AttendanceRecord[]>;
   findOpenAttendance(companyId: string, employeeId: string): Promise<AttendanceRecord | null>;
@@ -405,6 +625,23 @@ export interface DataStore {
 
   getWizardDraft(key: string): Promise<WizardDraftPayload | null>;
   saveWizardDraft(key: string, payload: WizardDraftPayload): Promise<void>;
+
+  listSchemaMigrations(): Promise<SchemaMigrationRecord[]>;
+  upsertSchemaMigration(rec: SchemaMigrationRecord): Promise<void>;
+  acquireMigrationLock(lockId: string, ownerId: string, ttlMs: number): Promise<boolean>;
+  releaseMigrationLock(lockId: string, ownerId: string): Promise<void>;
+  getSystemSchemaState(): Promise<SystemSchemaState | null>;
+  saveSystemSchemaState(state: SystemSchemaState): Promise<void>;
+  listSystemUpdateHistory(): Promise<SystemUpdateHistoryRecord[]>;
+  appendSystemUpdateHistory(rec: SystemUpdateHistoryRecord): Promise<void>;
+  countCollections(): Promise<Record<string, number>>;
+  exportAllCollections(companyIdFilter?: string): Promise<ExportedCollectionMap>;
+  importCollectionRecords(
+    collectionName: string,
+    records: Record<string, unknown>[],
+    opts?: { mode?: 'replace' | 'merge'; companyIdFilter?: string },
+  ): Promise<number>;
+  clearCollections(opts?: { companyIdFilter?: string }): Promise<void>;
 }
 
 export interface ModuleDescriptor {
@@ -501,6 +738,8 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
       { code: 'attendance:read', description: 'View attendance punches and daily timeline' },
       { code: 'attendance:checkin', description: 'Check in, break, and check out' },
       { code: 'attendance:review', description: 'Approve/reject punches, lock payroll months, and run auto-close' },
+      { code: 'attendance:approve_stage1', description: 'Stage 1 project daily attendance approval and bulk verification' },
+      { code: 'attendance:approve_stage2', description: 'Stage 2 project manager period approval, return, and field activity decisions' },
     ],
     menuEntries: [
       { id: 'dashboard', labelEn: 'Overview', labelAr: 'نظرة عامة', path: '/', permission: 'attendance:read', order: 10 },
@@ -552,6 +791,17 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
       { id: 'hello', labelEn: 'Hello Sample', labelAr: 'وحدة مرحبا', path: '/hello', permission: 'hello:read', order: 95 },
     ],
   },
+  {
+    id: 'system',
+    name: 'System Updates, Migrations & Backups',
+    dependencies: [],
+    permissions: [
+      { code: 'system:updates', description: 'Manage platform versions, migrations, encrypted backups, and updates (SuperAdmin only)' },
+    ],
+    menuEntries: [
+      { id: 'system-updates', labelEn: 'System Updates', labelAr: 'تحديثات النظام', path: '/system/updates', permission: 'system:updates', order: 99 },
+    ],
+  },
 ];
 
 export function collectAllPermissions(modules: ModuleDescriptor[] = REGISTERED_MODULES): { code: string; moduleId: string; description: string }[] {
@@ -574,9 +824,50 @@ export function rolePermissions(role: Role): string[] {
     case 'SuperAdmin':
       return ['*'];
     case 'CompanyAdmin':
-      return allCodes;
+      return allCodes.filter((c) => c !== 'system:updates');
+    case 'ProjectAdmin':
+      return [
+        'companies:read',
+        'auth:session',
+        'invitations:read',
+        'worksites:read',
+        'worksites:write',
+        'employees:read',
+        'scheduling:read',
+        'scheduling:write',
+        'attendance:read',
+        'attendance:checkin',
+        'attendance:review',
+        'attendance:approve_stage1',
+        'geofence:read',
+        'geofence:write',
+        'monitoring:read',
+        'monitoring:heartbeat',
+        'audit:read',
+        'hello:read',
+        'hello:write',
+      ];
+    case 'ProjectManager':
+      return [
+        'companies:read',
+        'auth:session',
+        'worksites:read',
+        'employees:read',
+        'scheduling:read',
+        'scheduling:write',
+        'attendance:read',
+        'attendance:checkin',
+        'attendance:review',
+        'attendance:approve_stage2',
+        'geofence:read',
+        'monitoring:read',
+        'monitoring:heartbeat',
+        'audit:read',
+        'hello:read',
+        'hello:write',
+      ];
     case 'HR':
-      return allCodes.filter((c) => c !== 'companies:settings');
+      return allCodes.filter((c) => c !== 'companies:settings' && c !== 'system:updates');
     case 'Manager':
       return [
         'companies:read',
@@ -588,6 +879,7 @@ export function rolePermissions(role: Role): string[] {
         'attendance:read',
         'attendance:checkin',
         'attendance:review',
+        'attendance:approve_stage2',
         'geofence:read',
         'monitoring:read',
         'monitoring:heartbeat',
@@ -622,6 +914,8 @@ const REDACTED_AUDIT_KEYS = new Set([
   'nationalidencrypted',
   'mobile',
   'mobileencrypted',
+  'dedicateddbconfigref',
+  'encrypteduriref',
   'latitude',
   'longitude',
   'lat',
@@ -681,6 +975,10 @@ export class MemoryStore implements DataStore {
   auditLogs: AuditEntry[] = [];
   helloGreetings: HelloGreeting[] = [];
   wizardDrafts = new Map<string, WizardDraftPayload>();
+  schemaMigrations = new Map<string, SchemaMigrationRecord>();
+  schemaLocks = new Map<string, SchemaLockRecord>();
+  systemSchemaState: SystemSchemaState | null = null;
+  systemUpdateHistory: SystemUpdateHistoryRecord[] = [];
 
   constructor(companyStorageFilePath?: string) {
     this.companyStorageFilePath = companyStorageFilePath;
@@ -788,11 +1086,25 @@ export class MemoryStore implements DataStore {
     return null;
   }
 
+  async findUserByCompanyIdentifier(companyId: string, identifier: string): Promise<User | null> {
+    const cid = assertCompanyId(companyId);
+    const cleanLower = identifier.trim().toLowerCase();
+    const cleanUpper = identifier.trim().toUpperCase();
+    if (!cleanLower) return null;
+    for (const u of this.users.values()) {
+      if (u.companyId !== cid) continue;
+      if (u.email.toLowerCase() === cleanLower) return u;
+      if (u.employeeCode && u.employeeCode.toUpperCase() === cleanUpper) return u;
+    }
+    return null;
+  }
+
   async createUser(user: User): Promise<void> {
     this.users.set(user.id, {
       ...user,
       email: user.email.trim().toLowerCase(),
       employeeCode: user.employeeCode?.trim().toUpperCase(),
+      themePreference: user.themePreference ?? 'system',
     });
   }
 
@@ -801,6 +1113,20 @@ export class MemoryStore implements DataStore {
     if (existing) {
       existing.passwordHash = passwordHash;
       existing.mustChangePassword = mustChangePassword;
+    }
+  }
+
+  async updateUserThemePreference(userId: string, theme: ThemePreference): Promise<void> {
+    const existing = this.users.get(userId);
+    if (existing) {
+      existing.themePreference = theme;
+    }
+  }
+
+  async updateUserLanguagePreference(userId: string, lang: 'en' | 'ar'): Promise<void> {
+    const existing = this.users.get(userId);
+    if (existing) {
+      existing.languagePreference = lang;
     }
   }
 
@@ -848,13 +1174,38 @@ export class MemoryStore implements DataStore {
     return null;
   }
 
+  async findCompanyByCode(code: string): Promise<Company | null> {
+    const clean = normalizeCompanyCode(code);
+    if (!clean) return null;
+    for (const c of this.companies.values()) {
+      if (c.code && c.code.toUpperCase() === clean) return withCompanyLogoUrl(c);
+    }
+    return null;
+  }
+
+  private assertUniqueCompanyCode(company: Company): Company {
+    if (!company.code) return company;
+    const norm = normalizeCompanyCode(company.code);
+    if (norm === DEMO_COMPANY_CODE && !company.isDemo) {
+      throw new Error('Company code DEMO is reserved for the demo company');
+    }
+    for (const existing of this.companies.values()) {
+      if (existing.id !== company.id && existing.code && existing.code.toUpperCase() === norm) {
+        throw new Error(`Company code ${norm} is already assigned`);
+      }
+    }
+    return { ...company, code: norm };
+  }
+
   async createCompany(company: Company): Promise<void> {
-    this.companies.set(company.id, withCompanyLogoUrl(company));
+    const validated = this.assertUniqueCompanyCode(company);
+    this.companies.set(validated.id, withCompanyLogoUrl(validated));
     this.persistCompaniesToDisk();
   }
 
   async updateCompany(company: Company): Promise<void> {
-    this.companies.set(company.id, withCompanyLogoUrl(company));
+    const validated = this.assertUniqueCompanyCode(company);
+    this.companies.set(validated.id, withCompanyLogoUrl(validated));
     this.persistCompaniesToDisk();
   }
 
@@ -923,6 +1274,64 @@ export class MemoryStore implements DataStore {
   async createEmployee(emp: EmployeeRecord): Promise<void> {
     assertCompanyId(emp.companyId);
     this.employees.set(emp.id, emp);
+  }
+
+  async updateEmployeeProfile(
+    companyId: string,
+    employeeId: string,
+    patch: {
+      fullName?: string;
+      fullNameAr?: string;
+      jobTitle?: string;
+      photoFileId?: string;
+      originalPhotoFileId?: string;
+      processedPhotoFileId?: string;
+      pendingPhotoFileId?: string;
+      photoStatus?: EmployeePhotoStatus;
+      photoReviewComment?: string;
+      photoConsentAcceptedAtUtc?: string;
+      photoUpdatedAtUtc?: string;
+      photoChinCropRatio?: number;
+      photoProcessorName?: string;
+      department?: string;
+      workSiteId?: string;
+      role?: Role;
+      assignedProjectIds?: string[];
+    },
+  ): Promise<EmployeeRecord | null> {
+    const cid = assertCompanyId(companyId);
+    const existing = this.employees.get(employeeId);
+    if (!existing || existing.companyId !== cid) return null;
+    const updated: EmployeeRecord = {
+      ...existing,
+      ...(patch.fullName !== undefined ? { fullName: patch.fullName } : {}),
+      ...(patch.fullNameAr !== undefined ? { fullNameAr: patch.fullNameAr } : {}),
+      ...(patch.jobTitle !== undefined ? { jobTitle: patch.jobTitle } : {}),
+      ...(patch.photoFileId !== undefined ? { photoFileId: patch.photoFileId } : {}),
+      ...(patch.originalPhotoFileId !== undefined ? { originalPhotoFileId: patch.originalPhotoFileId } : {}),
+      ...(patch.processedPhotoFileId !== undefined ? { processedPhotoFileId: patch.processedPhotoFileId } : {}),
+      ...(patch.pendingPhotoFileId !== undefined ? { pendingPhotoFileId: patch.pendingPhotoFileId } : {}),
+      ...(patch.photoStatus !== undefined ? { photoStatus: patch.photoStatus } : {}),
+      ...(patch.photoReviewComment !== undefined ? { photoReviewComment: patch.photoReviewComment } : {}),
+      ...(patch.photoConsentAcceptedAtUtc !== undefined
+        ? { photoConsentAcceptedAtUtc: patch.photoConsentAcceptedAtUtc }
+        : {}),
+      ...(patch.photoUpdatedAtUtc !== undefined ? { photoUpdatedAtUtc: patch.photoUpdatedAtUtc } : {}),
+      ...(patch.photoChinCropRatio !== undefined ? { photoChinCropRatio: patch.photoChinCropRatio } : {}),
+      ...(patch.photoProcessorName !== undefined ? { photoProcessorName: patch.photoProcessorName } : {}),
+      ...(patch.department !== undefined ? { department: patch.department } : {}),
+      ...(patch.workSiteId !== undefined ? { workSiteId: patch.workSiteId } : {}),
+      ...(patch.role !== undefined ? { role: patch.role } : {}),
+      ...(patch.assignedProjectIds !== undefined ? { assignedProjectIds: [...patch.assignedProjectIds] } : {}),
+    };
+    this.employees.set(employeeId, updated);
+    const user = this.users.get(existing.userId);
+    if (user) {
+      if (patch.fullName) user.fullName = patch.fullName;
+      if (patch.role) user.role = patch.role;
+      if (patch.assignedProjectIds !== undefined) user.assignedProjectIds = [...patch.assignedProjectIds];
+    }
+    return updated;
   }
 
   async listAttendance(companyId: string, employeeIdFilter?: string): Promise<AttendanceRecord[]> {
@@ -1005,6 +1414,289 @@ export class MemoryStore implements DataStore {
   async saveWizardDraft(key: string, payload: WizardDraftPayload): Promise<void> {
     this.wizardDrafts.set(key, payload);
   }
+
+  async listSchemaMigrations(): Promise<SchemaMigrationRecord[]> {
+    return Array.from(this.schemaMigrations.values()).sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  async upsertSchemaMigration(rec: SchemaMigrationRecord): Promise<void> {
+    this.schemaMigrations.set(rec.id, {
+      ...rec,
+      log: [...rec.log],
+    });
+  }
+
+  async acquireMigrationLock(lockId: string, ownerId: string, ttlMs: number): Promise<boolean> {
+    const now = Date.now();
+    const existing = this.schemaLocks.get(lockId);
+    if (existing) {
+      const expiresMs = Date.parse(existing.expiresAtUtc);
+      if (existing.ownerId !== ownerId && Number.isFinite(expiresMs) && expiresMs > now) {
+        return false;
+      }
+    }
+    this.schemaLocks.set(lockId, {
+      lockId,
+      ownerId,
+      acquiredAtUtc: new Date(now).toISOString(),
+      expiresAtUtc: new Date(now + Math.max(1000, ttlMs)).toISOString(),
+    });
+    return true;
+  }
+
+  async releaseMigrationLock(lockId: string, ownerId: string): Promise<void> {
+    const existing = this.schemaLocks.get(lockId);
+    if (existing && existing.ownerId === ownerId) {
+      this.schemaLocks.delete(lockId);
+    }
+  }
+
+  async getSystemSchemaState(): Promise<SystemSchemaState | null> {
+    return this.systemSchemaState ? { ...this.systemSchemaState } : null;
+  }
+
+  async saveSystemSchemaState(state: SystemSchemaState): Promise<void> {
+    this.systemSchemaState = { ...state, schemaVersion: state.schemaVersion || BASELINE_SCHEMA_VERSION };
+  }
+
+  async listSystemUpdateHistory(): Promise<SystemUpdateHistoryRecord[]> {
+    return this.systemUpdateHistory.map((r) => ({ ...r, logs: [...r.logs] }));
+  }
+
+  async appendSystemUpdateHistory(rec: SystemUpdateHistoryRecord): Promise<void> {
+    this.systemUpdateHistory.unshift({ ...rec, logs: [...rec.logs] });
+  }
+
+  async countCollections(): Promise<Record<string, number>> {
+    return {
+      companies: this.companies.size,
+      users: this.users.size,
+      refresh_tokens: this.refreshTokens.size,
+      worksites: this.worksites.size,
+      employees: this.employees.size,
+      attendance: this.attendance.length,
+      audit_logs: this.auditLogs.length,
+      hello_greetings: this.helloGreetings.length,
+      schema_migrations: this.schemaMigrations.size,
+      update_history: this.systemUpdateHistory.length,
+    };
+  }
+
+  async exportAllCollections(companyIdFilter?: string): Promise<ExportedCollectionMap> {
+    const matchCompany = (cid?: string) => !companyIdFilter || cid === companyIdFilter;
+    return {
+      companies: Array.from(this.companies.values())
+        .filter((c) => !companyIdFilter || c.id === companyIdFilter)
+        .map((c) => ({ ...c })),
+      users: Array.from(this.users.values())
+        .filter((u) => matchCompany(u.companyId))
+        .map((u) => ({ ...u })),
+      worksites: Array.from(this.worksites.values())
+        .filter((w) => matchCompany(w.companyId))
+        .map((w) => ({ ...w })),
+      employees: Array.from(this.employees.values())
+        .filter((e) => matchCompany(e.companyId))
+        .map((e) => ({ ...e })),
+      attendance: this.attendance
+        .filter((a) => matchCompany(a.companyId))
+        .map((a) => ({ ...a })),
+      audit_logs: this.auditLogs
+        .filter((a) => matchCompany(a.companyId))
+        .map((a) => ({ ...a })),
+      hello_greetings: this.helloGreetings
+        .filter((h) => matchCompany(h.companyId))
+        .map((h) => ({ ...h })),
+      schema_migrations: companyIdFilter ? [] : Array.from(this.schemaMigrations.values()).map((m) => ({ ...m })),
+      schema_state: companyIdFilter ? [] : this.systemSchemaState ? [{ ...this.systemSchemaState }] : [],
+      update_history: companyIdFilter ? [] : this.systemUpdateHistory.map((h) => ({ ...h })),
+    };
+  }
+
+  async clearCollections(opts?: { companyIdFilter?: string }): Promise<void> {
+    const cid = opts?.companyIdFilter;
+    if (!cid) {
+      this.companies.clear();
+      this.users.clear();
+      this.refreshTokens.clear();
+      this.worksites.clear();
+      this.employees.clear();
+      this.attendance = [];
+      this.auditLogs = [];
+      this.helloGreetings = [];
+      return;
+    }
+    this.companies.delete(cid);
+    for (const [k, v] of this.users.entries()) {
+      if (v.companyId === cid) this.users.delete(k);
+    }
+    for (const [k, v] of this.refreshTokens.entries()) {
+      if (v.companyId === cid) this.refreshTokens.delete(k);
+    }
+    for (const [k, v] of this.worksites.entries()) {
+      if (v.companyId === cid) this.worksites.delete(k);
+    }
+    for (const [k, v] of this.employees.entries()) {
+      if (v.companyId === cid) this.employees.delete(k);
+    }
+    this.attendance = this.attendance.filter((a) => a.companyId !== cid);
+    this.auditLogs = this.auditLogs.filter((a) => a.companyId !== cid);
+    this.helloGreetings = this.helloGreetings.filter((h) => h.companyId !== cid);
+  }
+
+  async importCollectionRecords(
+    collectionName: string,
+    records: Record<string, unknown>[],
+    opts?: { mode?: 'replace' | 'merge'; companyIdFilter?: string },
+  ): Promise<number> {
+    const cid = opts?.companyIdFilter;
+    const filtered = cid
+      ? records.filter((r) => (collectionName === 'companies' ? r.id === cid : r.companyId === cid))
+      : records;
+    let imported = 0;
+
+    switch (collectionName) {
+      case 'companies': {
+        if (opts?.mode === 'replace') {
+          if (cid) this.companies.delete(cid);
+          else this.companies.clear();
+        }
+        for (const row of filtered) {
+          const comp = withCompanyLogoUrl(row as unknown as Company);
+          if (comp.id) {
+            this.companies.set(comp.id, comp);
+            imported++;
+          }
+        }
+        this.persistCompaniesToDisk();
+        break;
+      }
+      case 'users': {
+        if (opts?.mode === 'replace') {
+          for (const [k, v] of this.users.entries()) {
+            if (!cid || v.companyId === cid) this.users.delete(k);
+          }
+        }
+        for (const row of filtered) {
+          const u = row as unknown as User;
+          if (u.id) {
+            this.users.set(u.id, { ...u });
+            imported++;
+          }
+        }
+        break;
+      }
+      case 'worksites': {
+        if (opts?.mode === 'replace') {
+          for (const [k, v] of this.worksites.entries()) {
+            if (!cid || v.companyId === cid) this.worksites.delete(k);
+          }
+        }
+        for (const row of filtered) {
+          const w = row as unknown as WorkSite;
+          if (w.id) {
+            this.worksites.set(w.id, { ...w });
+            imported++;
+          }
+        }
+        this.persistWorkSitesToDisk();
+        break;
+      }
+      case 'employees': {
+        if (opts?.mode === 'replace') {
+          for (const [k, v] of this.employees.entries()) {
+            if (!cid || v.companyId === cid) this.employees.delete(k);
+          }
+        }
+        for (const row of filtered) {
+          const e = row as unknown as EmployeeRecord;
+          if (e.id) {
+            this.employees.set(e.id, { ...e });
+            imported++;
+          }
+        }
+        break;
+      }
+      case 'attendance': {
+        if (opts?.mode === 'replace') {
+          this.attendance = cid ? this.attendance.filter((a) => a.companyId !== cid) : [];
+        }
+        const byId = new Map(this.attendance.map((a) => [a.id, a]));
+        for (const row of filtered) {
+          const a = row as unknown as AttendanceRecord;
+          if (a.id) {
+            byId.set(a.id, { ...a });
+            imported++;
+          }
+        }
+        this.attendance = Array.from(byId.values());
+        break;
+      }
+      case 'audit_logs': {
+        if (opts?.mode === 'replace') {
+          this.auditLogs = cid ? this.auditLogs.filter((a) => a.companyId !== cid) : [];
+        }
+        const byId = new Map(this.auditLogs.map((a) => [a.id, a]));
+        for (const row of filtered) {
+          const a = row as unknown as AuditEntry;
+          if (a.id) {
+            byId.set(a.id, { ...a });
+            imported++;
+          }
+        }
+        this.auditLogs = Array.from(byId.values());
+        break;
+      }
+      case 'hello_greetings': {
+        if (opts?.mode === 'replace') {
+          this.helloGreetings = cid ? this.helloGreetings.filter((h) => h.companyId !== cid) : [];
+        }
+        const byId = new Map(this.helloGreetings.map((h) => [h.id, h]));
+        for (const row of filtered) {
+          const h = row as unknown as HelloGreeting;
+          if (h.id) {
+            byId.set(h.id, { ...h });
+            imported++;
+          }
+        }
+        this.helloGreetings = Array.from(byId.values());
+        break;
+      }
+      case 'schema_migrations': {
+        if (!cid) {
+          for (const row of filtered) {
+            const m = row as unknown as SchemaMigrationRecord;
+            if (m.id) {
+              this.schemaMigrations.set(m.id, { ...m, log: Array.isArray(m.log) ? [...m.log] : [] });
+              imported++;
+            }
+          }
+        }
+        break;
+      }
+      case 'schema_state': {
+        if (!cid && filtered.length > 0) {
+          this.systemSchemaState = { ...(filtered[0] as unknown as SystemSchemaState) };
+          imported = 1;
+        }
+        break;
+      }
+      case 'update_history': {
+        if (!cid) {
+          const byId = new Map(this.systemUpdateHistory.map((h) => [h.id, h]));
+          for (const row of filtered) {
+            const h = row as unknown as SystemUpdateHistoryRecord;
+            if (h.id) {
+              byId.set(h.id, { ...h, logs: Array.isArray(h.logs) ? [...h.logs] : [] });
+              imported++;
+            }
+          }
+          this.systemUpdateHistory = Array.from(byId.values());
+        }
+        break;
+      }
+    }
+    return imported;
+  }
 }
 
 export async function seedInitialCompaniesAndData(
@@ -1020,6 +1712,7 @@ export async function seedInitialCompaniesAndData(
   khuraisSiteId: string;
   jeddahSiteId: string;
   managerUserId: string;
+  projectAdminUserId: string;
   employeeUserId: string;
   secondCompanyId: string;
   yanbuSiteId: string;
@@ -1104,6 +1797,7 @@ export async function seedInitialCompaniesAndData(
       longitude: 39.1925,
       radiusMeters: 350,
       verificationMode: 'geofence',
+      webPunchPolicy: 'allow',
       shiftStartLocal: '08:30',
       shiftEndLocal: '17:00',
       active: true,
@@ -1112,202 +1806,279 @@ export async function seedInitialCompaniesAndData(
     });
   }
 
-  const empAdminId = uuidv7();
-  const emp1Id = uuidv7();
-  const emp2Id = uuidv7();
-  const emp3Id = uuidv7();
+  const existingDemoManager = await store.findUserByCompanyIdentifier(primaryCompanyId, 'MGR-001');
+  const managerUserId = existingDemoManager?.id ?? uuidv7();
+  if (!existingDemoManager) {
+    await store.createUser({
+      id: managerUserId,
+      companyId: primaryCompanyId,
+      email: 'faisal.mgr@demo.sa',
+      employeeCode: 'MGR-001',
+      fullName: 'Faisal Al-Harbi',
+      passwordHash: hashPassword('DemoMgr@123'),
+      role: 'Manager',
+      assignedProjectIds: [riyadhSiteId, khuraisSiteId],
+      active: true,
+      mustChangePassword: false,
+      themePreference: 'system',
+      createdAtUtc: nowIso,
+    });
+  }
 
-  const managerUserId = uuidv7();
-  const employeeUserId = uuidv7();
-  const otherEmployeeUserId = uuidv7();
+  const existingProjectAdmin = await store.findUserByCompanyIdentifier(primaryCompanyId, 'PJM-001');
+  const projectAdminUserId = existingProjectAdmin?.id ?? uuidv7();
+  if (!existingProjectAdmin) {
+    await store.createUser({
+      id: projectAdminUserId,
+      companyId: primaryCompanyId,
+      email: 'nadia.proj@demo.sa',
+      employeeCode: 'PJM-001',
+      fullName: 'Nadia Al-Dosari',
+      passwordHash: hashPassword('DemoProj@123'),
+      role: 'ProjectAdmin',
+      assignedProjectIds: [jeddahSiteId],
+      active: true,
+      mustChangePassword: false,
+      themePreference: 'system',
+      createdAtUtc: nowIso,
+    });
+  }
 
-  await store.createUser({
-    id: managerUserId,
-    companyId: primaryCompanyId,
-    email: 'noura.harbi@example.sa',
-    employeeCode: 'MGR-001',
-    fullName: 'Noura Al-Harbi',
-    passwordHash: hashPassword('Manager@1234'),
-    role: 'Manager',
-    active: true,
-    mustChangePassword: false,
-    createdAtUtc: nowIso,
-  });
+  const existingProjectManager = await store.findUserByCompanyIdentifier(primaryCompanyId, 'PMG-001');
+  const projectManagerUserId = existingProjectManager?.id ?? uuidv7();
+  if (!existingProjectManager) {
+    await store.createUser({
+      id: projectManagerUserId,
+      companyId: primaryCompanyId,
+      email: 'tarek.pm@demo.sa',
+      employeeCode: 'PMG-001',
+      fullName: 'Tarek Al-Otaibi',
+      passwordHash: hashPassword('DemoPm@123'),
+      role: 'ProjectManager',
+      assignedProjectIds: [riyadhSiteId, khuraisSiteId],
+      active: true,
+      mustChangePassword: false,
+      themePreference: 'system',
+      createdAtUtc: nowIso,
+    });
+  }
 
-  await store.createUser({
-    id: employeeUserId,
-    companyId: primaryCompanyId,
-    email: 'tariq.qahtani@example.sa',
-    employeeCode: 'EMP-001',
-    fullName: 'Tariq Al-Qahtani',
-    passwordHash: hashPassword('Employee@1234'),
-    role: 'Employee',
-    active: true,
-    mustChangePassword: false,
-    createdAtUtc: nowIso,
-  });
+  const existingDemoEmployee = await store.findUserByCompanyIdentifier(primaryCompanyId, 'EMP-001');
+  const employeeUserId = existingDemoEmployee?.id ?? uuidv7();
+  if (!existingDemoEmployee) {
+    await store.createUser({
+      id: employeeUserId,
+      companyId: primaryCompanyId,
+      email: 'sara@demo.sa',
+      employeeCode: 'EMP-001',
+      fullName: 'Sara Al-Qahtani',
+      passwordHash: hashPassword('DemoEmp@123'),
+      role: 'Employee',
+      active: true,
+      mustChangePassword: false,
+      themePreference: 'system',
+      createdAtUtc: nowIso,
+    });
+  }
 
-  await store.createUser({
-    id: otherEmployeeUserId,
-    companyId: primaryCompanyId,
-    email: 'salma.dosari@example.sa',
-    employeeCode: 'EMP-002',
-    fullName: 'Salma Al-Dosari',
-    passwordHash: hashPassword('Employee@1234'),
-    role: 'Employee',
-    active: true,
-    mustChangePassword: false,
-    createdAtUtc: nowIso,
-  });
+  const primaryEmployees = await store.listEmployees(primaryCompanyId, '', '');
+  const hasEmpUser = (uid: string) => primaryEmployees.some((e) => e.userId === uid);
 
-  await store.createEmployee({
-    id: empAdminId,
-    companyId: primaryCompanyId,
-    userId: adminUserId,
-    employeeCode: 'ADMIN',
-    fullName: adminName,
-    fullNameAr: 'مدير النظام',
-    email: adminEmail,
-    role: 'SuperAdmin',
-    department: 'Executive Operations',
-    workSiteId: riyadhSiteId,
-    nationalIdEncrypted: cipher.encrypt('1000000001'),
-    nationalIdHash: cipher.searchHash('1000000001'),
-    nationalIdMasked: cipher.maskTail('1000000001', 4),
-    mobileEncrypted: cipher.encrypt('+966500000001'),
-    mobileHash: cipher.searchHash('+966500000001'),
-    mobileMasked: cipher.maskTail('+966500000001', 4),
-    consentRecordedAtUtc: nowIso,
-    consentVersion: 'v1.0',
-    retentionUntilUtc: retentionIso,
-    active: true,
-    createdAtUtc: nowIso,
-  });
+  if (!hasEmpUser(adminUserId)) {
+    const adminUser = await store.getUserById(adminUserId);
+    await store.createEmployee({
+      id: uuidv7(),
+      companyId: primaryCompanyId,
+      userId: adminUserId,
+      employeeCode: adminUser?.employeeCode || 'ADMIN',
+      fullName: adminName,
+      fullNameAr: 'مدير النسخة التجريبية',
+      email: adminEmail,
+      role: adminUser?.role || 'CompanyAdmin',
+      department: 'Executive Operations',
+      workSiteId: riyadhSiteId,
+      nationalIdEncrypted: cipher.encrypt('1000000001'),
+      nationalIdHash: cipher.searchHash('1000000001'),
+      nationalIdMasked: cipher.maskTail('1000000001', 4),
+      mobileEncrypted: cipher.encrypt('+966500000001'),
+      mobileHash: cipher.searchHash('+966500000001'),
+      mobileMasked: cipher.maskTail('+966500000001', 4),
+      consentRecordedAtUtc: nowIso,
+      consentVersion: 'v1.0',
+      retentionUntilUtc: retentionIso,
+      active: true,
+      createdAtUtc: nowIso,
+    });
+  }
 
-  await store.createEmployee({
-    id: emp2Id,
-    companyId: primaryCompanyId,
-    userId: managerUserId,
-    employeeCode: 'MGR-001',
-    fullName: 'Noura Al-Harbi',
-    fullNameAr: 'نورة الحربي',
-    email: 'noura.harbi@example.sa',
-    role: 'Manager',
-    department: 'Field Maintenance',
-    workSiteId: riyadhSiteId,
-    nationalIdEncrypted: cipher.encrypt('1087342290'),
-    nationalIdHash: cipher.searchHash('1087342290'),
-    nationalIdMasked: cipher.maskTail('1087342290', 4),
-    mobileEncrypted: cipher.encrypt('+966558899112'),
-    mobileHash: cipher.searchHash('+966558899112'),
-    mobileMasked: cipher.maskTail('+966558899112', 4),
-    consentRecordedAtUtc: nowIso,
-    consentVersion: 'v1.0',
-    retentionUntilUtc: retentionIso,
-    active: true,
-    createdAtUtc: nowIso,
-  });
+  if (!hasEmpUser(managerUserId)) {
+    await store.createEmployee({
+      id: uuidv7(),
+      companyId: primaryCompanyId,
+      userId: managerUserId,
+      employeeCode: 'MGR-001',
+      fullName: 'Faisal Al-Harbi',
+      fullNameAr: 'فيصل الحربي',
+      email: 'faisal.mgr@demo.sa',
+      role: 'Manager',
+      assignedProjectIds: [riyadhSiteId, khuraisSiteId],
+      department: 'Field Maintenance',
+      workSiteId: riyadhSiteId,
+      nationalIdEncrypted: cipher.encrypt('1087342290'),
+      nationalIdHash: cipher.searchHash('1087342290'),
+      nationalIdMasked: cipher.maskTail('1087342290', 4),
+      mobileEncrypted: cipher.encrypt('+966558899112'),
+      mobileHash: cipher.searchHash('+966558899112'),
+      mobileMasked: cipher.maskTail('+966558899112', 4),
+      consentRecordedAtUtc: nowIso,
+      consentVersion: 'v1.0',
+      retentionUntilUtc: retentionIso,
+      active: true,
+      createdAtUtc: nowIso,
+    });
+  }
 
-  await store.createEmployee({
-    id: emp1Id,
-    companyId: primaryCompanyId,
-    userId: employeeUserId,
-    employeeCode: 'EMP-001',
-    fullName: 'Tariq Al-Qahtani',
-    fullNameAr: 'طارق القحطاني',
-    email: 'tariq.qahtani@example.sa',
-    role: 'Employee',
-    department: 'Field Maintenance',
-    workSiteId: khuraisSiteId,
-    managerId: managerUserId,
-    nationalIdEncrypted: cipher.encrypt('1048291042'),
-    nationalIdHash: cipher.searchHash('1048291042'),
-    nationalIdMasked: cipher.maskTail('1048291042', 4),
-    mobileEncrypted: cipher.encrypt('+966501234567'),
-    mobileHash: cipher.searchHash('+966501234567'),
-    mobileMasked: cipher.maskTail('+966501234567', 4),
-    consentRecordedAtUtc: nowIso,
-    consentVersion: 'v1.0',
-    retentionUntilUtc: retentionIso,
-    active: true,
-    createdAtUtc: nowIso,
-  });
+  if (!hasEmpUser(projectAdminUserId)) {
+    await store.createEmployee({
+      id: uuidv7(),
+      companyId: primaryCompanyId,
+      userId: projectAdminUserId,
+      employeeCode: 'PJM-001',
+      fullName: 'Nadia Al-Dosari',
+      fullNameAr: 'نادية الدوسري',
+      email: 'nadia.proj@demo.sa',
+      role: 'ProjectAdmin',
+      assignedProjectIds: [jeddahSiteId],
+      department: 'Operations',
+      workSiteId: jeddahSiteId,
+      managerId: adminUserId,
+      nationalIdEncrypted: cipher.encrypt('1066554433'),
+      nationalIdHash: cipher.searchHash('1066554433'),
+      nationalIdMasked: cipher.maskTail('1066554433', 4),
+      mobileEncrypted: cipher.encrypt('+966509988776'),
+      mobileHash: cipher.searchHash('+966509988776'),
+      mobileMasked: cipher.maskTail('+966509988776', 4),
+      consentRecordedAtUtc: nowIso,
+      consentVersion: 'v1.0',
+      retentionUntilUtc: retentionIso,
+      active: true,
+      createdAtUtc: nowIso,
+    });
+  }
 
-  await store.createEmployee({
-    id: emp3Id,
-    companyId: primaryCompanyId,
-    userId: otherEmployeeUserId,
-    employeeCode: 'EMP-002',
-    fullName: 'Salma Al-Dosari',
-    fullNameAr: 'سلمى الدوسري',
-    email: 'salma.dosari@example.sa',
-    role: 'Employee',
-    department: 'HR',
-    workSiteId: jeddahSiteId,
-    managerId: adminUserId,
-    nationalIdEncrypted: cipher.encrypt('1066554433'),
-    nationalIdHash: cipher.searchHash('1066554433'),
-    nationalIdMasked: cipher.maskTail('1066554433', 4),
-    mobileEncrypted: cipher.encrypt('+966509988776'),
-    mobileHash: cipher.searchHash('+966509988776'),
-    mobileMasked: cipher.maskTail('+966509988776', 4),
-    consentRecordedAtUtc: nowIso,
-    consentVersion: 'v1.0',
-    retentionUntilUtc: retentionIso,
-    active: true,
-    createdAtUtc: nowIso,
-  });
+  if (!hasEmpUser(projectManagerUserId)) {
+    await store.createEmployee({
+      id: uuidv7(),
+      companyId: primaryCompanyId,
+      userId: projectManagerUserId,
+      employeeCode: 'PMG-001',
+      fullName: 'Tarek Al-Otaibi',
+      fullNameAr: 'طارق العتيبي',
+      email: 'tarek.pm@demo.sa',
+      role: 'ProjectManager',
+      assignedProjectIds: [riyadhSiteId, khuraisSiteId],
+      department: 'Field Engineering',
+      workSiteId: riyadhSiteId,
+      managerId: adminUserId,
+      nationalIdEncrypted: cipher.encrypt('1055443322'),
+      nationalIdHash: cipher.searchHash('1055443322'),
+      nationalIdMasked: cipher.maskTail('1055443322', 4),
+      mobileEncrypted: cipher.encrypt('+966507766554'),
+      mobileHash: cipher.searchHash('+966507766554'),
+      mobileMasked: cipher.maskTail('+966507766554', 4),
+      consentRecordedAtUtc: nowIso,
+      consentVersion: 'v1.0',
+      retentionUntilUtc: retentionIso,
+      active: true,
+      createdAtUtc: nowIso,
+    });
+  }
 
-  const threeHoursAgo = new Date(now.getTime() - 3 * 3600_000).toISOString();
-  const twoHoursAgo = new Date(now.getTime() - 2 * 3600_000).toISOString();
+  if (!hasEmpUser(employeeUserId)) {
+    await store.createEmployee({
+      id: uuidv7(),
+      companyId: primaryCompanyId,
+      userId: employeeUserId,
+      employeeCode: 'EMP-001',
+      fullName: 'Sara Al-Qahtani',
+      fullNameAr: 'سارة القحطاني',
+      email: 'sara@demo.sa',
+      role: 'Employee',
+      department: 'Field Maintenance',
+      workSiteId: khuraisSiteId,
+      managerId: managerUserId,
+      nationalIdEncrypted: cipher.encrypt('1048291042'),
+      nationalIdHash: cipher.searchHash('1048291042'),
+      nationalIdMasked: cipher.maskTail('1048291042', 4),
+      mobileEncrypted: cipher.encrypt('+966501234567'),
+      mobileHash: cipher.searchHash('+966501234567'),
+      mobileMasked: cipher.maskTail('+966501234567', 4),
+      consentRecordedAtUtc: nowIso,
+      consentVersion: 'v1.0',
+      retentionUntilUtc: retentionIso,
+      active: true,
+      createdAtUtc: nowIso,
+    });
+  }
 
-  await store.createAttendance({
-    id: uuidv7(),
-    companyId: primaryCompanyId,
-    employeeId: employeeUserId,
-    employeeName: 'Tariq Al-Qahtani',
-    workSiteId: khuraisSiteId,
-    workSiteName: 'Khurais Remote Field Camp',
-    siteTimezone: 'Asia/Riyadh',
-    checkInUtc: threeHoursAgo,
-    checkOutUtc: null,
-    mode: 'remote_no_biometric',
-    status: 'on_time',
-    approvalStatus: 'pending_review',
-    distanceMeters: null,
-    remoteNote: 'Pipeline Valve Station B inspection — no biometric device on site',
-    workedMinutes: 0,
-  });
+  const existingPrimaryAtt = await store.listAttendance(primaryCompanyId);
+  if (existingPrimaryAtt.length === 0) {
+    const threeHoursAgo = new Date(now.getTime() - 3 * 3600_000).toISOString();
+    const twoHoursAgo = new Date(now.getTime() - 2 * 3600_000).toISOString();
 
-  await store.createAttendance({
-    id: uuidv7(),
-    companyId: primaryCompanyId,
-    employeeId: managerUserId,
-    employeeName: 'Noura Al-Harbi',
-    workSiteId: riyadhSiteId,
-    workSiteName: 'Riyadh Olaya HQ',
-    siteTimezone: 'Asia/Riyadh',
-    checkInUtc: twoHoursAgo,
-    checkOutUtc: null,
-    mode: 'office_geofence',
-    status: 'on_time',
-    approvalStatus: 'auto_verified',
-    distanceMeters: 42,
-    remoteNote: '',
-    workedMinutes: 0,
-  });
+    await store.createAttendance({
+      id: uuidv7(),
+      companyId: primaryCompanyId,
+      employeeId: employeeUserId,
+      employeeName: 'Sara Al-Qahtani',
+      workSiteId: khuraisSiteId,
+      workSiteName: 'Khurais Remote Field Camp',
+      siteTimezone: 'Asia/Riyadh',
+      checkInUtc: threeHoursAgo,
+      checkOutUtc: null,
+      mode: 'remote_no_biometric',
+      status: 'on_time',
+      approvalStatus: 'pending_review',
+      distanceMeters: null,
+      remoteNote: 'Pipeline Valve Station B inspection — no biometric device on site',
+      workedMinutes: 0,
+    });
 
-  const existingSecond = await store.findCompanyBySlug('red-sea-grid');
+    await store.createAttendance({
+      id: uuidv7(),
+      companyId: primaryCompanyId,
+      employeeId: managerUserId,
+      employeeName: 'Faisal Al-Harbi',
+      workSiteId: riyadhSiteId,
+      workSiteName: 'Riyadh Olaya HQ',
+      siteTimezone: 'Asia/Riyadh',
+      checkInUtc: twoHoursAgo,
+      checkOutUtc: null,
+      mode: 'office_geofence',
+      status: 'on_time',
+      approvalStatus: 'auto_verified',
+      distanceMeters: 42,
+      remoteNote: '',
+      workedMinutes: 0,
+    });
+  }
+
+  // Seed second non-demo tenant company: TDC (allowSeededCode exception for 'TDC')
+  const existingSecond = (await store.findCompanyByCode('TDC')) ?? (await store.findCompanyBySlug('tdc'));
   const secondCompanyId = existingSecond?.id || uuidv7();
   if (!existingSecond) {
     await store.createCompany({
       id: secondCompanyId,
-      name: 'Red Sea Grid Engineering',
-      nameAr: 'شركة شبكة البحر الأحمر الهندسية',
-      slug: 'red-sea-grid',
+      name: 'TDC',
+      nameAr: 'تي دي سي',
+      slug: 'tdc',
+      code: 'TDC',
+      appName: DEFAULT_APP_NAME,
+      workSiteLabel: DEFAULT_WORK_SITE_LABEL,
+      isDemo: false,
       registrationNumber: 'CR-4030998877',
       address: 'King Abdulaziz Industrial City, Yanbu, Saudi Arabia',
-      contactEmail: 'ops@redseagrid.sa',
+      contactEmail: 'ops@tdc.sa',
       contactPhone: '+966 14 391 0200',
       defaultTimezone: 'Asia/Riyadh',
       ...defaultCompanyPolicies(),
@@ -1321,7 +2092,7 @@ export async function seedInitialCompaniesAndData(
 
   const existingSecondSites = await store.listWorkSites(secondCompanyId);
   const existingYanbu = existingSecondSites.find(
-    (s) => (s.code && s.code.toUpperCase() === 'YNB-01') || s.name.trim().toLowerCase() === 'yanbu coastal substation',
+    (s) => (s.code && s.code.toUpperCase() === 'YNB-01') || s.name.trim().toLowerCase() === 'tdc yanbu project',
   );
   const yanbuSiteId = existingYanbu?.id ?? uuidv7();
   if (!existingYanbu) {
@@ -1329,8 +2100,8 @@ export async function seedInitialCompaniesAndData(
       id: yanbuSiteId,
       companyId: secondCompanyId,
       code: 'YNB-01',
-      name: 'Yanbu Coastal Substation',
-      nameAr: 'محطة ينبع الساحلية',
+      name: 'TDC Yanbu Project',
+      nameAr: 'مشروع ينبع - تي دي سي',
       address: 'King Abdulaziz Industrial City, Yanbu',
       department: 'Grid Telemetry',
       siteType: 'remote_area',
@@ -1347,52 +2118,122 @@ export async function seedInitialCompaniesAndData(
     });
   }
 
-  const faisalUserId = uuidv7();
-  await store.createUser({
-    id: faisalUserId,
-    companyId: secondCompanyId,
-    email: 'faisal.zahrani@redseagrid.sa',
-    employeeCode: 'RSG-001',
-    fullName: 'Faisal Al-Zahrani',
-    passwordHash: hashPassword('Employee@1234'),
-    role: 'Employee',
-    active: true,
-    mustChangePassword: false,
-    createdAtUtc: nowIso,
-  });
+  const existingTdcAdmin = await store.findUserByCompanyIdentifier(secondCompanyId, 'TDC-ADMIN');
+  const tdcAdminUserId = existingTdcAdmin?.id ?? uuidv7();
+  if (!existingTdcAdmin) {
+    await store.createUser({
+      id: tdcAdminUserId,
+      companyId: secondCompanyId,
+      email: 'admin@tdc.sa',
+      employeeCode: 'TDC-ADMIN',
+      fullName: 'TDC Operations Admin',
+      passwordHash: hashPassword('TdcAdmin@123'),
+      role: 'CompanyAdmin',
+      active: true,
+      mustChangePassword: false,
+      themePreference: 'system',
+      createdAtUtc: nowIso,
+    });
+  }
 
-  await store.createEmployee({
-    id: uuidv7(),
-    companyId: secondCompanyId,
-    userId: faisalUserId,
-    employeeCode: 'RSG-001',
-    fullName: 'Faisal Al-Zahrani',
-    fullNameAr: 'فيصل الزهراني',
-    email: 'faisal.zahrani@redseagrid.sa',
-    role: 'Employee',
-    department: 'Grid Telemetry',
-    workSiteId: yanbuSiteId,
-    nationalIdEncrypted: cipher.encrypt('1099112233'),
-    nationalIdHash: cipher.searchHash('1099112233'),
-    nationalIdMasked: cipher.maskTail('1099112233', 4),
-    mobileEncrypted: cipher.encrypt('+966541122334'),
-    mobileHash: cipher.searchHash('+966541122334'),
-    mobileMasked: cipher.maskTail('+966541122334', 4),
-    consentRecordedAtUtc: nowIso,
-    consentVersion: 'v1.0',
-    retentionUntilUtc: new Date(now.getTime() + 730 * 86400_000).toISOString(),
-    active: true,
-    createdAtUtc: nowIso,
-  });
+  const existingTdcEmp = await store.findUserByCompanyIdentifier(secondCompanyId, 'TDC-001');
+  const tdcEmpUserId = existingTdcEmp?.id ?? uuidv7();
+  if (!existingTdcEmp) {
+    await store.createUser({
+      id: tdcEmpUserId,
+      companyId: secondCompanyId,
+      email: 'khaled@tdc.sa',
+      employeeCode: 'TDC-001',
+      fullName: 'Khaled Al-Zahrani',
+      passwordHash: hashPassword('TdcEmp@123'),
+      role: 'Employee',
+      active: true,
+      mustChangePassword: false,
+      themePreference: 'system',
+      createdAtUtc: nowIso,
+    });
+  }
+
+  const existingSysAdmin = await store.findUserByCompanyIdentifier(secondCompanyId, 'SYSADMIN');
+  if (!existingSysAdmin) {
+    const sysAdminPassword = process.env.DEFAULT_SUPERADMIN_PASSWORD || 'SuperAdmin@123';
+    await store.createUser({
+      id: uuidv7(),
+      companyId: secondCompanyId,
+      email: 'superadmin@workspace.local',
+      employeeCode: 'SYSADMIN',
+      fullName: 'Platform SuperAdmin',
+      passwordHash: hashPassword(sysAdminPassword),
+      role: 'SuperAdmin',
+      active: true,
+      mustChangePassword: false,
+      themePreference: 'system',
+      createdAtUtc: nowIso,
+    });
+  }
+
+  const tdcEmployees = await store.listEmployees(secondCompanyId, '', '');
+  if (!tdcEmployees.some((e) => e.userId === tdcAdminUserId)) {
+    await store.createEmployee({
+      id: uuidv7(),
+      companyId: secondCompanyId,
+      userId: tdcAdminUserId,
+      employeeCode: 'TDC-ADMIN',
+      fullName: 'TDC Operations Admin',
+      fullNameAr: 'مدير عمليات تي دي سي',
+      email: 'admin@tdc.sa',
+      role: 'CompanyAdmin',
+      department: 'Operations',
+      workSiteId: yanbuSiteId,
+      nationalIdEncrypted: cipher.encrypt('1099001122'),
+      nationalIdHash: cipher.searchHash('1099001122'),
+      nationalIdMasked: cipher.maskTail('1099001122', 4),
+      mobileEncrypted: cipher.encrypt('+966541100220'),
+      mobileHash: cipher.searchHash('+966541100220'),
+      mobileMasked: cipher.maskTail('+966541100220', 4),
+      consentRecordedAtUtc: nowIso,
+      consentVersion: 'v1.0',
+      retentionUntilUtc: new Date(now.getTime() + 730 * 86400_000).toISOString(),
+      active: true,
+      createdAtUtc: nowIso,
+    });
+  }
+
+  if (!tdcEmployees.some((e) => e.userId === tdcEmpUserId)) {
+    await store.createEmployee({
+      id: uuidv7(),
+      companyId: secondCompanyId,
+      userId: tdcEmpUserId,
+      employeeCode: 'TDC-001',
+      fullName: 'Khaled Al-Zahrani',
+      fullNameAr: 'خالد الزهراني',
+      email: 'khaled@tdc.sa',
+      role: 'Employee',
+      department: 'Grid Telemetry',
+      workSiteId: yanbuSiteId,
+      managerId: tdcAdminUserId,
+      nationalIdEncrypted: cipher.encrypt('1099112233'),
+      nationalIdHash: cipher.searchHash('1099112233'),
+      nationalIdMasked: cipher.maskTail('1099112233', 4),
+      mobileEncrypted: cipher.encrypt('+966541122334'),
+      mobileHash: cipher.searchHash('+966541122334'),
+      mobileMasked: cipher.maskTail('+966541122334', 4),
+      consentRecordedAtUtc: nowIso,
+      consentVersion: 'v1.0',
+      retentionUntilUtc: new Date(now.getTime() + 730 * 86400_000).toISOString(),
+      active: true,
+      createdAtUtc: nowIso,
+    });
+  }
 
   await store.appendAudit({
     companyId: primaryCompanyId,
     actorUserId: adminUserId,
-    actorRole: 'SuperAdmin',
+    actorRole: 'CompanyAdmin',
     action: 'workspace.seeded',
     targetType: 'company',
     targetId: primaryCompanyId,
-    summary: 'Initialized multi-tenant workspace with office and remote-area work sites',
+    summary: 'Initialized isolated DEMO and TDC tenants with site and role assignments',
     after: { defaultTimezone: 'Asia/Riyadh', retentionDays: 365 },
     reason: 'Initial multi-tenant bootstrap',
   });
@@ -1403,10 +2244,73 @@ export async function seedInitialCompaniesAndData(
     khuraisSiteId,
     jeddahSiteId,
     managerUserId,
+    projectAdminUserId,
     employeeUserId,
     secondCompanyId,
     yanbuSiteId,
   };
+}
+
+export async function resetDemoCompany(store: DataStore, cipher: FieldCipher): Promise<void> {
+  const demo = (await store.findCompanyByCode(DEMO_COMPANY_CODE)) ?? (await store.findCompanyBySlug('demo'));
+  if (!demo || !demo.isDemo) return;
+
+  const nowIso = new Date().toISOString();
+  demo.name = 'Demo';
+  demo.nameAr = 'نسخة تجريبية';
+  demo.slug = 'demo';
+  demo.code = DEMO_COMPANY_CODE;
+  demo.appName = DEFAULT_APP_NAME;
+  demo.workSiteLabel = DEFAULT_WORK_SITE_LABEL;
+  demo.isDemo = true;
+  demo.updatedAtUtc = nowIso;
+  await store.updateCompany(demo);
+
+  if (store instanceof MemoryStore) {
+    store.attendance = store.attendance.filter((r) => r.companyId !== demo.id);
+    store.helloGreetings = store.helloGreetings.filter((g) => g.companyId !== demo.id);
+    for (const [empId, emp] of store.employees.entries()) {
+      if (emp.companyId === demo.id) {
+        store.employees.delete(empId);
+      }
+    }
+    for (const [uid, usr] of store.users.entries()) {
+      if (usr.companyId === demo.id) {
+        store.users.delete(uid);
+      }
+    }
+  }
+
+  let demoAdmin = await store.findUserByCompanyIdentifier(demo.id, 'ADMIN');
+  if (!demoAdmin) {
+    demoAdmin = {
+      id: uuidv7(),
+      companyId: demo.id,
+      email: 'admin@demo.sa',
+      employeeCode: 'ADMIN',
+      fullName: 'Demo Administrator',
+      passwordHash: hashPassword('DemoAdmin@123'),
+      role: 'CompanyAdmin',
+      active: true,
+      mustChangePassword: false,
+      themePreference: 'system',
+      createdAtUtc: nowIso,
+    };
+    await store.createUser(demoAdmin);
+  } else {
+    await store.updateUserPassword(demoAdmin.id, hashPassword('DemoAdmin@123'), false);
+  }
+
+  await seedInitialCompaniesAndData(store, demo.id, demoAdmin.id, demoAdmin.fullName, demoAdmin.email, cipher);
+  await store.appendAudit({
+    companyId: demo.id,
+    actorUserId: 'system',
+    actorRole: 'System',
+    action: 'demo.nightly_reset',
+    targetType: 'company',
+    targetId: demo.id,
+    summary: 'Demo company baseline restored',
+  });
 }
 
 export async function seedBootstrapFromEnv(store: DataStore, cipher: FieldCipher): Promise<void> {
@@ -1419,8 +2323,13 @@ export async function seedBootstrapFromEnv(store: DataStore, cipher: FieldCipher
   const nowIso = new Date().toISOString();
   await store.createCompany({
     id: companyId,
-    name: 'Arabian Desert Operations',
-    slug: 'arabian-desert-ops',
+    name: 'Demo',
+    nameAr: 'نسخة تجريبية',
+    slug: 'demo',
+    code: DEMO_COMPANY_CODE,
+    appName: DEFAULT_APP_NAME,
+    workSiteLabel: DEFAULT_WORK_SITE_LABEL,
+    isDemo: true,
     defaultTimezone: process.env.DEFAULT_TIMEZONE || 'Asia/Riyadh',
     ...defaultCompanyPolicies(),
     weekendDays: ['FRI', 'SAT'],
@@ -1441,6 +2350,7 @@ export async function seedBootstrapFromEnv(store: DataStore, cipher: FieldCipher
     role: 'SuperAdmin',
     active: true,
     mustChangePassword: false,
+    themePreference: 'system',
     createdAtUtc: nowIso,
   });
 
@@ -1448,24 +2358,25 @@ export async function seedBootstrapFromEnv(store: DataStore, cipher: FieldCipher
 }
 
 export async function ensureDefaultAdminSeed(store: DataStore, cipher: FieldCipher): Promise<void> {
-  const existingAdmin =
-    (await store.findUserByEmployeeCode('ADMIN')) ??
-    (await store.findUserByEmail('admin@smartattendance.local')) ??
-    (await store.findUserByEmail('admin'));
-  if (existingAdmin) return;
+  const existingDemo = (await store.findCompanyByCode(DEMO_COMPANY_CODE)) ?? (await store.findCompanyBySlug('demo'));
+  const existingDemoAdmin = existingDemo ? await store.findUserByCompanyIdentifier(existingDemo.id, 'ADMIN') : null;
+  if (existingDemo && existingDemoAdmin) return;
 
   const userCount = await store.countUsers();
-  const companies = await store.listCompanies();
   const nowIso = new Date().toISOString();
 
-  const primaryExisting = companies.find((c) => c.slug === 'arabian-desert-ops') || companies[0];
-  let companyId = primaryExisting?.id;
+  let companyId = existingDemo?.id;
   if (!companyId) {
     companyId = uuidv7();
     await store.createCompany({
       id: companyId,
-      name: 'Arabian Desert Operations',
-      slug: 'arabian-desert-ops',
+      name: 'Demo',
+      nameAr: 'نسخة تجريبية',
+      slug: 'demo',
+      code: DEMO_COMPANY_CODE,
+      appName: DEFAULT_APP_NAME,
+      workSiteLabel: DEFAULT_WORK_SITE_LABEL,
+      isDemo: true,
       defaultTimezone: process.env.DEFAULT_TIMEZONE || 'Asia/Riyadh',
       ...defaultCompanyPolicies(),
       weekendDays: ['FRI', 'SAT'],
@@ -1476,23 +2387,24 @@ export async function ensureDefaultAdminSeed(store: DataStore, cipher: FieldCiph
     });
   }
 
-  const adminEmail = (process.env.DEFAULT_ADMIN_EMAIL || 'admin@smartattendance.local').trim().toLowerCase();
-  const adminPassword = process.env.DEFAULT_ADMIN_PASSWORD || 'admin@123';
+  const adminEmail = (process.env.DEFAULT_ADMIN_EMAIL || 'admin@demo.sa').trim().toLowerCase();
+  const adminPassword = process.env.DEFAULT_ADMIN_PASSWORD || 'DemoAdmin@123';
   const adminUserId = uuidv7();
   await store.createUser({
     id: adminUserId,
     companyId,
     email: adminEmail,
     employeeCode: 'ADMIN',
-    fullName: 'Workspace Administrator',
+    fullName: 'Demo Administrator',
     passwordHash: hashPassword(adminPassword),
-    role: 'SuperAdmin',
+    role: 'CompanyAdmin',
     active: true,
     mustChangePassword: false,
+    themePreference: 'system',
     createdAtUtc: nowIso,
   });
 
-  if (userCount === 0 && (await store.listEmployees(companyId, '', '')).length === 0) {
-    await seedInitialCompaniesAndData(store, companyId, adminUserId, 'Workspace Administrator', adminEmail, cipher);
+  if (userCount === 0 || (await store.listEmployees(companyId, '', '')).length === 0) {
+    await seedInitialCompaniesAndData(store, companyId, adminUserId, 'Demo Administrator', adminEmail, cipher);
   }
 }

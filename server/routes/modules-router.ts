@@ -7,7 +7,7 @@ import {
   verifyPassword,
 } from '../crypto.ts';
 import type { AppContext } from '../app-context.ts';
-import { getVisibleTeamUserIds } from '../modules/identity.ts';
+import { getAllowedProjectIds, getVisibleTeamUserIds } from '../modules/identity.ts';
 import {
   parseInvitationSpreadsheet,
   toInvitationDTO,
@@ -15,8 +15,13 @@ import {
 } from '../modules/invitations.ts';
 import {
   evaluateDailyAttendance,
+  FIELD_ACTIVITY_CATEGORIES,
   getLocalMinutesOfDay,
+  isIpAllowedInCidrs,
   StandardPunchSource,
+  type ApprovalExceptionCode,
+  type DailyApprovalState,
+  type FieldActivityCategory,
   type PunchSourceType,
   type PunchType,
 } from '../modules/attendance_engine.ts';
@@ -32,6 +37,14 @@ import {
   type ExpectedEmployeeMeta,
 } from '../modules/monitoring.ts';
 import {
+  MAX_PHOTO_UPLOAD_BYTES,
+  PHOTO_CONSENT_LINE,
+  PLACEHOLDER_PORTRAIT_SVG,
+  processEmployeePhoto,
+  STANDARD_CHIN_CROP_RATIONALE,
+  type PhotoAdjustments,
+} from '../modules/photo-pipeline.ts';
+import {
   resolveEmployeeSchedule,
   type ShiftType,
 } from '../modules/scheduling.ts';
@@ -39,6 +52,7 @@ import {
   collectAllPermissions,
   defaultCompanyPolicies,
   defaultOnboardingConfig,
+  defaultPhotoSettings,
   type Company,
   type Role,
 } from '../store.ts';
@@ -53,6 +67,7 @@ export interface RequestPrincipal {
   email: string;
   fullName: string;
   role: Role;
+  assignedProjectIds?: string[];
   permissions: string[];
   mustChangePassword: boolean;
 }
@@ -107,6 +122,40 @@ function csvEscape(v: string | number | boolean | null | undefined): string {
     return `"${s.replace(/"/g, '""')}"`;
   }
   return s;
+}
+
+function resolveEmployeePhotoUrl(
+  emp: { photoStatus?: string; processedPhotoFileId?: string; photoFileId?: string } | null | undefined,
+): string | null {
+  if (!emp) return null;
+  if (emp.photoStatus === 'needs_review') {
+    return '/api/v1/employees/photos/placeholder';
+  }
+  if (emp.processedPhotoFileId) {
+    return `/api/v1/employees/photos/${encodeURIComponent(emp.processedPhotoFileId)}`;
+  }
+  if (emp.photoFileId) {
+    return `/api/v1/employees/photos/${encodeURIComponent(emp.photoFileId)}`;
+  }
+  return null;
+}
+
+function extractClientIp(req: express.Request): string {
+  const xff = req.headers['x-forwarded-for'];
+  const first = typeof xff === 'string' ? xff.split(',')[0]?.trim() : '';
+  return first || req.ip || req.socket?.remoteAddress || '127.0.0.1';
+}
+
+function parseAdjustments(raw: unknown): PhotoAdjustments | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  return {
+    zoom: typeof obj.zoom === 'number' && Number.isFinite(obj.zoom) ? obj.zoom : undefined,
+    offsetX: typeof obj.offsetX === 'number' && Number.isFinite(obj.offsetX) ? obj.offsetX : undefined,
+    offsetY: typeof obj.offsetY === 'number' && Number.isFinite(obj.offsetY) ? obj.offsetY : undefined,
+    rotationDeg: typeof obj.rotationDeg === 'number' && Number.isFinite(obj.rotationDeg) ? obj.rotationDeg : undefined,
+    brightness: typeof obj.brightness === 'number' && Number.isFinite(obj.brightness) ? obj.brightness : undefined,
+  };
 }
 
 export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.Router {
@@ -272,6 +321,982 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         temporaryPassword,
         mustChangePassword: true,
       });
+    }),
+  );
+
+  // =========================================================================
+  // TASK R6 & R7: Employee Listing, Export, Role/Project Assignment & Photo Pipeline
+  // =========================================================================
+
+  router.get(
+    '/employees',
+    authMiddleware,
+    requireModule('employees'),
+    requirePermission('employees:read'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const store = ctx.getStore();
+      const rawQuery = typeof req.query.q === 'string' ? req.query.q : typeof req.query.search === 'string' ? req.query.search : '';
+      const q = rawQuery.trim();
+      const workSiteFilter =
+        typeof req.query.workSiteId === 'string' && req.query.workSiteId.trim()
+          ? req.query.workSiteId.trim()
+          : '';
+      const searchHash = q ? ctx.cipher.searchHash(q) : '';
+      const allInCompany = await store.listEmployees(cid, '', '');
+      const visibleSet = getVisibleTeamUserIds(p, allInCompany);
+      const allowedProjects = getAllowedProjectIds(p, allInCompany);
+      if (workSiteFilter && allowedProjects && !allowedProjects.has(workSiteFilter)) {
+        res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
+      const rows = (await store.listEmployees(cid, q, searchHash)).filter((e) => {
+        if (visibleSet && !visibleSet.has(e.userId)) return false;
+        if (allowedProjects) {
+          const inAllowed =
+            allowedProjects.has(e.workSiteId) ||
+            (Array.isArray(e.assignedProjectIds) && e.assignedProjectIds.some((pid) => allowedProjects.has(pid)));
+          if (!inAllowed && e.userId !== p.userId) return false;
+        }
+        if (workSiteFilter && e.workSiteId !== workSiteFilter) return false;
+        return true;
+      });
+      const items = rows.map((e) => ({
+        id: e.id,
+        companyId: e.companyId,
+        userId: e.userId,
+        employeeCode: e.employeeCode,
+        fullName: e.fullName,
+        fullNameAr: e.fullNameAr,
+        email: e.email,
+        role: e.role,
+        assignedProjectIds: e.assignedProjectIds,
+        department: e.department,
+        workSiteId: e.workSiteId,
+        managerId: e.managerId,
+        joiningDate: e.joiningDate,
+        shiftId: e.shiftId,
+        geofenceZoneId: e.geofenceZoneId,
+        photoFileId: e.photoFileId,
+        processedPhotoFileId: e.processedPhotoFileId,
+        pendingPhotoFileId: e.pendingPhotoFileId,
+        processedPhotoUrl: resolveEmployeePhotoUrl(e),
+        photoStatus: e.photoStatus ?? 'none',
+        photoReviewComment: e.photoReviewComment,
+        photoUpdatedAtUtc: e.photoUpdatedAtUtc,
+        photoChinCropRatio: e.photoChinCropRatio,
+        nationalIdMasked: e.nationalIdMasked,
+        mobileMasked: e.mobileMasked,
+        consentRecordedAtUtc: e.consentRecordedAtUtc,
+        consentVersion: e.consentVersion,
+        retentionUntilUtc: e.retentionUntilUtc,
+        active: e.active,
+      }));
+      res.json({ items });
+    }),
+  );
+
+  router.get(
+    '/employees/export',
+    authMiddleware,
+    requireModule('employees'),
+    requirePermission('employees:read'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const store = ctx.getStore();
+      const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+      const workSiteFilter = typeof req.query.workSiteId === 'string' ? req.query.workSiteId.trim() : '';
+      const searchHash = q ? ctx.cipher.searchHash(q) : '';
+      const [allInCompany, matched, sites] = await Promise.all([
+        store.listEmployees(cid, '', ''),
+        store.listEmployees(cid, q, searchHash),
+        store.listWorkSites(cid),
+      ]);
+      const allowedProjects = getAllowedProjectIds(p, allInCompany);
+      const visibleSet = getVisibleTeamUserIds(p, allInCompany);
+      if (workSiteFilter && allowedProjects && !allowedProjects.has(workSiteFilter)) {
+        res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
+      const siteMap = new Map(sites.map((s) => [s.id, s]));
+      const filtered = matched.filter((e) => {
+        if (visibleSet && !visibleSet.has(e.userId)) return false;
+        if (allowedProjects) {
+          const inAllowed =
+            allowedProjects.has(e.workSiteId) ||
+            (Array.isArray(e.assignedProjectIds) && e.assignedProjectIds.some((pid) => allowedProjects.has(pid)));
+          if (!inAllowed && e.userId !== p.userId) return false;
+        }
+        if (workSiteFilter && e.workSiteId !== workSiteFilter) return false;
+        return true;
+      });
+      const headers = ['EmployeeCode', 'FullName', 'Email', 'Role', 'Department', 'ProjectId', 'ProjectName', 'PhotoStatus', 'Active'];
+      const lines = [
+        headers.join(','),
+        ...filtered.map((e) =>
+          [
+            csvEscape(e.employeeCode || e.userId),
+            csvEscape(e.fullName),
+            csvEscape(e.email),
+            csvEscape(e.role),
+            csvEscape(e.department),
+            csvEscape(e.workSiteId),
+            csvEscape(siteMap.get(e.workSiteId)?.name || ''),
+            csvEscape(e.photoStatus ?? 'none'),
+            csvEscape(e.active),
+          ].join(','),
+        ),
+      ];
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="employees-${new Date().toISOString().slice(0, 10)}.csv"`);
+      res.send(lines.join('\n'));
+    }),
+  );
+
+  router.patch(
+    '/employees/:employeeId',
+    authMiddleware,
+    requireModule('employees'),
+    requirePermission('employees:write'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const targetKey = String(req.params.employeeId || '');
+      const store = ctx.getStore();
+      const employees = await store.listEmployees(cid, '', '');
+      const emp = employees.find((e) => e.id === targetKey || e.userId === targetKey);
+      if (!emp) {
+        res.status(404).json({ error: 'Employee not found', code: 'NOT_FOUND' });
+        return;
+      }
+      const b = req.body ?? {};
+      const nextRole: Role | undefined =
+        typeof b.role === 'string' && ['CompanyAdmin', 'ProjectAdmin', 'ProjectManager', 'HR', 'Manager', 'Employee'].includes(b.role)
+          ? (b.role as Role)
+          : undefined;
+      const nextAssignedProjects: string[] | undefined = Array.isArray(b.assignedProjectIds)
+        ? Array.from(new Set(b.assignedProjectIds.map(String).filter(Boolean)))
+        : undefined;
+      const updated = await store.updateEmployeeProfile(cid, emp.id, {
+        fullName: typeof b.fullName === 'string' && b.fullName.trim() ? b.fullName.trim() : undefined,
+        fullNameAr: typeof b.fullNameAr === 'string' ? b.fullNameAr.trim() : undefined,
+        department: typeof b.department === 'string' && b.department.trim() ? b.department.trim() : undefined,
+        jobTitle: typeof b.jobTitle === 'string' ? b.jobTitle.trim() : undefined,
+        workSiteId: typeof b.workSiteId === 'string' ? b.workSiteId : undefined,
+        role: nextRole,
+        assignedProjectIds: nextAssignedProjects,
+      });
+      await store.appendAudit({
+        companyId: cid,
+        actorUserId: p.userId,
+        actorRole: p.role,
+        action: 'employees.updated',
+        targetType: 'employee',
+        targetId: emp.id,
+        summary: `Updated profile/project assignment for ${emp.fullName}`,
+        after: {
+          role: updated?.role,
+          workSiteId: updated?.workSiteId,
+          assignedProjectIds: updated?.assignedProjectIds ?? [],
+        },
+      });
+      res.json({
+        ...updated,
+        processedPhotoUrl: resolveEmployeePhotoUrl(updated),
+      });
+    }),
+  );
+
+  router.get(
+    '/employees/photos/config',
+    authMiddleware,
+    asyncHandler(async (req, res) => {
+      const cid = req.principal!.activeCompanyId;
+      const company = await ctx.getStore().getCompanyById(cid);
+      const ps = company?.photoSettings ?? defaultPhotoSettings();
+      res.json({
+        ...ps,
+        chinCropRationale: ps.chinCropRationale || STANDARD_CHIN_CROP_RATIONALE,
+        consentLine: ps.consentLine || PHOTO_CONSENT_LINE,
+        processorName: ctx.imageProcessor.name,
+      });
+    }),
+  );
+
+  router.get(
+    '/employees/photos/placeholder',
+    (_req, res) => {
+      res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.send(PLACEHOLDER_PORTRAIT_SVG);
+    },
+  );
+
+  router.get(
+    '/employees/photo-reviews',
+    authMiddleware,
+    requireModule('employees'),
+    requirePermission('employees:read'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      if (!['SuperAdmin', 'CompanyAdmin', 'HR'].includes(p.role)) {
+        res.status(403).json({ error: 'HR or Admin role required to access photo review queue', code: 'FORBIDDEN' });
+        return;
+      }
+      const cid = p.activeCompanyId;
+      const employees = await ctx.getStore().listEmployees(cid, '', '');
+      const items = employees
+        .filter((e) => e.photoStatus === 'needs_review' || e.photoStatus === 'pending_hr' || e.photoStatus === 'rejected')
+        .map((e) => ({
+          employeeId: e.id,
+          userId: e.userId,
+          employeeCode: e.employeeCode,
+          fullName: e.fullName,
+          department: e.department,
+          workSiteId: e.workSiteId,
+          photoStatus: e.photoStatus,
+          photoReviewComment: e.photoReviewComment ?? null,
+          photoUpdatedAtUtc: e.photoUpdatedAtUtc ?? null,
+          photoChinCropRatio: e.photoChinCropRatio ?? null,
+          photoProcessorName: e.photoProcessorName ?? null,
+          processedPhotoUrl: resolveEmployeePhotoUrl(e),
+          pendingPhotoUrl: e.pendingPhotoFileId
+            ? `/api/v1/employees/photos/${encodeURIComponent(e.pendingPhotoFileId)}`
+            : null,
+          originalPhotoUrl: e.originalPhotoFileId
+            ? `/api/v1/employees/photos/${encodeURIComponent(e.originalPhotoFileId)}`
+            : null,
+        }));
+      res.json({ items });
+    }),
+  );
+
+  router.get(
+    '/employees/photos/:fileId',
+    authMiddleware,
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const fileId = String(req.params.fileId || '');
+      if (fileId === 'placeholder') {
+        res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+        res.send(PLACEHOLDER_PORTRAIT_SVG);
+        return;
+      }
+      const meta = ctx.fileStorage.getMeta(fileId);
+      if (!meta || meta.companyId !== cid) {
+        res.status(404).json({ error: 'Photo not found', code: 'NOT_FOUND' });
+        return;
+      }
+      const employees = await ctx.getStore().listEmployees(cid, '', '');
+      const ownerOfOriginal = employees.find(
+        (e) =>
+          e.originalPhotoFileId === fileId &&
+          e.processedPhotoFileId !== fileId &&
+          e.pendingPhotoFileId !== fileId &&
+          e.photoFileId !== fileId,
+      );
+      if (ownerOfOriginal) {
+        const isSelf = ownerOfOriginal.userId === p.userId;
+        const isHrOrAdmin = ['SuperAdmin', 'CompanyAdmin', 'HR'].includes(p.role);
+        if (!isSelf && !isHrOrAdmin) {
+          res.status(403).json({ error: 'Original uploaded photo is private', code: 'FORBIDDEN' });
+          return;
+        }
+      }
+      const ownerOfProcessed = employees.find(
+        (e) => e.processedPhotoFileId === fileId || e.pendingPhotoFileId === fileId || e.photoFileId === fileId,
+      );
+      if (ownerOfProcessed && ownerOfProcessed.userId !== p.userId) {
+        const allowedProjects = getAllowedProjectIds(p, employees);
+        if (allowedProjects && !allowedProjects.has(ownerOfProcessed.workSiteId)) {
+          res.status(403).json({ error: 'Cross-project photo access denied', code: 'PROJECT_FORBIDDEN' });
+          return;
+        }
+      }
+      const bytes = await ctx.fileStorage.get(meta).catch(() => null);
+      if (!bytes) {
+        res.status(404).json({ error: 'Photo bytes unavailable', code: 'NOT_FOUND' });
+        return;
+      }
+      res.setHeader('Content-Type', meta.mimeType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.send(bytes);
+    }),
+  );
+
+  async function processAndSaveEmployeePhoto(params: {
+    req: RequestWithAuth;
+    res: express.Response;
+    targetKey: string;
+    reuseOriginal?: boolean;
+  }) {
+    const { req, res, targetKey, reuseOriginal } = params;
+    const p = req.principal!;
+    const cid = p.activeCompanyId;
+    const store = ctx.getStore();
+    const [company, employees] = await Promise.all([
+      store.getCompanyById(cid),
+      store.listEmployees(cid, '', ''),
+    ]);
+    const emp =
+      targetKey === 'me'
+        ? employees.find((e) => e.userId === p.userId)
+        : employees.find((e) => e.userId === targetKey || e.id === targetKey);
+    if (!emp) {
+      res.status(404).json({ error: 'Employee not found in company', code: 'NOT_FOUND' });
+      return;
+    }
+    const isSelf = emp.userId === p.userId;
+    const isHrOrAdmin = ['SuperAdmin', 'CompanyAdmin', 'HR'].includes(p.role);
+    if (!isSelf && !isHrOrAdmin) {
+      res.status(403).json({ error: 'Only the employee or HR/Admin can update this profile photo', code: 'FORBIDDEN' });
+      return;
+    }
+
+    const b = (req.body ?? {}) as Record<string, unknown>;
+    const previewOnly = Boolean(b.previewOnly);
+    const consentAccepted = b.consentAccepted !== false;
+    if (!consentAccepted) {
+      res.status(400).json({ error: 'Photo consent acknowledgement is required', code: 'CONSENT_REQUIRED' });
+      return;
+    }
+
+    let buffer: Buffer | null = null;
+    let cleanMime = 'image/jpeg';
+    let originalName = typeof b.originalName === 'string' && b.originalName.trim() ? b.originalName.trim() : 'portrait.jpg';
+
+    if (reuseOriginal) {
+      if (!emp.originalPhotoFileId) {
+        res.status(404).json({ error: 'No saved original photo found to reprocess', code: 'ORIGINAL_PHOTO_NOT_FOUND' });
+        return;
+      }
+      const origMeta = ctx.fileStorage.getMeta(emp.originalPhotoFileId);
+      if (!origMeta || origMeta.companyId !== cid) {
+        res.status(404).json({ error: 'Original photo file missing from storage', code: 'ORIGINAL_PHOTO_NOT_FOUND' });
+        return;
+      }
+      buffer = await ctx.fileStorage.get(origMeta).catch(() => null);
+      cleanMime = origMeta.mimeType;
+      originalName = origMeta.originalName;
+      if (!buffer) {
+        res.status(404).json({ error: 'Original photo bytes missing', code: 'ORIGINAL_PHOTO_NOT_FOUND' });
+        return;
+      }
+    } else {
+      const rawData =
+        typeof b.dataBase64 === 'string'
+          ? b.dataBase64
+          : typeof b.photoDataUrl === 'string'
+            ? b.photoDataUrl
+            : '';
+      if (!rawData.trim()) {
+        res.status(400).json({ error: 'Photo dataBase64 or photoDataUrl is required', code: 'EMPTY_PHOTO' });
+        return;
+      }
+      let base64Str = rawData.trim();
+      const match = base64Str.match(/^data:([^;]+);base64,(.+)$/i);
+      if (match) {
+        cleanMime = match[1].toLowerCase();
+        base64Str = match[2];
+      } else if (typeof b.mimeType === 'string' && b.mimeType.trim()) {
+        cleanMime = b.mimeType.trim().toLowerCase();
+      }
+      if (!['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(cleanMime)) {
+        res.status(415).json({ error: 'Photo must be a JPEG, PNG, or WEBP image', code: 'UNSUPPORTED_MEDIA_TYPE' });
+        return;
+      }
+      if (cleanMime === 'image/jpg') cleanMime = 'image/jpeg';
+      if (base64Str.length > Math.ceil((MAX_PHOTO_UPLOAD_BYTES * 4) / 3) + 128) {
+        res.status(413).json({ error: 'Photo file size must not exceed 2 MB', code: 'PHOTO_TOO_LARGE' });
+        return;
+      }
+      buffer = Buffer.from(base64Str, 'base64');
+      if (buffer.length === 0 || buffer.length > MAX_PHOTO_UPLOAD_BYTES) {
+        res.status(413).json({ error: 'Photo file size must be between 1 byte and 2 MB', code: 'PHOTO_TOO_LARGE' });
+        return;
+      }
+    }
+
+    const ps = company?.photoSettings ?? defaultPhotoSettings();
+    const chinCropRatio =
+      typeof b.chinCropRatio === 'number' && b.chinCropRatio >= 0.35 && b.chinCropRatio <= 1.5
+        ? b.chinCropRatio
+        : ps.chinCropRatio;
+    const adjustments = parseAdjustments(b.adjustments);
+
+    let outcome;
+    try {
+      outcome = await processEmployeePhoto({
+        buffer,
+        mimeType: cleanMime,
+        adjustments,
+        chinCropRatio,
+        processor: ctx.imageProcessor,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to decode uploaded photo',
+        code: 'INVALID_IMAGE',
+      });
+      return;
+    }
+
+    const consentLine = ps.consentLine || PHOTO_CONSENT_LINE;
+    if (previewOnly) {
+      res.json({
+        previewOnly: true,
+        status: outcome.status,
+        checks: outcome.quality.checks,
+        failures: outcome.quality.failures,
+        quality: outcome.quality,
+        beforePreviewDataUrl: outcome.beforePreviewDataUrl,
+        afterPreviewDataUrl: outcome.afterPreviewDataUrl ?? null,
+        chinCropRatio: outcome.chinCropRatio,
+        chinCropRationale: ps.chinCropRationale || outcome.chinCropRationale,
+        consentLine,
+        processorName: outcome.processorName,
+      });
+      return;
+    }
+
+    if (outcome.status === 'rejected') {
+      res.status(422).json({
+        status: 'rejected',
+        code: 'PHOTO_QUALITY_FAILED',
+        error: outcome.failureReason || outcome.quality.failures[0] || 'Photo failed quality checks',
+        checks: outcome.quality.checks,
+        failures: outcome.quality.failures,
+        quality: outcome.quality,
+        beforePreviewDataUrl: outcome.beforePreviewDataUrl,
+        afterPreviewDataUrl: null,
+        chinCropRatio: outcome.chinCropRatio,
+        chinCropRationale: ps.chinCropRationale || outcome.chinCropRationale,
+        consentLine,
+      });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    let originalFileId = emp.originalPhotoFileId;
+    if (!reuseOriginal) {
+      const origMeta = await ctx.fileStorage.put({
+        companyId: cid,
+        ownerInvitationId: `employee:${emp.userId}`,
+        purpose: 'onboarding',
+        originalName,
+        mimeType: cleanMime,
+        buffer: outcome.originalBuffer,
+      });
+      originalFileId = origMeta.id;
+    }
+
+    if (outcome.status === 'needs_review' || !outcome.processedBuffer) {
+      const updated = await store.updateEmployeeProfile(cid, emp.id, {
+        originalPhotoFileId: originalFileId,
+        processedPhotoFileId: '',
+        pendingPhotoFileId: '',
+        photoFileId: '',
+        photoStatus: 'needs_review',
+        photoReviewComment: outcome.failureReason || 'Photo needs review',
+        photoConsentAcceptedAtUtc: nowIso,
+        photoUpdatedAtUtc: nowIso,
+        photoChinCropRatio: outcome.chinCropRatio,
+        photoProcessorName: outcome.processorName,
+      });
+      await store.appendAudit({
+        companyId: cid,
+        actorUserId: p.userId,
+        actorRole: p.role,
+        action: 'employees.photo_needs_review',
+        targetType: 'employee',
+        targetId: emp.id,
+        summary: `Saved private original photo for ${emp.fullName} and marked photo needs review`,
+        reason: outcome.failureReason,
+      });
+      res.status(200).json({
+        status: 'needs_review',
+        photoStatus: 'needs_review',
+        message: 'Photo saved privately and marked "photo needs review".',
+        failureReason: outcome.failureReason,
+        processedPhotoUrl: '/api/v1/employees/photos/placeholder',
+        beforePreviewDataUrl: outcome.beforePreviewDataUrl,
+        afterPreviewDataUrl: null,
+        checks: outcome.quality.checks,
+        failures: [],
+        chinCropRatio: outcome.chinCropRatio,
+        chinCropRationale: ps.chinCropRationale || outcome.chinCropRationale,
+        consentLine,
+        employee: updated,
+      });
+      return;
+    }
+
+    const procMeta = await ctx.fileStorage.put({
+      companyId: cid,
+      ownerInvitationId: `employee:${emp.userId}`,
+      purpose: 'onboarding',
+      originalName: 'processed-portrait.jpg',
+      mimeType: 'image/jpeg',
+      buffer: outcome.processedBuffer,
+    });
+
+    const requiresHr = Boolean(ps.requireHrApproval) && !isHrOrAdmin;
+    const nextPhotoStatus = requiresHr ? ('pending_hr' as const) : ('approved' as const);
+    const updated = await store.updateEmployeeProfile(cid, emp.id, {
+      originalPhotoFileId: originalFileId,
+      ...(requiresHr
+        ? {
+            pendingPhotoFileId: procMeta.id,
+            photoStatus: nextPhotoStatus,
+            photoReviewComment: 'Awaiting optional HR photo approval',
+          }
+        : {
+            processedPhotoFileId: procMeta.id,
+            pendingPhotoFileId: '',
+            photoFileId: procMeta.id,
+            photoStatus: nextPhotoStatus,
+            photoReviewComment: 'Approved standard portrait (600x750 on white)',
+          }),
+      photoConsentAcceptedAtUtc: nowIso,
+      photoUpdatedAtUtc: nowIso,
+      photoChinCropRatio: outcome.chinCropRatio,
+      photoProcessorName: outcome.processorName,
+    });
+
+    if (!requiresHr) {
+      const mobileProfile = ctx.mobile.getOrCreateProfile(cid, emp);
+      mobileProfile.photoFileId = procMeta.id;
+      mobileProfile.updatedAtUtc = nowIso;
+      ctx.mobile.updateProfile(cid, emp.userId, mobileProfile);
+    }
+
+    await store.appendAudit({
+      companyId: cid,
+      actorUserId: p.userId,
+      actorRole: p.role,
+      action: reuseOriginal ? 'employees.photo_reprocessed' : 'employees.photo_processed',
+      targetType: 'employee',
+      targetId: emp.id,
+      summary: `Processed standard 600x750 portrait (${nextPhotoStatus}, processor=${outcome.processorName})`,
+      after: {
+        chinCropRatio: outcome.chinCropRatio,
+        photoStatus: nextPhotoStatus,
+        processorName: outcome.processorName,
+      },
+    });
+
+    res.status(200).json({
+      status: nextPhotoStatus,
+      photoStatus: nextPhotoStatus,
+      processedPhotoFileId: updated?.processedPhotoFileId ?? null,
+      pendingPhotoFileId: updated?.pendingPhotoFileId ?? null,
+      processedPhotoUrl: resolveEmployeePhotoUrl(updated),
+      pendingPhotoUrl: updated?.pendingPhotoFileId
+        ? `/api/v1/employees/photos/${encodeURIComponent(updated.pendingPhotoFileId)}`
+        : null,
+      beforePreviewDataUrl: outcome.beforePreviewDataUrl,
+      afterPreviewDataUrl: outcome.afterPreviewDataUrl,
+      checks: outcome.quality.checks,
+      failures: outcome.quality.failures,
+      quality: outcome.quality,
+      chinCropRatio: outcome.chinCropRatio,
+      chinCropRationale: ps.chinCropRationale || outcome.chinCropRationale,
+      consentLine,
+      processorName: outcome.processorName,
+    });
+  }
+
+  router.post(
+    '/employees/me/photo',
+    authMiddleware,
+    requireModule('employees'),
+    asyncHandler(async (req, res) => {
+      await processAndSaveEmployeePhoto({ req, res, targetKey: 'me', reuseOriginal: false });
+    }),
+  );
+
+  router.post(
+    '/employees/:userId/photo',
+    authMiddleware,
+    requireModule('employees'),
+    asyncHandler(async (req, res) => {
+      await processAndSaveEmployeePhoto({
+        req,
+        res,
+        targetKey: String(req.params.userId || ''),
+        reuseOriginal: false,
+      });
+    }),
+  );
+
+  router.post(
+    '/employees/:userId/photo/reprocess',
+    authMiddleware,
+    requireModule('employees'),
+    asyncHandler(async (req, res) => {
+      await processAndSaveEmployeePhoto({
+        req,
+        res,
+        targetKey: String(req.params.userId || ''),
+        reuseOriginal: true,
+      });
+    }),
+  );
+
+  router.post(
+    '/employees/:userId/photo/approve',
+    authMiddleware,
+    requireModule('employees'),
+    requirePermission('employees:write'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      if (!['SuperAdmin', 'CompanyAdmin', 'HR'].includes(p.role)) {
+        res.status(403).json({ error: 'HR or Admin role required to approve employee photos', code: 'FORBIDDEN' });
+        return;
+      }
+      const cid = p.activeCompanyId;
+      const targetKey = String(req.params.userId || '');
+      const decision = String(req.body?.decision || '').trim().toLowerCase();
+      const comment = typeof req.body?.comment === 'string' ? req.body.comment.trim() : '';
+      if (decision !== 'approve' && decision !== 'reject') {
+        res.status(400).json({ error: 'decision must be "approve" or "reject"', code: 'INVALID_DECISION' });
+        return;
+      }
+      const store = ctx.getStore();
+      const employees = await store.listEmployees(cid, '', '');
+      const emp = employees.find((e) => e.userId === targetKey || e.id === targetKey);
+      if (!emp) {
+        res.status(404).json({ error: 'Employee not found', code: 'NOT_FOUND' });
+        return;
+      }
+      const nowIso = new Date().toISOString();
+      if (decision === 'approve') {
+        const nextProcessedId = emp.pendingPhotoFileId || emp.processedPhotoFileId;
+        if (!nextProcessedId) {
+          res.status(400).json({ error: 'No processed portrait ready to approve; reprocess or replace first', code: 'NO_PROCESSED_PHOTO' });
+          return;
+        }
+        const updated = await store.updateEmployeeProfile(cid, emp.id, {
+          processedPhotoFileId: nextProcessedId,
+          photoFileId: nextProcessedId,
+          pendingPhotoFileId: '',
+          photoStatus: 'approved',
+          photoReviewComment: comment || 'Approved by HR',
+          photoUpdatedAtUtc: nowIso,
+        });
+        const mobileProfile = ctx.mobile.getOrCreateProfile(cid, emp);
+        mobileProfile.photoFileId = nextProcessedId;
+        mobileProfile.updatedAtUtc = nowIso;
+        ctx.mobile.updateProfile(cid, emp.userId, mobileProfile);
+
+        ctx.attendanceEngine.pushNotification({
+          companyId: cid,
+          recipientUserId: emp.userId,
+          title: 'Profile photo approved',
+          message: comment || 'Your standard profile photo has been approved and published.',
+          category: 'photo',
+        });
+        await store.appendAudit({
+          companyId: cid,
+          actorUserId: p.userId,
+          actorRole: p.role,
+          action: 'employees.photo_approved',
+          targetType: 'employee',
+          targetId: emp.id,
+          summary: `HR approved profile photo for ${emp.fullName}`,
+          reason: comment || undefined,
+        });
+        res.json({
+          photoStatus: 'approved',
+          processedPhotoUrl: resolveEmployeePhotoUrl(updated),
+          employee: updated,
+        });
+        return;
+      }
+
+      const updated = await store.updateEmployeeProfile(cid, emp.id, {
+        pendingPhotoFileId: '',
+        photoStatus: 'rejected',
+        photoReviewComment: comment || 'Rejected by HR — please retake photo',
+        photoUpdatedAtUtc: nowIso,
+      });
+      ctx.attendanceEngine.pushNotification({
+        companyId: cid,
+        recipientUserId: emp.userId,
+        title: 'Profile photo requires retake',
+        message: comment || 'HR rejected your submitted photo. Please retake your photo with the guide overlay.',
+        category: 'photo',
+      });
+      await store.appendAudit({
+        companyId: cid,
+        actorUserId: p.userId,
+        actorRole: p.role,
+        action: 'employees.photo_rejected',
+        targetType: 'employee',
+        targetId: emp.id,
+        summary: `HR rejected profile photo for ${emp.fullName}`,
+        reason: comment || undefined,
+      });
+      res.json({
+        photoStatus: 'rejected',
+        processedPhotoUrl: resolveEmployeePhotoUrl(updated),
+        employee: updated,
+      });
+    }),
+  );
+
+  router.get(
+    '/employees/profile-reviews',
+    authMiddleware,
+    requireModule('employees'),
+    requirePermission('employees:read'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      if (!['SuperAdmin', 'CompanyAdmin', 'HR'].includes(p.role)) {
+        res.status(403).json({ error: 'HR or Admin role required to review employee profiles', code: 'FORBIDDEN' });
+        return;
+      }
+      const cid = p.activeCompanyId;
+      const items = ctx.mobile.listProfilesForReview(cid).map((item) => ({
+        ...item,
+        photoUrl: item.photoFileId
+          ? `/api/v1/employees/profile-reviews/files/${encodeURIComponent(item.photoFileId)}`
+          : null,
+        documents: item.documents.map((d) => ({
+          id: d.id,
+          kind: d.kind,
+          fileId: d.fileId,
+          fileName: d.fileName,
+          mimeType: d.mimeType,
+          sizeBytes: d.sizeBytes,
+          uploadedAtUtc: d.uploadedAtUtc,
+          url: `/api/v1/employees/profile-reviews/files/${encodeURIComponent(d.fileId)}`,
+        })),
+      }));
+      res.json({ items });
+    }),
+  );
+
+  router.get(
+    '/employees/profile-reviews/files/:fileId',
+    authMiddleware,
+    requireModule('employees'),
+    requirePermission('employees:read'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      if (!['SuperAdmin', 'CompanyAdmin', 'HR'].includes(p.role)) {
+        res.status(403).json({ error: 'HR or Admin role required to access employee documents', code: 'FORBIDDEN' });
+        return;
+      }
+      const fileId = String(req.params.fileId || '');
+      const meta = ctx.fileStorage.getMeta(fileId);
+      if (!meta || meta.companyId !== p.activeCompanyId) {
+        res.status(404).json({ error: 'File not found', code: 'NOT_FOUND' });
+        return;
+      }
+      const data = await ctx.fileStorage.get(meta);
+      res.setHeader('Content-Type', meta.mimeType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(data);
+    }),
+  );
+
+  router.post(
+    '/employees/profile-reviews/:userId',
+    authMiddleware,
+    requireModule('employees'),
+    requirePermission('employees:write'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      if (!['SuperAdmin', 'CompanyAdmin', 'HR'].includes(p.role)) {
+        res.status(403).json({ error: 'HR or Admin role required to review employee profiles', code: 'FORBIDDEN' });
+        return;
+      }
+      const cid = p.activeCompanyId;
+      const targetUserId = String(req.params.userId || '').trim();
+      const b = req.body ?? {};
+      const rawDecision = String(b.decision || '').trim().toLowerCase();
+      const comment = typeof b.comment === 'string' ? b.comment.trim() : '';
+
+      const decisionMap: Record<string, { status: 'Approved' | 'ChangesRequested' | 'Rejected'; slug: 'approve' | 'request_changes' | 'reject' }> = {
+        approve: { status: 'Approved', slug: 'approve' },
+        approved: { status: 'Approved', slug: 'approve' },
+        request_changes: { status: 'ChangesRequested', slug: 'request_changes' },
+        changes_requested: { status: 'ChangesRequested', slug: 'request_changes' },
+        reject: { status: 'Rejected', slug: 'reject' },
+        rejected: { status: 'Rejected', slug: 'reject' },
+      };
+      const mapped = decisionMap[rawDecision];
+      if (!targetUserId || !mapped) {
+        res.status(400).json({
+          error: 'decision must be approve, request_changes, or reject',
+          code: 'INVALID_DECISION',
+        });
+        return;
+      }
+
+      const store = ctx.getStore();
+      const [company, user, employees] = await Promise.all([
+        store.getCompanyById(cid),
+        store.getUserById(targetUserId),
+        store.listEmployees(cid, '', ''),
+      ]);
+      const emp = employees.find((e) => e.userId === targetUserId);
+      if (!company || !user || !emp) {
+        res.status(404).json({ error: 'Employee profile not found in active company', code: 'NOT_FOUND' });
+        return;
+      }
+
+      const profile = ctx.mobile.getOrCreateProfile(cid, emp);
+      const nowIso = new Date().toISOString();
+      profile.submissionStatus = mapped.status;
+      profile.reviewedBy = p.userId;
+      profile.reviewedAtUtc = nowIso;
+      profile.latestHrComment = comment || `Marked as ${mapped.status}`;
+      profile.updatedAtUtc = nowIso;
+      profile.hrComments.unshift({
+        id: `${emp.id}:${Date.now()}`,
+        authorUserId: p.userId,
+        authorName: p.fullName,
+        decision: mapped.status,
+        comment: comment || `Marked as ${mapped.status}`,
+        createdAtUtc: nowIso,
+      });
+      ctx.mobile.updateProfile(cid, targetUserId, profile);
+
+      if (mapped.status === 'Approved') {
+        await store.updateEmployeeProfile(cid, emp.id, {
+          fullName: profile.fullNameEn || emp.fullName,
+          fullNameAr: profile.fullNameAr || emp.fullNameAr,
+          jobTitle: profile.designation || emp.jobTitle,
+          department: profile.department || emp.department,
+          photoFileId: profile.photoFileId || emp.photoFileId,
+        });
+      }
+
+      ctx.mobile.addNotification({
+        companyId: cid,
+        userId: targetUserId,
+        title:
+          mapped.status === 'Approved'
+            ? 'Profile approved by HR'
+            : mapped.status === 'ChangesRequested'
+              ? 'HR requested profile updates'
+              : 'Profile submission rejected',
+        titleAr:
+          mapped.status === 'Approved'
+            ? 'تم اعتماد ملفك الشخصي من الموارد البشرية'
+            : mapped.status === 'ChangesRequested'
+              ? 'طلبت الموارد البشرية تعديلات على ملفك'
+              : 'تم رفض تحديث الملف الشخصي',
+        body: comment || `Profile status updated to ${mapped.status}.`,
+        bodyAr: comment || `تم تحديث حالة الملف الشخصي إلى ${mapped.status}.`,
+        category: 'profile',
+      });
+
+      await store.appendAudit({
+        companyId: cid,
+        actorUserId: p.userId,
+        actorRole: p.role,
+        action: `mobile.profile_${mapped.slug}`,
+        targetType: 'employee',
+        targetId: emp.id,
+        summary: `HR reviewed mobile profile for ${emp.employeeCode || emp.fullName}: ${mapped.status}`,
+        reason: comment || undefined,
+      });
+
+      res.json({
+        profile: {
+          ...profile,
+          photoUrl: profile.photoFileId ? `/api/v1/mobile/files/${encodeURIComponent(profile.photoFileId)}` : null,
+          documents: profile.documents.map((d) => ({
+            id: d.id,
+            kind: d.kind,
+            fileId: d.fileId,
+            fileName: d.fileName,
+            mimeType: d.mimeType,
+            sizeBytes: d.sizeBytes,
+            uploadedAtUtc: d.uploadedAtUtc,
+            url: d.url || `/api/v1/mobile/files/${encodeURIComponent(d.fileId)}`,
+          })),
+        },
+        submissionStatus: profile.submissionStatus,
+        hrComments: profile.hrComments,
+        latestHrComment: profile.latestHrComment,
+      });
+    }),
+  );
+
+  router.get(
+    '/employees/:employeeId/sessions',
+    authMiddleware,
+    requireModule('employees'),
+    requirePermission('employees:read'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      if (!['SuperAdmin', 'CompanyAdmin', 'HR'].includes(p.role)) {
+        res.status(403).json({ error: 'HR or Admin role required to list employee sessions', code: 'FORBIDDEN' });
+        return;
+      }
+      const cid = p.activeCompanyId;
+      const targetKey = String(req.params.employeeId || '');
+      const store = ctx.getStore();
+      const employees = await store.listEmployees(cid, '', '');
+      const emp = employees.find((e) => e.id === targetKey || e.userId === targetKey || e.employeeCode === targetKey);
+      if (!emp) {
+        res.status(404).json({ error: 'Employee not found in active company', code: 'NOT_FOUND' });
+        return;
+      }
+      const devices = ctx.sessions.listDevicesForUser(emp.userId, p.sessionId, cid);
+      res.json({
+        employeeId: emp.id,
+        userId: emp.userId,
+        employeeCode: emp.employeeCode,
+        devices,
+      });
+    }),
+  );
+
+  router.delete(
+    '/employees/:employeeId/sessions/:sessionId',
+    authMiddleware,
+    requireModule('employees'),
+    requirePermission('employees:write'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      if (!['SuperAdmin', 'CompanyAdmin', 'HR'].includes(p.role)) {
+        res.status(403).json({ error: 'HR or Admin role required to revoke employee sessions', code: 'FORBIDDEN' });
+        return;
+      }
+      const cid = p.activeCompanyId;
+      const targetKey = String(req.params.employeeId || '');
+      const sessionId = String(req.params.sessionId || '');
+      const store = ctx.getStore();
+      const employees = await store.listEmployees(cid, '', '');
+      const emp = employees.find((e) => e.id === targetKey || e.userId === targetKey || e.employeeCode === targetKey);
+      if (!emp) {
+        res.status(404).json({ error: 'Employee not found in active company', code: 'NOT_FOUND' });
+        return;
+      }
+      const ok = ctx.sessions.revokeSessionAsHR(cid, emp.userId, sessionId);
+      if (!ok) {
+        res.status(404).json({ error: 'Device session not found for employee in this company', code: 'SESSION_NOT_FOUND' });
+        return;
+      }
+      await store.appendAudit({
+        companyId: cid,
+        actorUserId: p.userId,
+        actorRole: p.role,
+        action: 'auth.session_revoked_by_hr',
+        targetType: 'device_session',
+        targetId: sessionId,
+        summary: `HR revoked device session for ${emp.employeeCode || emp.fullName}`,
+      });
+      res.json({ revoked: true, sessionId, employeeId: emp.id });
     }),
   );
 
@@ -828,7 +1853,9 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       );
       const temporaryPassword = generateTemporaryPassword();
       const userId = uuidv7();
-      const assignedRole: Role = (['CompanyAdmin', 'HR', 'Manager', 'Employee'].includes(role) ? role : 'Employee') as Role;
+      const assignedRole: Role = (
+        ['CompanyAdmin', 'ProjectAdmin', 'ProjectManager', 'HR', 'Manager', 'Employee'].includes(role) ? role : 'Employee'
+      ) as Role;
 
       await store.createUser({
         id: userId,
@@ -1159,7 +2186,12 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       const company = await store.getCompanyById(cid);
       const allEmployees = await store.listEmployees(cid, '', '');
       const visibleSet = getVisibleTeamUserIds(p, allEmployees);
-      const visibleEmployees = allEmployees.filter((e) => !visibleSet || visibleSet.has(e.userId));
+      const allowedProjects = getAllowedProjectIds(p, allEmployees);
+      const visibleEmployees = allEmployees.filter((e) => {
+        if (visibleSet && !visibleSet.has(e.userId)) return false;
+        if (allowedProjects && !allowedProjects.has(e.workSiteId) && e.userId !== p.userId) return false;
+        return true;
+      });
 
       const startDate =
         typeof req.query.startDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.startDate)
@@ -1372,8 +2404,212 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
   );
 
   // =========================================================================
-  // TASK 8 & TASK 9: Attendance Rules Engine & Geofence Check-in/out
+  // TASK R9 & TASK 8: Attendance Overview, Web Punch Policy & Rules Engine
   // =========================================================================
+
+  router.get(
+    '/attendance/overview',
+    authMiddleware,
+    requireModule('attendance'),
+    requirePermission('attendance:read'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const store = ctx.getStore();
+      const [company, allSites, employees, allAttendance] = await Promise.all([
+        store.getCompanyById(cid),
+        store.listWorkSites(cid),
+        store.listEmployees(cid, '', ''),
+        store.listAttendance(cid),
+      ]);
+
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      const visibleSet = getVisibleTeamUserIds(p, employees);
+      const requestedProjectId =
+        typeof req.query.workSiteId === 'string' && req.query.workSiteId.trim()
+          ? req.query.workSiteId.trim()
+          : '';
+      if (requestedProjectId && allowedProjects && !allowedProjects.has(requestedProjectId)) {
+        res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
+
+      const visibleSites = allowedProjects ? allSites.filter((s) => allowedProjects.has(s.id)) : allSites;
+      const visibleEmployees = employees.filter((e) => {
+        if (visibleSet && !visibleSet.has(e.userId)) return false;
+        if (allowedProjects && !allowedProjects.has(e.workSiteId) && e.userId !== p.userId) return false;
+        return true;
+      });
+
+      const currentEmp = employees.find((e) => e.userId === p.userId);
+      const selectedProject =
+        (requestedProjectId ? visibleSites.find((s) => s.id === requestedProjectId) : undefined) ??
+        (currentEmp?.workSiteId ? visibleSites.find((s) => s.id === currentEmp.workSiteId) : undefined) ??
+        visibleSites.find((s) => s.active) ??
+        visibleSites[0] ??
+        null;
+
+      const tz = selectedProject?.timezone || company?.defaultTimezone || 'Asia/Riyadh';
+      const todayLocal = localDateInTimezone(new Date(), tz);
+      const empByUserId = new Map(employees.map((e) => [e.userId, e]));
+
+      const visibleAttendance = allAttendance.filter((rec) => {
+        if (allowedProjects && !allowedProjects.has(rec.workSiteId)) return false;
+        if (visibleSet && !visibleSet.has(rec.employeeId)) return false;
+        return true;
+      });
+
+      const todayAttendance = visibleAttendance.filter((r) => {
+        const recTz = r.siteTimezone || tz;
+        return localDateInTimezone(new Date(r.checkInUtc), recTz) === todayLocal;
+      });
+
+      const checkedInEmployeeIds = new Set(todayAttendance.filter((r) => !r.checkOutUtc).map((r) => r.employeeId));
+      const checkedOutEmployeeIds = new Set(todayAttendance.filter((r) => Boolean(r.checkOutUtc)).map((r) => r.employeeId));
+
+      const pendingFieldActivities = ctx.attendanceEngine.listFieldActivities({
+        companyId: cid,
+        allowedProjectIds: allowedProjects,
+        status: 'Pending',
+      });
+      const pendingRemoteAttCount = visibleAttendance.filter(
+        (r) => r.approvalStatus === 'pending_review',
+      ).length;
+
+      const openAttendance = await store.findOpenAttendance(cid, p.userId);
+
+      // Build newest-first recent punch activity cards across raw punches + legacy attendance
+      const rawEvents = ctx.attendanceEngine.rawPunches
+        .filter((ev) => {
+          if (ev.companyId !== cid) return false;
+          if (allowedProjects && !allowedProjects.has(ev.workSiteId)) return false;
+          if (visibleSet && !visibleSet.has(ev.employeeId)) return false;
+          return true;
+        })
+        .map((ev) => {
+          const emp = empByUserId.get(ev.employeeId);
+          const site = allSites.find((s) => s.id === ev.workSiteId);
+          return {
+            id: ev.id,
+            employeeId: ev.employeeId,
+            employeeName: emp?.fullName || ev.employeeId,
+            employeePhotoUrl: resolveEmployeePhotoUrl(emp),
+            photoStatus: emp?.photoStatus ?? 'none',
+            direction: ev.punchType === 'check_out' ? ('out' as const) : ('in' as const),
+            punchType: ev.punchType,
+            occurredAtUtc: ev.serverTimeUtc,
+            workSiteId: ev.workSiteId,
+            workSiteName: site?.name || ev.workSiteId,
+            source: ev.source,
+            status: ev.needsReview ? 'flagged' : 'verified',
+            insideZone: ev.geofenceInside ?? true,
+          };
+        });
+
+      const rawIdKeys = new Set(
+        rawEvents.map((e) => `${e.employeeId}:${e.direction}:${e.occurredAtUtc.slice(0, 16)}`),
+      );
+      const legacyEvents: typeof rawEvents = [];
+      for (const r of visibleAttendance) {
+        const emp = empByUserId.get(r.employeeId);
+        const inKey = `${r.employeeId}:in:${r.checkInUtc.slice(0, 16)}`;
+        if (!rawIdKeys.has(inKey)) {
+          legacyEvents.push({
+            id: `${r.id}:in`,
+            employeeId: r.employeeId,
+            employeeName: r.employeeName,
+            employeePhotoUrl: resolveEmployeePhotoUrl(emp),
+            photoStatus: emp?.photoStatus ?? 'none',
+            direction: 'in',
+            punchType: 'check_in',
+            occurredAtUtc: r.checkInUtc,
+            workSiteId: r.workSiteId,
+            workSiteName: r.workSiteName,
+            source: r.source ?? (r.mode === 'remote_no_biometric' ? 'mobile' : 'web'),
+            status:
+              r.approvalStatus === 'pending_review'
+                ? 'pending_review'
+                : r.approvalStatus === 'rejected'
+                  ? 'rejected'
+                  : 'verified',
+            insideZone: r.approvalStatus === 'auto_verified' || r.approvalStatus === 'approved',
+          });
+        }
+        if (r.checkOutUtc) {
+          const outKey = `${r.employeeId}:out:${r.checkOutUtc.slice(0, 16)}`;
+          if (!rawIdKeys.has(outKey)) {
+            legacyEvents.push({
+              id: `${r.id}:out`,
+              employeeId: r.employeeId,
+              employeeName: r.employeeName,
+              employeePhotoUrl: resolveEmployeePhotoUrl(emp),
+              photoStatus: emp?.photoStatus ?? 'none',
+              direction: 'out',
+              punchType: 'check_out',
+              occurredAtUtc: r.checkOutUtc,
+              workSiteId: r.workSiteId,
+              workSiteName: r.workSiteName,
+              source: r.source ?? (r.mode === 'remote_no_biometric' ? 'mobile' : 'web'),
+              status: r.approvalStatus,
+              insideZone: r.approvalStatus === 'auto_verified' || r.approvalStatus === 'approved',
+            });
+          }
+        }
+      }
+
+      const recentPunches = [...rawEvents, ...legacyEvents]
+        .sort((a, b) => b.occurredAtUtc.localeCompare(a.occurredAtUtc))
+        .slice(0, 30);
+
+      const selectedZones = selectedProject
+        ? ctx.geofence.listZones(cid, selectedProject.id)
+        : [];
+
+      const clientIp = extractClientIp(req);
+      const selectedPolicy = selectedProject?.webPunchPolicy ?? 'allow';
+      const webPunchAllowed =
+        !selectedProject
+          ? false
+          : selectedPolicy === 'allow'
+            ? true
+            : selectedPolicy === 'allow_network_only'
+              ? isIpAllowedInCidrs(clientIp, selectedProject.allowedNetworkCidrs)
+              : false;
+
+      res.json({
+        tiles: {
+          todayCheckedIn: checkedInEmployeeIds.size,
+          todayCheckedOut: checkedOutEmployeeIds.size,
+          todayTotal: todayAttendance.length,
+          pendingRemoteReviews: pendingRemoteAttCount + pendingFieldActivities.length,
+          activeEmployees: visibleEmployees.filter((e) => e.active).length,
+          configuredSites: visibleSites.length,
+        },
+        punchSource: 'web',
+        selectedProjectId: selectedProject?.id ?? null,
+        webPunchAllowed,
+        webPunchBlockedMessage: webPunchAllowed ? null : 'Open the Workspace app to punch',
+        webPunchAppLink: '/mobile',
+        projects: visibleSites.map((s) => ({
+          id: s.id,
+          code: s.code,
+          name: s.name,
+          nameAr: s.nameAr,
+          siteType: s.siteType,
+          timezone: s.timezone,
+          latitude: s.latitude,
+          longitude: s.longitude,
+          radiusMeters: s.radiusMeters,
+          active: s.active,
+          webPunchPolicy: s.webPunchPolicy ?? 'allow',
+          allowedNetworkCidrs: s.allowedNetworkCidrs ?? [],
+        })),
+        zones: selectedZones,
+        openAttendance,
+        recentPunches,
+      });
+    }),
+  );
 
   router.post(
     '/attendance/punch',
@@ -1388,22 +2624,51 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       const punchType: PunchType = (
         ['check_in', 'check_out', 'break_start', 'break_end'].includes(b.punchType) ? b.punchType : 'check_in'
       ) as PunchType;
-      const sourceType: PunchSourceType = (
-        ['web', 'mobile', 'manual', 'biometric', 'kiosk', 'qr'].includes(b.source) ? b.source : 'web'
-      ) as PunchSourceType;
+
+      // R9: Server strictly derives punch source from web portal client (never user input)
+      // and NEVER uses or stores coordinates from web punches.
+      const sourceType: PunchSourceType = 'web';
 
       const employees = await store.listEmployees(cid, '', '');
       const emp = employees.find((e) => e.userId === p.userId);
+      const allowedProjects = getAllowedProjectIds(p, employees);
       const siteId = typeof b.workSiteId === 'string' && b.workSiteId ? b.workSiteId : emp?.workSiteId || '';
       const site = await store.getWorkSiteById(cid, siteId);
       if (!site) {
         res.status(400).json({ error: 'Valid work site is required', code: 'INVALID_WORKSITE' });
         return;
       }
+      if (allowedProjects && !allowedProjects.has(site.id)) {
+        res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
       if (punchType === 'check_in' && !site.active) {
         res.status(400).json({
           error: 'This work site is inactive and cannot accept new check-ins.',
           code: 'WORKSITE_INACTIVE',
+        });
+        return;
+      }
+
+      // Enforce R9 per-project web policy
+      const webPolicy = site.webPunchPolicy ?? 'allow';
+      const clientIp = extractClientIp(req);
+      if (webPolicy === 'require_mobile_app') {
+        res.status(403).json({
+          error: 'Open the Workspace app to punch',
+          code: 'WEB_PUNCH_BLOCKED',
+          policy: 'require_mobile_app',
+          appLink: '/mobile',
+        });
+        return;
+      }
+      if (webPolicy === 'allow_network_only' && !isIpAllowedInCidrs(clientIp, site.allowedNetworkCidrs)) {
+        res.status(403).json({
+          error: 'Open the Workspace app to punch',
+          code: 'WEB_NETWORK_BLOCKED',
+          policy: 'allow_network_only',
+          appLink: '/mobile',
+          clientIp,
         });
         return;
       }
@@ -1417,7 +2682,7 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
 
       if (ctx.attendanceEngine.isMonthLocked(cid, workDateLocal)) {
         res.status(409).json({
-          error: `Payroll month ${workDateLocal.slice(0, 7)} is locked; punches and edits are disabled`,
+          error: `Payroll month ${workDateLocal.slice(0, 7)} is locked; punches are disabled`,
           code: 'MONTH_LOCKED',
         });
         return;
@@ -1428,79 +2693,8 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
           ? b.idempotencyKey.trim()
           : `${punchType}:${workDateLocal}:${Math.floor(now.getTime() / 5000)}`;
 
-      const deviceId = typeof b.deviceId === 'string' && b.deviceId.trim() ? b.deviceId.trim() : 'web-browser';
-      const point: LatLng | null =
-        typeof b.latitude === 'number' && typeof b.longitude === 'number'
-          ? { lat: b.latitude, lng: b.longitude }
-          : null;
-
-      let applicableZones = ctx.geofence.getApplicableZones({
-        companyId: cid,
-        workSiteId: site.id,
-        employeeId: p.userId,
-        department: emp?.department,
-        shiftId: emp?.shiftId,
-      });
-      if (applicableZones.length === 0) {
-        applicableZones = [
-          {
-            id: `site:${site.id}`,
-            companyId: cid,
-            workSiteId: site.id,
-            name: site.name,
-            shape: 'circle',
-            centerLat: site.latitude,
-            centerLng: site.longitude,
-            radiusMeters: Math.max(20, site.radiusMeters || 250),
-            vertices: [],
-            outsidePolicy: site.verificationMode === 'remote_reason' ? 'require_reason_and_approval' : 'allow_and_flag',
-            maxAccuracyMeters: 150,
-            temporary: false,
-            assignedEmployeeIds: [],
-            assignedDepartments: [],
-            assignedShiftIds: [],
-            active: true,
-            createdAtUtc: site.createdAtUtc,
-          },
-        ];
-      }
-
-      const lastPunch = ctx.attendanceEngine.getLastPunchForEmployee(cid, p.userId);
-      const isNewDevice = !ctx.attendanceEngine.hasSeenDevice(cid, p.userId, deviceId);
-      const geoDecision = evaluateGeofenceCheck({
-        zones: applicableZones,
-        point,
-        accuracyMeters: typeof b.accuracyMeters === 'number' ? b.accuracyMeters : undefined,
-        deviceTimeUtc: typeof b.deviceTimeUtc === 'string' ? b.deviceTimeUtc : serverTimeUtc,
-        serverTimeUtc,
-        previousPunch:
-          lastPunch && typeof lastPunch.latitude === 'number' && typeof lastPunch.longitude === 'number'
-            ? { lat: lastPunch.latitude, lng: lastPunch.longitude, timeUtc: lastPunch.serverTimeUtc }
-            : null,
-        isNewDevice,
-        isMockedSignal: Boolean(b.isMockedLocation),
-        nowMs: now.getTime(),
-      });
-
+      const deviceId = 'web-browser';
       const remoteNote = typeof b.remoteNote === 'string' ? b.remoteNote.trim() : '';
-      if ((punchType === 'check_in' || punchType === 'check_out') && !geoDecision.inside) {
-        if (geoDecision.policyAction === 'block') {
-          res.status(403).json({
-            error: `Outside assigned geofence "${geoDecision.matchedZoneName || site.name}" (${geoDecision.distanceMeters}m away). Policy blocks outside punches.`,
-            code: 'GEOFENCE_BLOCKED',
-            geofence: geoDecision,
-          });
-          return;
-        }
-        if (geoDecision.policyAction === 'require_reason' && remoteNote.length < 5) {
-          res.status(400).json({
-            error: 'Outside assigned geofence zone: provide a field reason (min 5 characters) for supervisor review',
-            code: 'REMOTE_NOTE_REQUIRED',
-            geofence: geoDecision,
-          });
-          return;
-        }
-      }
 
       const punchSource = new StandardPunchSource(sourceType);
       const normalized = punchSource.normalize({
@@ -1512,26 +2706,21 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         punchType,
         deviceTimeUtc: typeof b.deviceTimeUtc === 'string' ? b.deviceTimeUtc : serverTimeUtc,
         serverTimeUtc,
-        latitude: point?.lat,
-        longitude: point?.lng,
-        accuracyMeters: typeof b.accuracyMeters === 'number' ? b.accuracyMeters : undefined,
         deviceId,
-        photoDataUrl: typeof b.photoDataUrl === 'string' && b.photoDataUrl.length <= 262144 ? b.photoDataUrl : undefined,
         idempotencyKey,
         remoteNote,
-        isMockedLocation: Boolean(b.isMockedLocation),
+        isMockedLocation: false,
       });
 
-      const needsReview = !geoDecision.inside || geoDecision.riskFlags.length > 0;
       const recorded = ctx.attendanceEngine.recordPunch({
         ...normalized,
-        riskFlags: geoDecision.riskFlags,
-        geofenceInside: geoDecision.inside,
-        distanceMeters: geoDecision.distanceMeters,
-        checkedZoneId: geoDecision.matchedZoneId,
-        checkedZoneName: geoDecision.matchedZoneName,
-        checkedZoneSnapshot: geoDecision.matchedZone ?? null,
-        needsReview,
+        riskFlags: [],
+        geofenceInside: true,
+        distanceMeters: null,
+        checkedZoneId: null,
+        checkedZoneName: site.name,
+        checkedZoneSnapshot: null,
+        needsReview: false,
       });
 
       const company = await store.getCompanyById(cid);
@@ -1549,16 +2738,17 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         employeeId: p.userId,
         workDateLocal,
         schedule,
-        reason: `Punch recorded (${punchType} via ${sourceType})`,
+        reason: `Web ${punchType} punch`,
       });
 
+      let attendanceRecordId: string | undefined;
       if (!recorded.deduplicated) {
-        // Sync primary AttendanceRecord table on check_in / check_out
         if (punchType === 'check_in') {
           const open = await store.findOpenAttendance(cid, p.userId);
           if (!open) {
+            attendanceRecordId = uuidv7();
             await store.createAttendance({
-              id: uuidv7(),
+              id: attendanceRecordId,
               companyId: cid,
               employeeId: p.userId,
               employeeName: p.fullName,
@@ -1567,20 +2757,24 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
               siteTimezone: site.timezone,
               checkInUtc: serverTimeUtc,
               checkOutUtc: null,
-              mode: site.siteType === 'remote_area' || !geoDecision.inside ? 'remote_no_biometric' : 'office_geofence',
+              mode: 'office_geofence',
               status: summaryRes.ok && summaryRes.summary.status === 'Late' ? 'late' : 'on_time',
-              approvalStatus: needsReview ? 'pending_review' : 'auto_verified',
-              distanceMeters: geoDecision.distanceMeters,
-              checkedZoneId: geoDecision.matchedZoneId,
-              checkedZoneName: geoDecision.matchedZoneName,
-              checkedZoneSnapshot: geoDecision.matchedZone ?? null,
+              approvalStatus: 'auto_verified',
+              distanceMeters: null,
+              checkedZoneId: null,
+              checkedZoneName: site.name,
+              checkedZoneSnapshot: null,
               remoteNote,
               workedMinutes: 0,
+              source: 'web',
             });
+          } else {
+            attendanceRecordId = open.id;
           }
         } else if (punchType === 'check_out') {
           const open = await store.findOpenAttendance(cid, p.userId);
           if (open) {
+            attendanceRecordId = open.id;
             open.checkOutUtc = serverTimeUtc;
             open.workedMinutes = summaryRes.ok ? summaryRes.summary.workedMinutes : 1;
             open.status = 'checked_out';
@@ -1588,7 +2782,22 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
           }
         }
 
-        // Emit real-time monitoring event (Task 10)
+        const stagesRequired = company?.attendanceWorkflow?.approvalStages ?? 2;
+        ctx.attendanceEngine.upsertDailyApproval({
+          companyId: cid,
+          employeeId: p.userId,
+          employeeName: p.fullName,
+          employeeCode: emp?.employeeCode,
+          workSiteId: site.id,
+          workSiteName: site.name,
+          workDateLocal,
+          attendanceRecordId,
+          stagesRequired,
+          exceptionFlags: [],
+          workedMinutes: summaryRes.ok ? summaryRes.summary.workedMinutes : 0,
+          source: 'web',
+        });
+
         ctx.monitoring.appendEvent(
           {
             companyId: cid,
@@ -1600,11 +2809,8 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
             shiftId: emp?.shiftId,
             type: punchType,
             occurredAtUtc: serverTimeUtc,
-            latitude: point?.lat,
-            longitude: point?.lng,
-            accuracyMeters: typeof b.accuracyMeters === 'number' ? b.accuracyMeters : undefined,
-            insideZone: geoDecision.inside,
-            riskFlags: geoDecision.riskFlags,
+            insideZone: true,
+            riskFlags: [],
           },
           'punch',
         );
@@ -1632,16 +2838,766 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
           action: `attendance.punch_${punchType}`,
           targetType: 'punch',
           targetId: recorded.event.id,
-          summary: `Recorded ${punchType} via ${sourceType} (insideZone=${geoDecision.inside}, flags=${geoDecision.riskFlags.join(',') || 'none'})`,
+          summary: `Recorded web ${punchType} at "${site.name}" (no coordinates collected)`,
         });
       }
 
       res.status(recorded.deduplicated ? 200 : 201).json({
         punch: recorded.event,
+        source: 'web',
         deduplicated: recorded.deduplicated,
-        geofence: geoDecision,
+        geofence: {
+          inside: true,
+          policyAction: 'allow',
+          riskFlags: [],
+          matchedZoneName: site.name,
+        },
         summary: summaryRes.ok ? summaryRes.summary : null,
       });
+    }),
+  );
+
+  // =========================================================================
+  // TASK R7: Project-Scoped 1/2-Stage Attendance Approvals & Field Activity
+  // =========================================================================
+
+  router.get(
+    '/attendance/daily/approvals',
+    authMiddleware,
+    requireModule('attendance'),
+    requirePermission('attendance:read'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const store = ctx.getStore();
+      const [company, employees, attendance] = await Promise.all([
+        store.getCompanyById(cid),
+        store.listEmployees(cid, '', ''),
+        store.listAttendance(cid),
+      ]);
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      const visibleSet = getVisibleTeamUserIds(p, employees);
+      const workSiteId = typeof req.query.workSiteId === 'string' && req.query.workSiteId.trim() ? req.query.workSiteId.trim() : undefined;
+      if (workSiteId && allowedProjects && !allowedProjects.has(workSiteId)) {
+        res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
+
+      const stagesRequired = company?.attendanceWorkflow?.approvalStages ?? 2;
+      const empByUserId = new Map(employees.map((e) => [e.userId, e]));
+      for (const att of attendance) {
+        const emp = empByUserId.get(att.employeeId);
+        const recDate = localDateInTimezone(new Date(att.checkInUtc), att.siteTimezone || company?.defaultTimezone || 'Asia/Riyadh');
+        const flags: ApprovalExceptionCode[] = [];
+        if (att.approvalStatus === 'pending_review') flags.push('outside_zone');
+        if (att.fieldActivityId) flags.push('field_activity');
+        if (!att.checkOutUtc) flags.push('missing_punch');
+        ctx.attendanceEngine.upsertDailyApproval({
+          companyId: cid,
+          employeeId: att.employeeId,
+          employeeName: att.employeeName,
+          employeeCode: emp?.employeeCode,
+          workSiteId: att.workSiteId,
+          workSiteName: att.workSiteName,
+          workDateLocal: recDate,
+          attendanceRecordId: att.id,
+          stagesRequired,
+          exceptionFlags: flags,
+          workedMinutes: att.workedMinutes,
+          source: att.source ?? 'web',
+        });
+      }
+
+      let dateFrom = typeof req.query.dateFrom === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.dateFrom) ? req.query.dateFrom : undefined;
+      let dateTo = typeof req.query.dateTo === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.dateTo) ? req.query.dateTo : undefined;
+      const period = typeof req.query.period === 'string' ? req.query.period.trim().toLowerCase() : '';
+      if (!dateFrom && !dateTo && (period === 'daily' || period === 'weekly' || period === 'monthly')) {
+        const todayStr = localDateInTimezone(new Date(), company?.defaultTimezone || 'Asia/Riyadh');
+        dateTo = todayStr;
+        dateFrom =
+          period === 'daily'
+            ? todayStr
+            : period === 'weekly'
+              ? addDaysToIsoDate(todayStr, -6)
+              : `${todayStr.slice(0, 7)}-01`;
+      }
+      const stateFilter =
+        typeof req.query.state === 'string' &&
+        ['Pending', 'Approved by Project Admin', 'Approved by Project Manager', 'Rejected', 'Returned'].includes(req.query.state)
+          ? (req.query.state as DailyApprovalState)
+          : undefined;
+
+      const items = ctx.attendanceEngine
+        .listDailyApprovals({
+          companyId: cid,
+          allowedProjectIds: allowedProjects,
+          workSiteId,
+          dateFrom,
+          dateTo,
+          state: stateFilter,
+        })
+        .filter((item) => !visibleSet || visibleSet.has(item.employeeId))
+        .map((item) => {
+          const emp = empByUserId.get(item.employeeId);
+          return {
+            ...item,
+            processedPhotoUrl: resolveEmployeePhotoUrl(emp),
+            photoStatus: emp?.photoStatus ?? 'none',
+          };
+        });
+
+      if (req.query.format === 'csv') {
+        const headers = ['Date', 'Employee', 'Project', 'State', 'Exceptions', 'WorkedMinutes', 'Source', 'LockedForPayroll'];
+        const lines = [
+          headers.join(','),
+          ...items.map((r) =>
+            [
+              csvEscape(r.workDateLocal),
+              csvEscape(r.employeeName),
+              csvEscape(r.workSiteName),
+              csvEscape(r.state),
+              csvEscape(r.exceptionFlags.join(';')),
+              csvEscape(r.workedMinutes),
+              csvEscape(r.source || 'web'),
+              csvEscape(r.lockedForPayroll),
+            ].join(','),
+          ),
+        ];
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="daily-approvals-${new Date().toISOString().slice(0, 10)}.csv"`);
+        res.send(lines.join('\n'));
+        return;
+      }
+
+      res.json({
+        items,
+        stagesRequired,
+        fieldActivityApprover: company?.attendanceWorkflow?.fieldActivityApprover ?? 'ProjectManager',
+      });
+    }),
+  );
+
+  router.post(
+    '/attendance/daily/approve-stage1',
+    authMiddleware,
+    requireModule('attendance'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      if (
+        !p.permissions.includes('*') &&
+        !p.permissions.includes('attendance:approve_stage1') &&
+        !p.permissions.includes('attendance:review')
+      ) {
+        res.status(403).json({ error: 'Stage 1 Project Admin approval permission required', code: 'FORBIDDEN' });
+        return;
+      }
+      const cid = p.activeCompanyId;
+      const store = ctx.getStore();
+      const [company, employees] = await Promise.all([
+        store.getCompanyById(cid),
+        store.listEmployees(cid, '', ''),
+      ]);
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      const stagesRequired = company?.attendanceWorkflow?.approvalStages ?? 2;
+      const ids: string[] = Array.isArray(req.body?.ids)
+        ? req.body.ids.map(String)
+        : typeof req.body?.id === 'string' && req.body.id
+          ? [req.body.id]
+          : [];
+      if (ids.length === 0) {
+        res.status(400).json({ error: 'id or ids[] is required', code: 'INVALID_INPUT' });
+        return;
+      }
+
+      const updated = [];
+      const errors = [];
+      for (const id of ids) {
+        const target = Array.from(ctx.attendanceEngine.dailyApprovals.values()).find(
+          (r) => r.companyId === cid && r.id === id,
+        );
+        if (target && allowedProjects && !allowedProjects.has(target.workSiteId)) {
+          res.status(403).json({ error: 'Cannot approve records outside your assigned project(s)', code: 'PROJECT_FORBIDDEN' });
+          return;
+        }
+        const out = ctx.attendanceEngine.approveStage1({
+          companyId: cid,
+          id,
+          actorUserId: p.userId,
+          actorName: p.fullName,
+          stagesRequired,
+        });
+        if (out.ok) {
+          updated.push(out.record);
+        } else {
+          errors.push({ id, code: out.code, error: out.error });
+        }
+      }
+
+      await store.appendAudit({
+        companyId: cid,
+        actorUserId: p.userId,
+        actorRole: p.role,
+        action: 'attendance.stage1_approved',
+        targetType: 'daily_approval',
+        targetId: ids[0],
+        summary: `Stage 1 approved ${updated.length} daily record(s) (stagesRequired=${stagesRequired})`,
+      });
+      res.json({ updatedCount: updated.length, updated, errors });
+    }),
+  );
+
+  router.post(
+    '/attendance/daily/bulk-approve',
+    authMiddleware,
+    requireModule('attendance'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      if (
+        !p.permissions.includes('*') &&
+        !p.permissions.includes('attendance:approve_stage1') &&
+        !p.permissions.includes('attendance:review')
+      ) {
+        res.status(403).json({ error: 'Bulk approval permission required', code: 'FORBIDDEN' });
+        return;
+      }
+      const cid = p.activeCompanyId;
+      const store = ctx.getStore();
+      const [company, employees] = await Promise.all([
+        store.getCompanyById(cid),
+        store.listEmployees(cid, '', ''),
+      ]);
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      const stagesRequired = company?.attendanceWorkflow?.approvalStages ?? 2;
+      const b = req.body ?? {};
+      const workSiteId = typeof b.workSiteId === 'string' && b.workSiteId.trim() ? b.workSiteId.trim() : undefined;
+      if (workSiteId && allowedProjects && !allowedProjects.has(workSiteId)) {
+        res.status(403).json({ error: 'Cannot bulk approve outside your assigned project(s)', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
+
+      const approveIds: string[] = Array.isArray(b.ids) ? b.ids.map(String) : [];
+      const rejectIds: string[] = Array.isArray(b.rejectIds) ? b.rejectIds.map(String) : [];
+      const rejectReason = typeof b.reason === 'string' && b.reason.trim() ? b.reason.trim() : 'Bulk rejected during daily review';
+
+      if (b.approveClean === true) {
+        const cleanRecords = ctx.attendanceEngine.listDailyApprovals({
+          companyId: cid,
+          allowedProjectIds: allowedProjects,
+          workSiteId,
+          dateFrom: typeof b.dateFrom === 'string' ? b.dateFrom : undefined,
+          dateTo: typeof b.dateTo === 'string' ? b.dateTo : undefined,
+        }).filter((r) => !r.hasException && !r.lockedForPayroll && (r.state === 'Pending' || r.state === 'Returned'));
+        for (const r of cleanRecords) {
+          if (!approveIds.includes(r.id)) approveIds.push(r.id);
+        }
+      }
+
+      for (const id of [...approveIds, ...rejectIds]) {
+        const target = Array.from(ctx.attendanceEngine.dailyApprovals.values()).find(
+          (r) => r.companyId === cid && r.id === id,
+        );
+        if (target && allowedProjects && !allowedProjects.has(target.workSiteId)) {
+          res.status(403).json({ error: 'Cannot modify records outside your assigned project(s)', code: 'PROJECT_FORBIDDEN' });
+          return;
+        }
+      }
+
+      const approved = [];
+      const rejected = [];
+      for (const id of approveIds) {
+        const resA = ctx.attendanceEngine.approveStage1({
+          companyId: cid,
+          id,
+          actorUserId: p.userId,
+          actorName: p.fullName,
+          stagesRequired,
+        });
+        if (resA.ok) approved.push(resA.record);
+      }
+      for (const id of rejectIds) {
+        const resR = ctx.attendanceEngine.rejectDailyApproval({
+          companyId: cid,
+          id,
+          actorUserId: p.userId,
+          actorName: p.fullName,
+          reason: rejectReason,
+        });
+        if (resR.ok) rejected.push(resR.record);
+      }
+
+      await store.appendAudit({
+        companyId: cid,
+        actorUserId: p.userId,
+        actorRole: p.role,
+        action: 'attendance.bulk_reviewed',
+        targetType: 'daily_approval',
+        targetId: workSiteId || cid,
+        summary: `Bulk review: approved ${approved.length}, rejected ${rejected.length}`,
+      });
+
+      res.json({ approvedCount: approved.length, rejectedCount: rejected.length, approved, rejected });
+    }),
+  );
+
+  router.post(
+    '/attendance/daily/approve-stage2',
+    authMiddleware,
+    requireModule('attendance'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      if (
+        !p.permissions.includes('*') &&
+        !p.permissions.includes('attendance:approve_stage2') &&
+        !['SuperAdmin', 'CompanyAdmin', 'HR'].includes(p.role)
+      ) {
+        res.status(403).json({ error: 'Stage 2 Project Manager approval permission required', code: 'FORBIDDEN' });
+        return;
+      }
+      const cid = p.activeCompanyId;
+      const store = ctx.getStore();
+      const employees = await store.listEmployees(cid, '', '');
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      const b = req.body ?? {};
+      const workSiteId = typeof b.workSiteId === 'string' && b.workSiteId.trim() ? b.workSiteId.trim() : undefined;
+      if (workSiteId && allowedProjects && !allowedProjects.has(workSiteId)) {
+        res.status(403).json({ error: 'Cannot approve period outside assigned project(s)', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
+
+      let ids: string[] = Array.isArray(b.ids) ? b.ids.map(String) : [];
+      if (ids.length === 0 && (workSiteId || b.dateFrom || b.dateTo)) {
+        ids = ctx.attendanceEngine
+          .listDailyApprovals({
+            companyId: cid,
+            allowedProjectIds: allowedProjects,
+            workSiteId,
+            dateFrom: typeof b.dateFrom === 'string' ? b.dateFrom : undefined,
+            dateTo: typeof b.dateTo === 'string' ? b.dateTo : undefined,
+          })
+          .filter((r) => !r.lockedForPayroll && r.state === 'Approved by Project Admin')
+          .map((r) => r.id);
+      }
+
+      for (const id of ids) {
+        const target = Array.from(ctx.attendanceEngine.dailyApprovals.values()).find(
+          (r) => r.companyId === cid && r.id === id,
+        );
+        if (target && allowedProjects && !allowedProjects.has(target.workSiteId)) {
+          res.status(403).json({ error: 'Cannot approve records outside assigned project(s)', code: 'PROJECT_FORBIDDEN' });
+          return;
+        }
+      }
+
+      const out = ctx.attendanceEngine.approveStage2({
+        companyId: cid,
+        ids,
+        actorUserId: p.userId,
+        actorName: p.fullName,
+      });
+
+      await store.appendAudit({
+        companyId: cid,
+        actorUserId: p.userId,
+        actorRole: p.role,
+        action: 'attendance.stage2_finalized',
+        targetType: 'daily_approval',
+        targetId: workSiteId || cid,
+        summary: `Stage 2 finalized & locked ${out.updated.length} record(s) for payroll`,
+      });
+
+      res.json({ updatedCount: out.updated.length, updated: out.updated, skipped: out.skipped });
+    }),
+  );
+
+  router.post(
+    '/attendance/daily/return',
+    authMiddleware,
+    requireModule('attendance'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      if (
+        !p.permissions.includes('*') &&
+        !p.permissions.includes('attendance:approve_stage2') &&
+        !['SuperAdmin', 'CompanyAdmin', 'HR'].includes(p.role)
+      ) {
+        res.status(403).json({ error: 'Project Manager permission required to return records', code: 'FORBIDDEN' });
+        return;
+      }
+      const cid = p.activeCompanyId;
+      const store = ctx.getStore();
+      const employees = await store.listEmployees(cid, '', '');
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      const id = String(req.body?.id || '');
+      const comment = typeof req.body?.comment === 'string' ? req.body.comment.trim() : '';
+      if (!id || comment.length < 3) {
+        res.status(400).json({ error: 'id and return comment (min 3 characters) are required', code: 'INVALID_INPUT' });
+        return;
+      }
+      const existing = Array.from(ctx.attendanceEngine.dailyApprovals.values()).find(
+        (r) => r.companyId === cid && r.id === id,
+      );
+      if (existing && allowedProjects && !allowedProjects.has(existing.workSiteId)) {
+        res.status(403).json({ error: 'Cannot return records outside assigned project(s)', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
+      const out = ctx.attendanceEngine.returnToProjectAdmin({
+        companyId: cid,
+        id,
+        actorUserId: p.userId,
+        actorName: p.fullName,
+        comment,
+      });
+      if (!out.ok) {
+        res.status(out.code === 'LOCKED_FOR_PAYROLL' ? 409 : 404).json({ error: out.error, code: out.code });
+        return;
+      }
+      if (out.record.stage1By) {
+        ctx.attendanceEngine.pushNotification({
+          companyId: cid,
+          recipientUserId: out.record.stage1By,
+          title: 'Daily attendance returned by Project Manager',
+          message: `${out.record.employeeName} (${out.record.workDateLocal}) was returned: ${comment}`,
+          category: 'approval',
+          relatedId: out.record.id,
+        });
+      }
+      await store.appendAudit({
+        companyId: cid,
+        actorUserId: p.userId,
+        actorRole: p.role,
+        action: 'attendance.stage2_returned',
+        targetType: 'daily_approval',
+        targetId: id,
+        summary: `Returned ${out.record.workDateLocal} record for ${out.record.employeeName} to Project Admin`,
+        reason: comment,
+      });
+      res.json(out.record);
+    }),
+  );
+
+  router.post(
+    '/attendance/daily/reject',
+    authMiddleware,
+    requireModule('attendance'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      if (
+        !p.permissions.includes('*') &&
+        !p.permissions.includes('attendance:approve_stage1') &&
+        !p.permissions.includes('attendance:approve_stage2') &&
+        !p.permissions.includes('attendance:review')
+      ) {
+        res.status(403).json({ error: 'Approval review permission required to reject records', code: 'FORBIDDEN' });
+        return;
+      }
+      const cid = p.activeCompanyId;
+      const store = ctx.getStore();
+      const employees = await store.listEmployees(cid, '', '');
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      const id = String(req.body?.id || '');
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+      if (!id || reason.length < 3) {
+        res.status(400).json({ error: 'id and rejection reason (min 3 characters) are required', code: 'INVALID_INPUT' });
+        return;
+      }
+      const existing = Array.from(ctx.attendanceEngine.dailyApprovals.values()).find(
+        (r) => r.companyId === cid && r.id === id,
+      );
+      if (existing && allowedProjects && !allowedProjects.has(existing.workSiteId)) {
+        res.status(403).json({ error: 'Cannot reject records outside assigned project(s)', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
+      const out = ctx.attendanceEngine.rejectDailyApproval({
+        companyId: cid,
+        id,
+        actorUserId: p.userId,
+        actorName: p.fullName,
+        reason,
+      });
+      if (!out.ok) {
+        res.status(out.code === 'LOCKED_FOR_PAYROLL' ? 409 : 404).json({ error: out.error, code: out.code });
+        return;
+      }
+      ctx.attendanceEngine.pushNotification({
+        companyId: cid,
+        recipientUserId: out.record.employeeId,
+        title: 'Daily attendance rejected',
+        message: `Your attendance for ${out.record.workDateLocal} was rejected: ${reason}`,
+        category: 'approval',
+        relatedId: out.record.id,
+      });
+      await store.appendAudit({
+        companyId: cid,
+        actorUserId: p.userId,
+        actorRole: p.role,
+        action: 'attendance.daily_rejected',
+        targetType: 'daily_approval',
+        targetId: id,
+        summary: `Rejected daily attendance for ${out.record.employeeName} (${out.record.workDateLocal})`,
+        reason,
+      });
+      res.json(out.record);
+    }),
+  );
+
+  router.post(
+    '/attendance/daily/correct',
+    authMiddleware,
+    requireModule('attendance'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      if (
+        !p.permissions.includes('*') &&
+        !p.permissions.includes('attendance:approve_stage2') &&
+        !['SuperAdmin', 'CompanyAdmin', 'HR'].includes(p.role)
+      ) {
+        res.status(403).json({ error: 'Reasoned correction of locked days requires Project Manager, HR, or Admin', code: 'FORBIDDEN' });
+        return;
+      }
+      const cid = p.activeCompanyId;
+      const store = ctx.getStore();
+      const employees = await store.listEmployees(cid, '', '');
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      const { id, nextState, reason } = req.body ?? {};
+      const validStates: DailyApprovalState[] = [
+        'Pending',
+        'Approved by Project Admin',
+        'Approved by Project Manager',
+        'Rejected',
+        'Returned',
+      ];
+      if (typeof id !== 'string' || !id || !validStates.includes(nextState)) {
+        res.status(400).json({ error: 'Valid id and nextState are required', code: 'INVALID_INPUT' });
+        return;
+      }
+      const existing = Array.from(ctx.attendanceEngine.dailyApprovals.values()).find(
+        (r) => r.companyId === cid && r.id === id,
+      );
+      if (existing && allowedProjects && !allowedProjects.has(existing.workSiteId)) {
+        res.status(403).json({ error: 'Cannot correct records outside assigned project(s)', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
+      const out = ctx.attendanceEngine.correctLockedApproval({
+        companyId: cid,
+        id,
+        actorUserId: p.userId,
+        actorName: p.fullName,
+        actorRole: p.role,
+        nextState,
+        reason: typeof reason === 'string' ? reason : '',
+      });
+      if (!out.ok) {
+        res.status(out.code === 'REASON_REQUIRED' ? 400 : 404).json({ error: out.error, code: out.code });
+        return;
+      }
+      await store.appendAudit({
+        companyId: cid,
+        actorUserId: p.userId,
+        actorRole: p.role,
+        action: 'attendance.locked_day_corrected',
+        targetType: 'daily_approval',
+        targetId: id,
+        summary: `Applied reasoned correction to locked payroll day ${out.record.workDateLocal} -> ${nextState}`,
+        reason: String(reason).trim(),
+      });
+      res.json(out.record);
+    }),
+  );
+
+  router.get(
+    '/attendance/field-activities',
+    authMiddleware,
+    requireModule('attendance'),
+    requirePermission('attendance:read'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const store = ctx.getStore();
+      const employees = await store.listEmployees(cid, '', '');
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      const empByUserId = new Map(employees.map((e) => [e.userId, e]));
+      const statusFilter =
+        typeof req.query.status === 'string' && ['Pending', 'Approved', 'Rejected'].includes(req.query.status)
+          ? (req.query.status as 'Pending' | 'Approved' | 'Rejected')
+          : undefined;
+      const items = ctx.attendanceEngine
+        .listFieldActivities({
+          companyId: cid,
+          allowedProjectIds: p.role === 'Employee' ? null : allowedProjects,
+          employeeId: p.role === 'Employee' ? p.userId : undefined,
+          status: statusFilter,
+        })
+        .map((fa) => {
+          const emp = empByUserId.get(fa.employeeId);
+          return {
+            ...fa,
+            processedPhotoUrl: resolveEmployeePhotoUrl(emp),
+            photoStatus: emp?.photoStatus ?? 'none',
+          };
+        });
+      res.json({ items, categories: FIELD_ACTIVITY_CATEGORIES });
+    }),
+  );
+
+  router.post(
+    '/attendance/field-activities/:id/review',
+    authMiddleware,
+    requireModule('attendance'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const id = String(req.params.id || '');
+      const store = ctx.getStore();
+      const [company, employees] = await Promise.all([
+        store.getCompanyById(cid),
+        store.listEmployees(cid, '', ''),
+      ]);
+      const configuredApprover = company?.attendanceWorkflow?.fieldActivityApprover ?? 'ProjectManager';
+      const isGlobalAdmin = ['SuperAdmin', 'CompanyAdmin'].includes(p.role);
+      const canApprove =
+        isGlobalAdmin ||
+        (configuredApprover === 'ProjectManager' && (p.role === 'ProjectManager' || p.role === 'Manager' || p.permissions.includes('attendance:approve_stage2'))) ||
+        (configuredApprover === 'ProjectAdmin' && (p.role === 'ProjectAdmin' || p.permissions.includes('attendance:approve_stage1'))) ||
+        (configuredApprover === 'HR' && (p.role === 'HR' || p.permissions.includes('attendance:review')));
+      if (!canApprove) {
+        res.status(403).json({
+          error: `Only ${configuredApprover} or Admin can approve/reject field activity requests`,
+          code: 'FORBIDDEN',
+        });
+        return;
+      }
+
+      const fa = ctx.attendanceEngine.fieldActivities.get(id);
+      if (!fa || fa.companyId !== cid) {
+        res.status(404).json({ error: 'Field activity request not found', code: 'NOT_FOUND' });
+        return;
+      }
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      if (allowedProjects && !allowedProjects.has(fa.workSiteId)) {
+        res.status(403).json({ error: 'Cannot review field activity outside assigned project(s)', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
+      const rawDecision = String(req.body?.decision || '').trim().toLowerCase();
+      const decision: 'Approved' | 'Rejected' | null =
+        rawDecision === 'approved' || rawDecision === 'approve'
+          ? 'Approved'
+          : rawDecision === 'rejected' || rawDecision === 'reject'
+            ? 'Rejected'
+            : null;
+      if (!decision) {
+        res.status(400).json({ error: 'decision must be "Approved" or "Rejected"', code: 'INVALID_DECISION' });
+        return;
+      }
+      const comment = typeof req.body?.comment === 'string' ? req.body.comment.trim() : '';
+      const out = ctx.attendanceEngine.reviewFieldActivity({
+        companyId: cid,
+        id,
+        decision,
+        actorUserId: p.userId,
+        actorName: p.fullName,
+        comment,
+      });
+      if (!out.ok) {
+        res.status(404).json({ error: out.error, code: out.code });
+        return;
+      }
+
+      if (fa.attendanceRecordId) {
+        const att = await store.getAttendanceById(cid, fa.attendanceRecordId);
+        if (att) {
+          att.fieldActivityStatus = decision === 'Approved' ? 'approved' : 'rejected';
+          att.approvalStatus = decision === 'Approved' ? 'approved' : 'rejected';
+          att.reviewedBy = p.userId;
+          att.reviewedAtUtc = new Date().toISOString();
+          await store.updateAttendance(att);
+        }
+      }
+
+      const emp = employees.find((e) => e.userId === fa.employeeId);
+      const schedule = resolveEmployeeSchedule({
+        store: ctx.scheduling,
+        companyId: cid,
+        employeeId: fa.employeeId,
+        dateStr: fa.workDateLocal,
+        siteId: fa.workSiteId,
+        companyWeekendDays: company?.weekendDays,
+      });
+      const summaryRes = ctx.attendanceEngine.recalculateDaily({
+        companyId: cid,
+        employeeId: fa.employeeId,
+        workDateLocal: fa.workDateLocal,
+        schedule,
+        reason: `Field activity ${decision} (${fa.category})`,
+      });
+
+      const approvalRec = Array.from(ctx.attendanceEngine.dailyApprovals.values()).find(
+        (r) => r.companyId === cid && r.employeeId === fa.employeeId && r.workDateLocal === fa.workDateLocal,
+      );
+      if (approvalRec) {
+        if (decision === 'Approved') {
+          approvalRec.exceptionFlags = approvalRec.exceptionFlags.filter((f) => f !== 'field_activity' && f !== 'outside_zone');
+          approvalRec.hasException = approvalRec.exceptionFlags.length > 0;
+        } else {
+          approvalRec.state = 'Rejected';
+          approvalRec.rejectedBy = p.userId;
+          approvalRec.rejectedByName = p.fullName;
+          approvalRec.rejectedReason = comment || 'Field activity rejected';
+          approvalRec.rejectedAtUtc = new Date().toISOString();
+        }
+      }
+
+      ctx.attendanceEngine.pushNotification({
+        companyId: cid,
+        recipientUserId: fa.employeeId,
+        title: decision === 'Approved' ? 'Field activity approved (On Duty)' : 'Field activity rejected',
+        message:
+          decision === 'Approved'
+            ? `Your ${fa.category} at "${fa.workSiteName}" (${fa.workDateLocal}) was approved as on-duty.`
+            : `Your ${fa.category} at "${fa.workSiteName}" (${fa.workDateLocal}) was rejected${comment ? `: ${comment}` : '.'}`,
+        category: 'field_activity',
+        relatedId: fa.id,
+      });
+      ctx.mobile.addNotification({
+        companyId: cid,
+        userId: fa.employeeId,
+        title: decision === 'Approved' ? 'Field activity approved' : 'Field activity rejected',
+        titleAr: decision === 'Approved' ? 'تمت الموافقة على النشاط الميداني' : 'تم رفض النشاط الميداني',
+        body:
+          decision === 'Approved'
+            ? `Approved ${fa.category} on ${fa.workDateLocal} as on-duty.`
+            : `Rejected ${fa.category} on ${fa.workDateLocal}.`,
+        bodyAr:
+          decision === 'Approved'
+            ? `تم اعتماد ${fa.category} بتاريخ ${fa.workDateLocal}.`
+            : `تم رفض ${fa.category} بتاريخ ${fa.workDateLocal}.`,
+        category: 'punch',
+      });
+
+      await store.appendAudit({
+        companyId: cid,
+        actorUserId: p.userId,
+        actorRole: p.role,
+        action: `attendance.field_activity_${decision.toLowerCase()}`,
+        targetType: 'field_activity',
+        targetId: fa.id,
+        summary: `${decision} field activity (${fa.category}) for ${emp?.fullName || fa.employeeName}`,
+        reason: comment || undefined,
+      });
+
+      res.json({
+        fieldActivity: out.record,
+        summary: summaryRes.ok ? summaryRes.summary : null,
+      });
+    }),
+  );
+
+  router.get(
+    '/notifications',
+    authMiddleware,
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const items = ctx.attendanceEngine.listNotifications(p.activeCompanyId, p.userId);
+      res.json({ items });
     }),
   );
 
@@ -1965,10 +3921,20 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
     requireModule('geofence'),
     requirePermission('geofence:read'),
     asyncHandler(async (req, res) => {
-      const cid = req.principal!.activeCompanyId;
-      const workSiteId = typeof req.query.workSiteId === 'string' ? req.query.workSiteId : undefined;
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const workSiteId = typeof req.query.workSiteId === 'string' && req.query.workSiteId ? req.query.workSiteId : undefined;
+      const employees = await ctx.getStore().listEmployees(cid, '', '');
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      if (workSiteId && allowedProjects && !allowedProjects.has(workSiteId)) {
+        res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
+      const zones = ctx.geofence
+        .listZones(cid, workSiteId)
+        .filter((z) => !allowedProjects || allowedProjects.has(z.workSiteId));
       res.json({
-        zones: ctx.geofence.listZones(cid, workSiteId),
+        zones,
         mapProvider: ctx.geofence.mapProvider,
         spoofNotice: BROWSER_LOCATION_SPOOF_NOTICE,
       });
@@ -1986,6 +3952,12 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       const b = req.body ?? {};
       if (typeof b.name !== 'string' || !b.name.trim() || typeof b.workSiteId !== 'string' || !b.workSiteId) {
         res.status(400).json({ error: 'Zone name and workSiteId are required', code: 'INVALID_ZONE' });
+        return;
+      }
+      const employees = await ctx.getStore().listEmployees(cid, '', '');
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      if (allowedProjects && !allowedProjects.has(b.workSiteId)) {
+        res.status(403).json({ error: 'Cannot create geofence zone outside assigned project(s)', code: 'PROJECT_FORBIDDEN' });
         return;
       }
       const shape = b.shape === 'polygon' ? ('polygon' as const) : ('circle' as const);
@@ -2044,6 +4016,12 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
     const existing = ctx.geofence.listZones(cid).find((z) => z.id === id);
     if (!existing) {
       res.status(404).json({ error: 'Geofence zone not found', code: 'NOT_FOUND' });
+      return;
+    }
+    const employees = await ctx.getStore().listEmployees(cid, '', '');
+    const allowedProjects = getAllowedProjectIds(p, employees);
+    if (allowedProjects && !allowedProjects.has(existing.workSiteId)) {
+      res.status(403).json({ error: 'Cannot edit geofence zone outside assigned project(s)', code: 'PROJECT_FORBIDDEN' });
       return;
     }
 
@@ -2186,6 +4164,15 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       const p = req.principal!;
       const cid = p.activeCompanyId;
       const id = String(req.params.id || '');
+      const existing = ctx.geofence.listZones(cid).find((z) => z.id === id);
+      if (existing) {
+        const employees = await ctx.getStore().listEmployees(cid, '', '');
+        const allowedProjects = getAllowedProjectIds(p, employees);
+        if (allowedProjects && !allowedProjects.has(existing.workSiteId)) {
+          res.status(403).json({ error: 'Cannot delete geofence zone outside assigned project(s)', code: 'PROJECT_FORBIDDEN' });
+          return;
+        }
+      }
       const ok = ctx.geofence.deleteZone(cid, id);
       if (!ok) {
         res.status(404).json({ error: 'Geofence zone not found', code: 'NOT_FOUND' });
@@ -2272,13 +4259,22 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       const p = req.principal!;
       const cid = p.activeCompanyId;
       const store = ctx.getStore();
-      const employees = await store.listEmployees(cid, '', '');
-      const sites = await store.listWorkSites(cid);
-      const siteMap = new Map(sites.map((s) => [s.id, s]));
+      const [employees, sites] = await Promise.all([
+        store.listEmployees(cid, '', ''),
+        store.listWorkSites(cid),
+      ]);
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      const visibleSites = allowedProjects ? sites.filter((s) => allowedProjects.has(s.id)) : sites;
+      const siteMap = new Map(visibleSites.map((s) => [s.id, s]));
       const visibleSet = getVisibleTeamUserIds(p, employees);
+      const workSiteFilter = typeof req.query.workSiteId === 'string' && req.query.workSiteId ? req.query.workSiteId : undefined;
+      if (workSiteFilter && allowedProjects && !allowedProjects.has(workSiteFilter)) {
+        res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
 
       const expectedEmployees: ExpectedEmployeeMeta[] = employees
-        .filter((e) => e.active && (!visibleSet || visibleSet.has(e.userId)))
+        .filter((e) => e.active && (!visibleSet || visibleSet.has(e.userId)) && (!allowedProjects || allowedProjects.has(e.workSiteId)))
         .map((e) => ({
           employeeId: e.userId,
           employeeName: e.fullName,
@@ -2290,13 +4286,17 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
           consentAccepted: Boolean(e.consentRecordedAtUtc),
         }));
 
+      const scopedEvents = ctx.monitoring.events.filter(
+        (ev) => !allowedProjects || allowedProjects.has(ev.workSiteId),
+      );
+
       const snapshot = rebuildSnapshotFromEvents({
         companyId: cid,
         expectedEmployees,
-        events: ctx.monitoring.events,
+        events: scopedEvents,
         staleThresholdMinutes: Number(req.query.staleMinutes) || 15,
         filters: {
-          workSiteId: typeof req.query.workSiteId === 'string' && req.query.workSiteId ? req.query.workSiteId : undefined,
+          workSiteId: workSiteFilter,
           department: typeof req.query.department === 'string' && req.query.department ? req.query.department : undefined,
           shiftId: typeof req.query.shiftId === 'string' && req.query.shiftId ? req.query.shiftId : undefined,
         },
@@ -2305,7 +4305,7 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       res.json({
         snapshot,
         mapProvider: ctx.geofence.mapProvider,
-        workSites: sites,
+        workSites: visibleSites,
       });
     }),
   );
@@ -2319,9 +4319,13 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       const p = req.principal!;
       const cid = p.activeCompanyId;
       const store = ctx.getStore();
-      const employees = await store.listEmployees(cid, '', '');
-      const sites = await store.listWorkSites(cid);
-      const siteMap = new Map(sites.map((s) => [s.id, s]));
+      const [employees, sites] = await Promise.all([
+        store.listEmployees(cid, '', ''),
+        store.listWorkSites(cid),
+      ]);
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      const visibleSites = allowedProjects ? sites.filter((s) => allowedProjects.has(s.id)) : sites;
+      const siteMap = new Map(visibleSites.map((s) => [s.id, s]));
       const visibleSet = getVisibleTeamUserIds(p, employees);
 
       res.setHeader('Content-Type', 'text/event-stream');
@@ -2330,7 +4334,7 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       res.flushHeaders?.();
 
       const expectedEmployees: ExpectedEmployeeMeta[] = employees
-        .filter((e) => e.active && (!visibleSet || visibleSet.has(e.userId)))
+        .filter((e) => e.active && (!visibleSet || visibleSet.has(e.userId)) && (!allowedProjects || allowedProjects.has(e.workSiteId)))
         .map((e) => ({
           employeeId: e.userId,
           employeeName: e.fullName,
@@ -2345,13 +4349,14 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       const initial = rebuildSnapshotFromEvents({
         companyId: cid,
         expectedEmployees,
-        events: ctx.monitoring.events,
+        events: ctx.monitoring.events.filter((ev) => !allowedProjects || allowedProjects.has(ev.workSiteId)),
       });
       res.write(`event: snapshot\ndata: ${JSON.stringify(initial)}\n\n`);
 
       const unsub = ctx.monitoring.publisher.subscribe(cid, (msg) => {
-        const ev = msg.payload as { employeeId?: string };
+        const ev = msg.payload as { employeeId?: string; workSiteId?: string };
         if (visibleSet && ev?.employeeId && !visibleSet.has(ev.employeeId)) return;
+        if (allowedProjects && ev?.workSiteId && !allowedProjects.has(ev.workSiteId)) return;
         res.write(`event: ${msg.event}\ndata: ${JSON.stringify(msg)}\n\n`);
       });
 
@@ -2461,13 +4466,21 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       const p = req.principal!;
       const cid = p.activeCompanyId;
       const store = ctx.getStore();
-      const employees = await store.listEmployees(cid, '', '');
-      const sites = await store.listWorkSites(cid);
+      const [employees, sites] = await Promise.all([
+        store.listEmployees(cid, '', ''),
+        store.listWorkSites(cid),
+      ]);
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      const workSiteFilter = typeof req.query.workSiteId === 'string' && req.query.workSiteId ? req.query.workSiteId : undefined;
+      if (workSiteFilter && allowedProjects && !allowedProjects.has(workSiteFilter)) {
+        res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
       const siteMap = new Map(sites.map((s) => [s.id, s]));
       const visibleSet = getVisibleTeamUserIds(p, employees);
 
       const expectedEmployees: ExpectedEmployeeMeta[] = employees
-        .filter((e) => e.active && (!visibleSet || visibleSet.has(e.userId)))
+        .filter((e) => e.active && (!visibleSet || visibleSet.has(e.userId)) && (!allowedProjects || allowedProjects.has(e.workSiteId)))
         .map((e) => ({
           employeeId: e.userId,
           employeeName: e.fullName,
@@ -2482,9 +4495,9 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       const snapshot = rebuildSnapshotFromEvents({
         companyId: cid,
         expectedEmployees,
-        events: ctx.monitoring.events,
+        events: ctx.monitoring.events.filter((ev) => !allowedProjects || allowedProjects.has(ev.workSiteId)),
         filters: {
-          workSiteId: typeof req.query.workSiteId === 'string' && req.query.workSiteId ? req.query.workSiteId : undefined,
+          workSiteId: workSiteFilter,
           department: typeof req.query.department === 'string' && req.query.department ? req.query.department : undefined,
         },
       });

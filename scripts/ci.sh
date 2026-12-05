@@ -8,6 +8,12 @@ echo "==> Running frontend typecheck and production build"
 npm run lint
 npm run build
 
+echo "==> Running Node server and mobile API test suite"
+for test_file in server/tests/*.test.ts; do
+  echo "  -> $test_file"
+  node --experimental-strip-types --test "$test_file"
+done
+
 if command -v go >/dev/null 2>&1; then
   echo "==> Running Go vet and tests"
   go vet ./...
@@ -17,3 +23,4 @@ else
 fi
 
 echo "==> CI checks completed"
+

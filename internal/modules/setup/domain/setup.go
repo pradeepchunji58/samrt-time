@@ -37,6 +37,7 @@ type AdminStep struct {
 type CompanyStep struct {
 	Name            string   `json:"name"`
 	Slug            string   `json:"slug"`
+	Code            string   `json:"code,omitempty"`
 	LogoDataURL     string   `json:"logoDataUrl,omitempty"`
 	DefaultTimezone string   `json:"defaultTimezone"`
 	DefaultLanguage string   `json:"defaultLanguage"`

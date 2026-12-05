@@ -26,6 +26,9 @@ func runCompanyRepoContract(t *testing.T, repo repository.CompanyRepository) {
 		ID:              id.MustNewV7(),
 		Name:            "Desert Logistics LLC",
 		Slug:            "desert-logistics-" + id.MustNewV7()[:8],
+		Code:            "DESRT",
+		AppName:         domain.DefaultAppName,
+		WorkSiteLabel:   domain.DefaultWorkSiteLabel,
 		DefaultTimezone: "Asia/Riyadh",
 		WeekendDays:     []string{"FRI", "SAT"},
 		RetentionDays:   365,
@@ -39,6 +42,9 @@ func runCompanyRepoContract(t *testing.T, repo repository.CompanyRepository) {
 	if err := repo.Create(ctx, domain.Company{ID: id.MustNewV7(), Slug: c.Slug}); !errors.Is(err, domain.ErrDuplicateSlug) {
 		t.Fatalf("expected ErrDuplicateSlug, got %v", err)
 	}
+	if err := repo.Create(ctx, domain.Company{ID: id.MustNewV7(), Slug: "other-" + id.MustNewV7()[:8], Code: "desrt"}); !errors.Is(err, domain.ErrDuplicateCode) {
+		t.Fatalf("expected ErrDuplicateCode, got %v", err)
+	}
 
 	got, err := repo.GetByID(ctx, c.ID)
 	if err != nil {
@@ -46,6 +52,10 @@ func runCompanyRepoContract(t *testing.T, repo repository.CompanyRepository) {
 	}
 	if got.Name != c.Name || got.DefaultTimezone != "Asia/Riyadh" {
 		t.Fatalf("unexpected company: %+v", got)
+	}
+	byCode, err := repo.GetByCode(ctx, "desrt")
+	if err != nil || byCode.ID != c.ID {
+		t.Fatalf("expected case-insensitive GetByCode match, got %+v err=%v", byCode, err)
 	}
 
 	got.RetentionDays = 730

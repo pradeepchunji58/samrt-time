@@ -41,6 +41,13 @@ func (r *AuthRepo) Create(_ context.Context, u domain.User) error {
 	}
 	u.Email = email
 	u.EmployeeCode = strings.TrimSpace(u.EmployeeCode)
+	u.AssignedProjectIDs = append([]string(nil), u.AssignedProjectIDs...)
+	if u.ThemePreference == "" {
+		u.ThemePreference = "system"
+	}
+	if u.LanguagePreference == "" {
+		u.LanguagePreference = "en"
+	}
 	r.users[u.ID] = u
 	return nil
 }
@@ -96,6 +103,30 @@ func (r *AuthRepo) UpdatePassword(_ context.Context, userID, passwordHash string
 	return nil
 }
 
+func (r *AuthRepo) UpdateThemePreference(_ context.Context, userID, theme string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	u, ok := r.users[userID]
+	if !ok {
+		return domain.ErrInvalidCredentials
+	}
+	u.ThemePreference = theme
+	r.users[userID] = u
+	return nil
+}
+
+func (r *AuthRepo) UpdateLanguagePreference(_ context.Context, userID, language string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	u, ok := r.users[userID]
+	if !ok {
+		return domain.ErrInvalidCredentials
+	}
+	u.LanguagePreference = language
+	r.users[userID] = u
+	return nil
+}
+
 func (r *AuthRepo) Save(_ context.Context, s domain.Session) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -123,6 +154,29 @@ func (r *AuthRepo) Touch(_ context.Context, sessionID string, seenAt, newIdleExp
 	}
 	s.LastSeenAtUTC = seenAt
 	s.IdleExpiresAtUTC = newIdleExpiry
+	r.sessions[sessionID] = s
+	return nil
+}
+
+func (r *AuthRepo) UpdateSessionMetadata(_ context.Context, sessionID, deviceID, platform, appVersion, pushToken string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s, ok := r.sessions[sessionID]
+	if !ok {
+		return domain.ErrSessionInvalid
+	}
+	if strings.TrimSpace(deviceID) != "" {
+		s.DeviceID = strings.TrimSpace(deviceID)
+	}
+	if strings.TrimSpace(platform) != "" {
+		s.Platform = strings.TrimSpace(platform)
+	}
+	if strings.TrimSpace(appVersion) != "" {
+		s.AppVersion = strings.TrimSpace(appVersion)
+	}
+	if strings.TrimSpace(pushToken) != "" {
+		s.PushToken = strings.TrimSpace(pushToken)
+	}
 	r.sessions[sessionID] = s
 	return nil
 }

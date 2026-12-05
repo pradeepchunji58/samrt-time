@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -41,22 +42,28 @@ func NewService(
 }
 
 type CreateInput struct {
-	UserID          string
-	EmployeeCode    string
-	FullName        string
-	FullNameAR      string
-	Email           string
-	Role            security.Role
-	Department      string
-	WorkSiteID      string
-	ManagerID       string
-	JoiningDate     string
-	ShiftID         string
-	GeofenceZoneID  string
-	NationalID      string
-	Mobile          string
-	ConsentAccepted bool
-	ConsentVersion  string
+	UserID               string
+	EmployeeCode         string
+	FullName             string
+	FullNameAR           string
+	Email                string
+	JobTitle             string
+	PhotoFileID          string
+	OriginalPhotoFileID  string
+	ProcessedPhotoFileID string
+	PhotoStatus          string
+	Role                 security.Role
+	AssignedProjectIDs   []string
+	Department           string
+	WorkSiteID           string
+	ManagerID            string
+	JoiningDate          string
+	ShiftID              string
+	GeofenceZoneID       string
+	NationalID           string
+	Mobile               string
+	ConsentAccepted      bool
+	ConsentVersion       string
 }
 
 func (s *Service) Create(ctx context.Context, in CreateInput) (domain.EmployeeDTO, error) {
@@ -86,6 +93,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (domain.EmployeeDT
 	if version == "" {
 		version = "v1.0"
 	}
+	assigned := cleanProjectIDs(in.AssignedProjectIDs, in.WorkSiteID, in.Role)
 	emp := domain.Employee{
 		ID:                   id.MustNewV7(),
 		CompanyID:            cid,
@@ -94,7 +102,13 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (domain.EmployeeDT
 		FullName:             strings.TrimSpace(in.FullName),
 		FullNameAR:           strings.TrimSpace(in.FullNameAR),
 		Email:                strings.ToLower(strings.TrimSpace(in.Email)),
+		JobTitle:             strings.TrimSpace(in.JobTitle),
+		PhotoFileID:          strings.TrimSpace(in.PhotoFileID),
+		OriginalPhotoFileID:  strings.TrimSpace(in.OriginalPhotoFileID),
+		ProcessedPhotoFileID: strings.TrimSpace(in.ProcessedPhotoFileID),
+		PhotoStatus:          strings.TrimSpace(in.PhotoStatus),
 		Role:                 in.Role,
+		AssignedProjectIDs:   assigned,
 		Department:           strings.TrimSpace(in.Department),
 		WorkSiteID:           in.WorkSiteID,
 		ManagerID:            in.ManagerID,
@@ -133,6 +147,20 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (domain.EmployeeDT
 	return emp.ToDTO(), err
 }
 
+func cleanProjectIDs(ids []string, workSiteID string, role security.Role) []string {
+	out := make([]string, 0, len(ids)+1)
+	for _, id := range ids {
+		trimmed := strings.TrimSpace(id)
+		if trimmed != "" && !slices.Contains(out, trimmed) {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 && strings.TrimSpace(workSiteID) != "" && security.IsProjectScopedRole(role) {
+		out = append(out, strings.TrimSpace(workSiteID))
+	}
+	return out
+}
+
 func (s *Service) List(ctx context.Context, query string) ([]domain.EmployeeDTO, error) {
 	searchHash := ""
 	if strings.TrimSpace(query) != "" {
@@ -143,10 +171,18 @@ func (s *Service) List(ctx context.Context, query string) ([]domain.EmployeeDTO,
 		return nil, err
 	}
 	actor, hasActor := security.PrincipalFromContext(ctx)
+	allowedProjects := security.AllowedProjectMap(actor)
 	out := make([]domain.EmployeeDTO, 0, len(rows))
 	for _, r := range rows {
-		if hasActor && actor.Role == security.RoleManager {
-			if r.UserID != actor.UserID && r.ManagerID != actor.UserID {
+		if hasActor && actor.Role == security.RoleEmployee && r.UserID != actor.UserID {
+			continue
+		}
+		if hasActor && security.IsProjectScopedRole(actor.Role) {
+			if len(allowedProjects) > 0 {
+				if r.UserID != actor.UserID && !allowedProjects[r.WorkSiteID] {
+					continue
+				}
+			} else if r.UserID != actor.UserID && r.ManagerID != actor.UserID {
 				continue
 			}
 		}
@@ -155,21 +191,26 @@ func (s *Service) List(ctx context.Context, query string) ([]domain.EmployeeDTO,
 	return out, nil
 }
 
-// VisibleTeamUserIDs returns the user IDs visible to the given principal (Manager sees self + direct reports).
+// VisibleTeamUserIDs returns the user IDs visible to the given principal (project-scoped for ProjectAdmin/ProjectManager/Manager).
 func (s *Service) VisibleTeamUserIDs(ctx context.Context, actor security.Principal) (map[string]bool, error) {
 	if actor.Role == security.RoleEmployee {
 		return map[string]bool{actor.UserID: true}, nil
 	}
-	if actor.Role != security.RoleManager {
+	if !security.IsProjectScopedRole(actor.Role) {
 		return nil, nil // nil means unrestricted within company
 	}
 	rows, err := s.repo.List(ctx, "", "")
 	if err != nil {
 		return nil, err
 	}
+	allowedProjects := security.AllowedProjectMap(actor)
 	visible := map[string]bool{actor.UserID: true}
 	for _, r := range rows {
-		if r.ManagerID == actor.UserID {
+		if len(allowedProjects) > 0 {
+			if allowedProjects[r.WorkSiteID] {
+				visible[r.UserID] = true
+			}
+		} else if r.ManagerID == actor.UserID {
 			visible[r.UserID] = true
 		}
 	}
@@ -179,6 +220,76 @@ func (s *Service) VisibleTeamUserIDs(ctx context.Context, actor security.Princip
 func (s *Service) FindByUserID(ctx context.Context, userID string) (domain.EmployeeDTO, error) {
 	e, err := s.repo.FindByUserID(ctx, userID)
 	if err != nil {
+		return domain.EmployeeDTO{}, err
+	}
+	return e.ToDTO(), nil
+}
+
+type UpdateProfileInput struct {
+	FullName                  string
+	FullNameAR                string
+	Mobile                    string
+	Department                string
+	JobTitle                  string
+	PhotoFileID               string
+	OriginalPhotoFileID       string
+	ProcessedPhotoFileID      string
+	PhotoStatus               string
+	PhotoConsentAcceptedAtUTC *time.Time
+	PhotoConsentVersion       string
+	AssignedProjectIDs        []string
+	HasAssignedProjects       bool
+}
+
+func (s *Service) UpdateProfile(ctx context.Context, userID string, in UpdateProfileInput) (domain.EmployeeDTO, error) {
+	e, err := s.repo.FindByUserID(ctx, userID)
+	if err != nil {
+		return domain.EmployeeDTO{}, err
+	}
+	if strings.TrimSpace(in.FullName) != "" {
+		e.FullName = strings.TrimSpace(in.FullName)
+	}
+	if strings.TrimSpace(in.FullNameAR) != "" {
+		e.FullNameAR = strings.TrimSpace(in.FullNameAR)
+	}
+	if strings.TrimSpace(in.Department) != "" {
+		e.Department = strings.TrimSpace(in.Department)
+	}
+	if strings.TrimSpace(in.JobTitle) != "" {
+		e.JobTitle = strings.TrimSpace(in.JobTitle)
+	}
+	if strings.TrimSpace(in.PhotoFileID) != "" {
+		e.PhotoFileID = strings.TrimSpace(in.PhotoFileID)
+	}
+	if strings.TrimSpace(in.OriginalPhotoFileID) != "" {
+		e.OriginalPhotoFileID = strings.TrimSpace(in.OriginalPhotoFileID)
+	}
+	if strings.TrimSpace(in.ProcessedPhotoFileID) != "" {
+		e.ProcessedPhotoFileID = strings.TrimSpace(in.ProcessedPhotoFileID)
+		e.PhotoFileID = e.ProcessedPhotoFileID
+	}
+	if strings.TrimSpace(in.PhotoStatus) != "" {
+		e.PhotoStatus = strings.TrimSpace(in.PhotoStatus)
+	}
+	if in.PhotoConsentAcceptedAtUTC != nil {
+		e.PhotoConsentAcceptedAtUTC = in.PhotoConsentAcceptedAtUTC
+	}
+	if strings.TrimSpace(in.PhotoConsentVersion) != "" {
+		e.PhotoConsentVersion = strings.TrimSpace(in.PhotoConsentVersion)
+	}
+	if in.HasAssignedProjects {
+		e.AssignedProjectIDs = append([]string(nil), in.AssignedProjectIDs...)
+	}
+	if strings.TrimSpace(in.Mobile) != "" {
+		mobEnc, err := s.cipher.Encrypt(in.Mobile)
+		if err != nil {
+			return domain.EmployeeDTO{}, err
+		}
+		e.MobileEncrypted = mobEnc
+		e.MobileHash = s.cipher.SearchHash(in.Mobile)
+		e.MobileMasked = crypto.MaskTail(in.Mobile, 4)
+	}
+	if err := s.repo.UpdateProfile(ctx, e); err != nil {
 		return domain.EmployeeDTO{}, err
 	}
 	return e.ToDTO(), nil

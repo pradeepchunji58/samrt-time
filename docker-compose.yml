@@ -40,6 +40,7 @@ services:
       SEARCH_HASH_KEY: "${SEARCH_HASH_KEY:-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210}"
       CSRF_SECRET: "${CSRF_SECRET:-dev-csrf-secret-key-change-in-prod}"
       COOKIE_SECURE: "false"
+      REMBG_URL: "http://rembg:5000"
     depends_on:
       mongo:
         condition: service_healthy
@@ -48,6 +49,13 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+
+  rembg:
+    image: danielgatis/rembg:latest
+    command: ["s", "--host", "0.0.0.0", "--port", "5000"]
+    restart: unless-stopped
+    ports:
+      - "5000:5000"
 
   web:
     build:

@@ -1,6 +1,8 @@
 import { generateOpaqueToken, sha256Hex, uuidv7, verifyPassword } from '../crypto.ts';
-import type { Company, DataStore, EmployeeRecord, Role, User } from '../store.ts';
-import { rolePermissions } from '../store.ts';
+import type { Company, DataStore, EmployeeRecord, Role, ThemePreference, User } from '../store.ts';
+import { normalizeCompanyCode, rolePermissions } from '../store.ts';
+
+export const GENERIC_LOGIN_ERROR = 'Invalid company code, identifier, or password';
 
 export interface PasswordCredentials {
   companyCode?: string;
@@ -27,10 +29,14 @@ export interface AuthProvider {
   authenticate(creds: PasswordCredentials): Promise<AuthResult>;
 }
 
+export const MOBILE_SESSION_IDLE_MS = 90 * 24 * 60 * 60 * 1000;
+export const MOBILE_SESSION_ABSOLUTE_MS = 365 * 24 * 60 * 60 * 1000;
+
 export interface ServerSession {
   id: string;
   tokenHash: string;
   scope: 'workspace' | 'onboarding';
+  sessionKind: 'web' | 'mobile';
   userId: string;
   companyId: string;
   activeCompanyId: string;
@@ -38,21 +44,34 @@ export interface ServerSession {
   email: string;
   fullName: string;
   role: Role;
+  assignedProjectIds?: string[];
   permissions: string[];
   mustChangePassword: boolean;
+  themePreference: ThemePreference;
+  languagePreference?: 'en' | 'ar';
   deviceLabel: string;
+  deviceId?: string;
+  platform?: string;
+  appVersion?: string;
+  pushToken?: string;
   userAgent: string;
   ipAddress: string;
   createdAtMs: number;
   lastSeenAtMs: number;
   idleExpiresAtMs: number;
   absoluteExpiresAtMs: number;
+  customIdleMs?: number;
   revokedAtUtc: string | null;
 }
 
 export interface PublicSessionDevice {
   id: string;
+  sessionKind: 'web' | 'mobile';
   deviceLabel: string;
+  deviceId?: string;
+  platform?: string;
+  appVersion?: string;
+  hasPushToken: boolean;
   ipAddress: string;
   createdAtUtc: string;
   lastSeenAtUtc: string;
@@ -163,14 +182,20 @@ export class ServerSessionStore {
       id,
       tokenHash,
       scope: 'workspace',
+      sessionKind: 'web',
       userId: params.user.id,
       companyId: params.user.companyId,
       activeCompanyId: params.user.companyId,
       email: params.user.email,
       fullName: params.user.fullName,
       role: params.user.role,
+      ...(Array.isArray(params.user.assignedProjectIds)
+        ? { assignedProjectIds: [...params.user.assignedProjectIds] }
+        : {}),
       permissions: rolePermissions(params.user.role),
       mustChangePassword: Boolean(params.user.mustChangePassword),
+      themePreference: params.user.themePreference ?? 'system',
+      languagePreference: params.user.languagePreference,
       deviceLabel: summarizeUserAgent(params.userAgent),
       userAgent: params.userAgent,
       ipAddress: params.ipAddress,
@@ -178,6 +203,72 @@ export class ServerSessionStore {
       lastSeenAtMs: nowMs,
       idleExpiresAtMs: nowMs + (idleMs || this.defaultIdleMs),
       absoluteExpiresAtMs: nowMs + this.defaultAbsoluteMs,
+      revokedAtUtc: null,
+    };
+    this.byId.set(id, session);
+    this.idByTokenHash.set(tokenHash, id);
+    return { rawToken, session };
+  }
+
+  createMobileSession(params: {
+    user: User;
+    deviceId: string;
+    deviceName?: string;
+    platform?: string;
+    appVersion?: string;
+    pushToken?: string;
+    userAgent: string;
+    ipAddress: string;
+    idleMs?: number;
+    absoluteMs?: number;
+    nowMs?: number;
+  }): { rawToken: string; session: ServerSession } {
+    const nowMs = params.nowMs ?? Date.now();
+    const idleMs = Math.max(60 * 60 * 1000, params.idleMs ?? MOBILE_SESSION_IDLE_MS);
+    const absoluteMs = Math.max(idleMs, params.absoluteMs ?? MOBILE_SESSION_ABSOLUTE_MS);
+    const rawToken = generateOpaqueToken(32);
+    const tokenHash = sha256Hex(rawToken);
+    const id = uuidv7();
+    const cleanDeviceId = (params.deviceId || '').trim() || `mobile-${id.slice(-8)}`;
+    const cleanPlatform = (params.platform || '').trim();
+    const cleanDeviceName = (params.deviceName || '').trim();
+    const deviceLabel = cleanDeviceName
+      ? cleanPlatform
+        ? `${cleanDeviceName} (${cleanPlatform})`
+        : cleanDeviceName
+      : cleanPlatform
+        ? `Mobile app on ${cleanPlatform}`
+        : summarizeUserAgent(params.userAgent) || 'Mobile device';
+    const session: ServerSession = {
+      id,
+      tokenHash,
+      scope: 'workspace',
+      sessionKind: 'mobile',
+      userId: params.user.id,
+      companyId: params.user.companyId,
+      activeCompanyId: params.user.companyId,
+      email: params.user.email,
+      fullName: params.user.fullName,
+      role: params.user.role,
+      ...(Array.isArray(params.user.assignedProjectIds)
+        ? { assignedProjectIds: [...params.user.assignedProjectIds] }
+        : {}),
+      permissions: rolePermissions(params.user.role),
+      mustChangePassword: Boolean(params.user.mustChangePassword),
+      themePreference: params.user.themePreference ?? 'system',
+      languagePreference: params.user.languagePreference,
+      deviceLabel,
+      deviceId: cleanDeviceId,
+      platform: cleanPlatform || undefined,
+      appVersion: (params.appVersion || '').trim() || undefined,
+      pushToken: (params.pushToken || '').trim() || undefined,
+      userAgent: params.userAgent,
+      ipAddress: params.ipAddress,
+      createdAtMs: nowMs,
+      lastSeenAtMs: nowMs,
+      idleExpiresAtMs: nowMs + idleMs,
+      absoluteExpiresAtMs: nowMs + absoluteMs,
+      customIdleMs: idleMs,
       revokedAtUtc: null,
     };
     this.byId.set(id, session);
@@ -202,6 +293,7 @@ export class ServerSessionStore {
       id,
       tokenHash,
       scope: 'onboarding',
+      sessionKind: 'web',
       userId: `onboarding:${params.invitationId}`,
       companyId: params.companyId,
       activeCompanyId: params.companyId,
@@ -211,6 +303,7 @@ export class ServerSessionStore {
       role: 'Employee',
       permissions: ['onboarding:portal'],
       mustChangePassword: false,
+      themePreference: 'system',
       deviceLabel: summarizeUserAgent(params.userAgent),
       userAgent: params.userAgent,
       ipAddress: params.ipAddress,
@@ -240,7 +333,9 @@ export class ServerSessionStore {
     if (nowMs > session.absoluteExpiresAtMs) return { ok: false, reason: 'ABSOLUTE_EXPIRED' };
     if (nowMs > session.idleExpiresAtMs) return { ok: false, reason: 'IDLE_EXPIRED' };
 
-    const idleMs = idleMinutesOverride ? Math.max(5, idleMinutesOverride) * 60 * 1000 : this.defaultIdleMs;
+    const idleMs =
+      session.customIdleMs ??
+      (idleMinutesOverride ? Math.max(5, idleMinutesOverride) * 60 * 1000 : this.defaultIdleMs);
     session.lastSeenAtMs = nowMs;
     session.idleExpiresAtMs = Math.min(session.absoluteExpiresAtMs, nowMs + idleMs);
     return { ok: true, session };
@@ -252,6 +347,32 @@ export class ServerSessionStore {
         s.mustChangePassword = mustChange;
       }
     }
+  }
+
+  setThemePreference(userId: string, theme: ThemePreference): void {
+    for (const s of this.byId.values()) {
+      if (s.userId === userId && !s.revokedAtUtc) {
+        s.themePreference = theme;
+      }
+    }
+  }
+
+  setLanguagePreference(userId: string, lang: 'en' | 'ar'): void {
+    for (const s of this.byId.values()) {
+      if (s.userId === userId && !s.revokedAtUtc) {
+        s.languagePreference = lang;
+      }
+    }
+  }
+
+  setPushToken(sessionId: string, pushToken: string, platform?: string): boolean {
+    const s = this.byId.get(sessionId);
+    if (!s || s.revokedAtUtc) return false;
+    s.pushToken = pushToken.trim();
+    if (platform?.trim()) {
+      s.platform = platform.trim();
+    }
+    return true;
   }
 
   setActiveCompany(sessionId: string, companyId: string): void {
@@ -328,13 +449,28 @@ export class ServerSessionStore {
     }
   }
 
-  listDevicesForUser(userId: string, currentSessionId: string): PublicSessionDevice[] {
+  revokeSessionAsHR(companyId: string, targetUserId: string, sessionId: string): boolean {
+    const s = this.byId.get(sessionId);
+    if (!s || s.companyId !== companyId || s.userId !== targetUserId) return false;
+    if (!s.revokedAtUtc) {
+      s.revokedAtUtc = new Date().toISOString();
+    }
+    return true;
+  }
+
+  listDevicesForUser(userId: string, currentSessionId: string, companyIdFilter?: string): PublicSessionDevice[] {
     const list: PublicSessionDevice[] = [];
     for (const s of this.byId.values()) {
       if (s.userId !== userId || s.scope !== 'workspace') continue;
+      if (companyIdFilter && s.companyId !== companyIdFilter) continue;
       list.push({
         id: s.id,
+        sessionKind: s.sessionKind,
         deviceLabel: s.deviceLabel,
+        ...(s.deviceId ? { deviceId: s.deviceId } : {}),
+        ...(s.platform ? { platform: s.platform } : {}),
+        ...(s.appVersion ? { appVersion: s.appVersion } : {}),
+        hasPushToken: Boolean(s.pushToken),
         ipAddress: s.ipAddress,
         createdAtUtc: new Date(s.createdAtMs).toISOString(),
         lastSeenAtUtc: new Date(s.lastSeenAtMs).toISOString(),
@@ -362,29 +498,31 @@ export class PasswordAuthProvider implements AuthProvider {
     const nowMs = creds.nowMs ?? Date.now();
     const store = this.getStore();
     const rawIdentifier = (creds.identifier || '').trim();
-    const rawCompanyCode = (creds.companyCode || '').trim().toLowerCase();
+    const rawCompanyCode = (creds.companyCode || '').trim();
 
-    if (!rawIdentifier || typeof creds.password !== 'string' || !creds.password) {
+    if (!rawCompanyCode || !rawIdentifier || typeof creds.password !== 'string' || !creds.password) {
       return {
         ok: false,
         code: 'INVALID_CREDENTIALS',
-        error: 'Company code, Employee ID/email, and password are required',
+        error: GENERIC_LOGIN_ERROR,
       };
     }
 
-    let targetCompany: Company | null = null;
-    if (rawCompanyCode) {
-      targetCompany = (await store.findCompanyBySlug(rawCompanyCode)) ?? (await store.getCompanyById(rawCompanyCode));
-      if (!targetCompany) {
-        return {
-          ok: false,
-          code: 'COMPANY_NOT_FOUND',
-          error: 'Invalid credentials',
-        };
-      }
+    const normCode = normalizeCompanyCode(rawCompanyCode);
+    const targetCompany =
+      (await store.findCompanyByCode(normCode)) ??
+      (await store.findCompanyBySlug(rawCompanyCode.toLowerCase())) ??
+      (await store.getCompanyById(rawCompanyCode));
+
+    if (!targetCompany) {
+      return {
+        ok: false,
+        code: 'INVALID_CREDENTIALS',
+        error: GENERIC_LOGIN_ERROR,
+      };
     }
 
-    const lockoutScope = targetCompany?.id || 'global';
+    const lockoutScope = targetCompany.id;
     const lockState = this.lockouts.check(lockoutScope, rawIdentifier, nowMs);
     if (lockState.locked) {
       return {
@@ -396,14 +534,9 @@ export class PasswordAuthProvider implements AuthProvider {
     }
 
     const looksLikeEmail = rawIdentifier.includes('@');
-    let user: User | null = null;
-    if (looksLikeEmail) {
-      user = await store.findUserByEmail(rawIdentifier);
-    } else {
-      user = (await store.findUserByEmployeeCode(rawIdentifier)) ?? (await store.findUserByEmail(rawIdentifier));
-    }
+    const user = await store.findUserByCompanyIdentifier(targetCompany.id, rawIdentifier);
 
-    if (!user || !verifyPassword(creds.password, user.passwordHash)) {
+    if (!user || user.companyId !== targetCompany.id || !verifyPassword(creds.password, user.passwordHash)) {
       const fail = this.lockouts.recordFailure(lockoutScope, rawIdentifier, nowMs);
       if (fail.locked) {
         return {
@@ -413,32 +546,22 @@ export class PasswordAuthProvider implements AuthProvider {
           retryAfterSeconds: fail.retryAfterSeconds,
         };
       }
-      return { ok: false, code: 'INVALID_CREDENTIALS', error: 'Invalid credentials' };
+      return { ok: false, code: 'INVALID_CREDENTIALS', error: GENERIC_LOGIN_ERROR };
     }
 
     if (!user.active) {
-      return { ok: false, code: 'USER_INACTIVE', error: 'Account is deactivated' };
+      return { ok: false, code: 'INVALID_CREDENTIALS', error: GENERIC_LOGIN_ERROR };
     }
 
-    if (targetCompany && user.companyId !== targetCompany.id && user.role !== 'SuperAdmin') {
-      return {
-        ok: false,
-        code: 'TENANT_FORBIDDEN',
-        error: 'Invalid credentials',
-      };
-    }
-
-    const company = targetCompany ?? (await store.getCompanyById(user.companyId)) ?? undefined;
-    const isDefaultAdmin = user.role === 'SuperAdmin' && rawIdentifier.toLowerCase() === 'admin';
-    if (company?.signInPolicy && !isDefaultAdmin) {
-      if (looksLikeEmail && !company.signInPolicy.allowEmail) {
+    if (targetCompany.signInPolicy) {
+      if (looksLikeEmail && !targetCompany.signInPolicy.allowEmail) {
         return {
           ok: false,
           code: 'POLICY_DENIED',
           error: 'Email sign-in is disabled by company policy; sign in with Employee ID',
         };
       }
-      if (!looksLikeEmail && !company.signInPolicy.allowEmployeeId) {
+      if (!looksLikeEmail && !targetCompany.signInPolicy.allowEmployeeId) {
         return {
           ok: false,
           code: 'POLICY_DENIED',
@@ -448,24 +571,94 @@ export class PasswordAuthProvider implements AuthProvider {
     }
 
     this.lockouts.clear(lockoutScope, rawIdentifier);
-    return { ok: true, user, company };
+    return { ok: true, user, company: targetCompany };
   }
 }
 
-export function getVisibleTeamUserIds(
-  principal: { userId: string; role: Role },
+export function getAllowedProjectIds(
+  principal: { userId: string; role: Role; assignedProjectIds?: string[] },
   employees: EmployeeRecord[],
 ): Set<string> | null {
-  if (principal.role === 'SuperAdmin' || principal.role === 'CompanyAdmin' || principal.role === 'HR') {
+  if (
+    principal.role === 'SuperAdmin' ||
+    principal.role === 'CompanyAdmin' ||
+    principal.role === 'HR'
+  ) {
+    return null; // unrestricted within company
+  }
+  const emp = employees.find((e) => e.userId === principal.userId);
+  if (principal.role === 'ProjectAdmin' || principal.role === 'ProjectManager') {
+    if (Array.isArray(principal.assignedProjectIds)) {
+      return new Set(principal.assignedProjectIds);
+    }
+    if (emp && Array.isArray(emp.assignedProjectIds)) {
+      return new Set(emp.assignedProjectIds);
+    }
+    if (emp?.workSiteId) {
+      return new Set([emp.workSiteId]);
+    }
+    // Synthetic header test harness with no employee record and no x-test-projects header
+    return principal.role === 'ProjectManager' ? new Set<string>() : null;
+  }
+  if (principal.role === 'Manager') {
+    if (Array.isArray(principal.assignedProjectIds) && principal.assignedProjectIds.length > 0) {
+      return new Set(principal.assignedProjectIds);
+    }
+    if (emp && Array.isArray(emp.assignedProjectIds) && emp.assignedProjectIds.length > 0) {
+      return new Set(emp.assignedProjectIds);
+    }
+    return null;
+  }
+  // Employee
+  if (emp?.workSiteId) {
+    return new Set([emp.workSiteId]);
+  }
+  return new Set<string>();
+}
+
+export function getVisibleTeamUserIds(
+  principal: { userId: string; role: Role; assignedProjectIds?: string[] },
+  employees: EmployeeRecord[],
+): Set<string> | null {
+  if (
+    principal.role === 'SuperAdmin' ||
+    principal.role === 'CompanyAdmin' ||
+    principal.role === 'HR'
+  ) {
     return null; // unrestricted within company
   }
   if (principal.role === 'Employee') {
     return new Set([principal.userId]);
   }
-  // Manager sees only self + direct reports
+  if (principal.role === 'ProjectAdmin' || principal.role === 'ProjectManager') {
+    const allowedProjects = getAllowedProjectIds(principal, employees);
+    if (!allowedProjects) {
+      return null;
+    }
+    const ids = new Set<string>([principal.userId]);
+    for (const emp of employees) {
+      if (
+        allowedProjects.has(emp.workSiteId) ||
+        (Array.isArray(emp.assignedProjectIds) && emp.assignedProjectIds.some((pid) => allowedProjects.has(pid)))
+      ) {
+        ids.add(emp.userId);
+      }
+    }
+    return ids;
+  }
+  // Manager sees self + direct reports (+ assigned projects if explicitly configured)
   const ids = new Set<string>([principal.userId]);
+  const empRecord = employees.find((e) => e.userId === principal.userId);
+  const managerProjects =
+    Array.isArray(principal.assignedProjectIds) && principal.assignedProjectIds.length > 0
+      ? new Set(principal.assignedProjectIds)
+      : empRecord && Array.isArray(empRecord.assignedProjectIds) && empRecord.assignedProjectIds.length > 0
+        ? new Set(empRecord.assignedProjectIds)
+        : null;
   for (const emp of employees) {
     if (emp.managerId === principal.userId) {
+      ids.add(emp.userId);
+    } else if (managerProjects && managerProjects.has(emp.workSiteId)) {
       ids.add(emp.userId);
     }
   }

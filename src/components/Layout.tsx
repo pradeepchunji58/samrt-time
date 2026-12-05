@@ -8,19 +8,24 @@ import {
   LayoutDashboard,
   MapPin,
   Radar,
+  RefreshCw,
   ShieldCheck,
   UserPlus,
   Users,
 } from 'lucide-react';
 import { translations, type Lang } from '../i18n/translations';
-import type { Company, MenuEntry, Principal } from '../types/api';
+import type { Company, MenuEntry, Principal, ThemeMode } from '../types/api';
 import { CompanyLogo } from './CompanyLogo';
+import { EmployeeAvatar } from './EmployeeAvatar';
+import { ThemeSwitcher } from './ThemeSwitcher';
 import { Button } from './ui/Button';
 import styles from './Layout.module.css';
 
 interface LayoutProps {
   lang: Lang;
   onToggleLang: () => void;
+  themeMode: ThemeMode;
+  onChangeTheme: (mode: ThemeMode) => void;
   user: Principal;
   menu: MenuEntry[];
   activePath: string;
@@ -31,6 +36,7 @@ interface LayoutProps {
   directMode?: boolean;
   onSwitchDirectRole?: (role: 'SuperAdmin' | 'Manager' | 'Employee') => void;
   onOpenSecurity?: () => void;
+  onOpenPhoto?: () => void;
   onLogout: () => void;
   children: ReactNode;
 }
@@ -57,6 +63,8 @@ function menuIcon(id: string) {
       return <ShieldCheck size={16} aria-hidden="true" />;
     case 'company-settings':
       return <Building2 size={16} aria-hidden="true" />;
+    case 'system-updates':
+      return <RefreshCw size={16} aria-hidden="true" />;
     default:
       return <FileCheck2 size={16} aria-hidden="true" />;
   }
@@ -65,6 +73,8 @@ function menuIcon(id: string) {
 export function Layout({
   lang,
   onToggleLang,
+  themeMode,
+  onChangeTheme,
   user,
   menu,
   activePath,
@@ -75,15 +85,28 @@ export function Layout({
   directMode,
   onSwitchDirectRole,
   onOpenSecurity,
+  onOpenPhoto,
   onLogout,
   children,
 }: LayoutProps) {
   const t = translations[lang];
-  const currentEntry = menu.find((m) => m.path === activePath);
-  const pageTitle = currentEntry ? (lang === 'ar' ? currentEntry.labelAr : currentEntry.labelEn) : t.appName;
   const activeCompany = companies.find((c) => c.id === activeCompanyId);
+  const appTitle = activeCompany?.appName || t.appName;
+  const workSitePlural =
+    activeCompany?.workSiteLabel && activeCompany.workSiteLabel.trim()
+      ? activeCompany.workSiteLabel.trim().endsWith('s')
+        ? activeCompany.workSiteLabel.trim()
+        : `${activeCompany.workSiteLabel.trim()}s`
+      : null;
+  const resolveMenuLabel = (item: MenuEntry) => {
+    if (lang === 'ar') return item.labelAr;
+    if (item.id === 'worksites' && workSitePlural) return workSitePlural;
+    return item.labelEn;
+  };
+  const currentEntry = menu.find((m) => m.path === activePath);
+  const pageTitle = currentEntry ? resolveMenuLabel(currentEntry) : appTitle;
   const companyDisplayName =
-    lang === 'ar' && activeCompany?.nameAr ? activeCompany.nameAr : activeCompany?.name || t.appName;
+    lang === 'ar' && activeCompany?.nameAr ? activeCompany.nameAr : activeCompany?.name || appTitle;
 
   return (
     <div className={styles.shell}>
@@ -92,7 +115,7 @@ export function Layout({
           <CompanyLogo company={activeCompany} size="sm" />
           <div className={styles.brandText}>
             <span className={styles.brandName}>{companyDisplayName}</span>
-            {activeCompany?.name && <span className={styles.brandSub}>{t.appName}</span>}
+            {activeCompany?.name && <span className={styles.brandSub}>{appTitle}</span>}
           </div>
         </div>
         <nav className={styles.nav} aria-label="Main navigation">
@@ -104,18 +127,31 @@ export function Layout({
               className={`${styles.navLink} ${activePath === item.path ? styles.navActive : ''}`}
             >
               {menuIcon(item.id)}
-              <span>{lang === 'ar' ? item.labelAr : item.labelEn}</span>
+              <span>{resolveMenuLabel(item)}</span>
             </button>
           ))}
         </nav>
 
         <div className={styles.sidebarFooter}>
-          <div className={styles.userMeta}>
-            <span className={styles.userName}>{user.fullName}</span>
-            <span>
-              {user.role} · {user.email}
-            </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <EmployeeAvatar
+              name={user.fullName}
+              photoUrl={user.processedPhotoUrl}
+              photoStatus={user.photoStatus}
+              size="md"
+            />
+            <div className={styles.userMeta}>
+              <span className={styles.userName}>{user.fullName}</span>
+              <span>
+                {user.role} · {user.email}
+              </span>
+            </div>
           </div>
+          {onOpenPhoto && (
+            <Button variant="secondary" size="sm" onClick={onOpenPhoto}>
+              {t.updatePhotoBtn}
+            </Button>
+          )}
           {directMode && onSwitchDirectRole && (
             <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
               {(['SuperAdmin', 'Manager', 'Employee'] as const).map((r) => (
@@ -168,11 +204,32 @@ export function Layout({
                 ))}
               </select>
             )}
+            <ThemeSwitcher lang={lang} value={themeMode} onChange={onChangeTheme} />
             <Button variant="secondary" size="sm" onClick={onToggleLang}>
               {t.languageLabel}
             </Button>
+            <button
+              type="button"
+              onClick={onOpenPhoto}
+              aria-label={t.updatePhotoBtn}
+              title={t.updatePhotoBtn}
+              style={{ border: 'none', background: 'transparent', padding: 0, cursor: onOpenPhoto ? 'pointer' : 'default' }}
+            >
+              <EmployeeAvatar
+                name={user.fullName}
+                photoUrl={user.processedPhotoUrl}
+                photoStatus={user.photoStatus}
+                size="sm"
+              />
+            </button>
           </div>
         </header>
+
+        {activeCompany?.isDemo && (
+          <div className={styles.demoBanner} role="status">
+            {t.demoResetBanner}
+          </div>
+        )}
 
         <main className={styles.content}>{children}</main>
       </div>

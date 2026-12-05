@@ -64,6 +64,8 @@ interface WorkSiteFormState {
   managerName: string;
   contactPhone: string;
   notes: string;
+  webPunchPolicy: 'allow' | 'allow_network_only' | 'require_mobile_app';
+  allowedNetworkCidrsText: string;
   zones: EditableZoneDraft[];
 }
 
@@ -153,6 +155,8 @@ function defaultFormFromCompany(company?: Company): WorkSiteFormState {
     managerName: '',
     contactPhone: '',
     notes: '',
+    webPunchPolicy: 'allow',
+    allowedNetworkCidrsText: '',
     zones: [
       {
         clientKey: makeZoneKey(),
@@ -221,6 +225,8 @@ function formFromWorkSite(site: WorkSite): WorkSiteFormState {
     managerName: site.managerName || '',
     contactPhone: site.contactPhone || '',
     notes: site.notes || '',
+    webPunchPolicy: site.webPunchPolicy || 'allow',
+    allowedNetworkCidrsText: (site.allowedNetworkCidrs || []).join(', '),
     zones: sourceZones,
   };
 }
@@ -632,6 +638,11 @@ export function WorkSitesPage({ lang, user, company, workSites, employees, loadi
       managerName: formState.managerName.trim() || undefined,
       contactPhone: formState.contactPhone.trim() || undefined,
       notes: formState.notes.trim() || undefined,
+      webPunchPolicy: formState.webPunchPolicy,
+      allowedNetworkCidrs: formState.allowedNetworkCidrsText
+        .split(/[\n,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
       zones: check.normalizedZones,
     };
 
@@ -833,7 +844,7 @@ export function WorkSitesPage({ lang, user, company, workSites, employees, loadi
               alignItems: 'center',
               justifyContent: 'space-between',
               gap: 10,
-              backgroundColor: '#fef2f2',
+              backgroundColor: 'var(--color-danger-soft)',
             }}
           >
             <span>
@@ -1187,6 +1198,36 @@ export function WorkSitesPage({ lang, user, company, workSites, employees, loadi
                       placeholder="Gate access instructions, security desk extension, or field notes"
                     />
                   </div>
+
+                  <SelectField
+                    id="ws-web-punch-policy"
+                    label={t.webPunchPolicyLabel}
+                    value={formState.webPunchPolicy}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setFormState({
+                        ...formState,
+                        webPunchPolicy:
+                          val === 'allow_network_only' || val === 'require_mobile_app' ? val : 'allow',
+                      });
+                    }}
+                  >
+                    <option value="allow">{t.webPolicyAllow}</option>
+                    <option value="allow_network_only">{t.webPolicyNetwork}</option>
+                    <option value="require_mobile_app">{t.webPolicyMobileOnly}</option>
+                  </SelectField>
+
+                  {formState.webPunchPolicy === 'allow_network_only' && (
+                    <div className={styles.fullSpan}>
+                      <TextAreaField
+                        id="ws-allowed-cidrs"
+                        label={t.allowedCidrsLabel}
+                        value={formState.allowedNetworkCidrsText}
+                        onChange={(e) => setFormState({ ...formState, allowedNetworkCidrsText: e.target.value })}
+                        placeholder="10.20.0.0/16, 192.168.1.0/24"
+                      />
+                    </div>
+                  )}
                 </div>
               </section>
 

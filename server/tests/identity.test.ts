@@ -130,7 +130,7 @@ test('Identity: cross-company login denied for non-SuperAdmin', async () => {
     password: 'SecretPass@123',
   });
   assert.equal(cross.ok, false);
-  assert.equal(cross.code, 'TENANT_FORBIDDEN');
+  assert.equal(cross.code, 'INVALID_CREDENTIALS');
 });
 
 test('Identity: server-side opaque sessions idle expiry, absolute expiry, and device revocation', () => {

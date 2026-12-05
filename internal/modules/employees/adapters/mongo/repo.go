@@ -24,8 +24,16 @@ type employeeDoc struct {
 	FullName             string    `bson:"fullName"`
 	FullNameAR           string    `bson:"fullNameAr,omitempty"`
 	Email                string    `bson:"email"`
-	Role                 string    `bson:"role"`
-	Department           string    `bson:"department"`
+	JobTitle             string    `bson:"jobTitle,omitempty"`
+	PhotoFileID               string     `bson:"photoFileId,omitempty"`
+	OriginalPhotoFileID       string     `bson:"originalPhotoFileId,omitempty"`
+	ProcessedPhotoFileID      string     `bson:"processedPhotoFileId,omitempty"`
+	PhotoStatus               string     `bson:"photoStatus,omitempty"`
+	PhotoConsentAcceptedAtUTC *time.Time `bson:"photoConsentAcceptedAtUtc,omitempty"`
+	PhotoConsentVersion       string     `bson:"photoConsentVersion,omitempty"`
+	Role                      string     `bson:"role"`
+	AssignedProjectIDs        []string   `bson:"assignedProjectIds,omitempty"`
+	Department                string     `bson:"department"`
 	WorkSiteID           string    `bson:"workSiteId"`
 	ManagerID            string    `bson:"managerId,omitempty"`
 	JoiningDate          string    `bson:"joiningDate,omitempty"`
@@ -77,8 +85,16 @@ func (r *EmployeeRepo) Create(ctx context.Context, e domain.Employee) error {
 		FullName:             e.FullName,
 		FullNameAR:           e.FullNameAR,
 		Email:                strings.ToLower(e.Email),
-		Role:                 string(e.Role),
-		Department:           e.Department,
+		JobTitle:             e.JobTitle,
+		PhotoFileID:               e.PhotoFileID,
+		OriginalPhotoFileID:       e.OriginalPhotoFileID,
+		ProcessedPhotoFileID:      e.ProcessedPhotoFileID,
+		PhotoStatus:               e.PhotoStatus,
+		PhotoConsentAcceptedAtUTC: e.PhotoConsentAcceptedAtUTC,
+		PhotoConsentVersion:       e.PhotoConsentVersion,
+		Role:                      string(e.Role),
+		AssignedProjectIDs:        e.AssignedProjectIDs,
+		Department:                e.Department,
 		WorkSiteID:           e.WorkSiteID,
 		ManagerID:            e.ManagerID,
 		JoiningDate:          e.JoiningDate,
@@ -164,6 +180,41 @@ func (r *EmployeeRepo) List(ctx context.Context, searchHash string, textQuery st
 	return out, cur.Err()
 }
 
+func (r *EmployeeRepo) UpdateProfile(ctx context.Context, e domain.Employee) error {
+	cid, err := tenant.RequireCompanyID(ctx)
+	if err != nil {
+		return err
+	}
+	if sess := uow.SessionFromContext(ctx); sess != nil {
+		ctx = sess
+	}
+	res, err := r.col.UpdateOne(ctx, bson.M{"_id": e.ID, "companyId": cid}, bson.M{
+		"$set": bson.M{
+			"fullName":                  e.FullName,
+			"fullNameAr":                e.FullNameAR,
+			"department":                e.Department,
+			"jobTitle":                  e.JobTitle,
+			"photoFileId":               e.PhotoFileID,
+			"originalPhotoFileId":       e.OriginalPhotoFileID,
+			"processedPhotoFileId":      e.ProcessedPhotoFileID,
+			"photoStatus":               e.PhotoStatus,
+			"photoConsentAcceptedAtUtc": e.PhotoConsentAcceptedAtUTC,
+			"photoConsentVersion":       e.PhotoConsentVersion,
+			"assignedProjectIds":        e.AssignedProjectIDs,
+			"mobileEncrypted":           e.MobileEncrypted,
+			"mobileHash":      e.MobileHash,
+			"mobileMasked":    e.MobileMasked,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if res.MatchedCount == 0 {
+		return domain.ErrEmployeeNotFound
+	}
+	return nil
+}
+
 func toDomain(d employeeDoc) domain.Employee {
 	return domain.Employee{
 		ID:                   d.ID,
@@ -173,8 +224,16 @@ func toDomain(d employeeDoc) domain.Employee {
 		FullName:             d.FullName,
 		FullNameAR:           d.FullNameAR,
 		Email:                d.Email,
-		Role:                 security.Role(d.Role),
-		Department:           d.Department,
+		JobTitle:             d.JobTitle,
+		PhotoFileID:               d.PhotoFileID,
+		OriginalPhotoFileID:       d.OriginalPhotoFileID,
+		ProcessedPhotoFileID:      d.ProcessedPhotoFileID,
+		PhotoStatus:               d.PhotoStatus,
+		PhotoConsentAcceptedAtUTC: d.PhotoConsentAcceptedAtUTC,
+		PhotoConsentVersion:       d.PhotoConsentVersion,
+		Role:                      security.Role(d.Role),
+		AssignedProjectIDs:        append([]string(nil), d.AssignedProjectIDs...),
+		Department:                d.Department,
 		WorkSiteID:           d.WorkSiteID,
 		ManagerID:            d.ManagerID,
 		JoiningDate:          d.JoiningDate,

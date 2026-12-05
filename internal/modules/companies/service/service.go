@@ -28,11 +28,16 @@ func NewService(repo repository.CompanyRepository, unit uow.UnitOfWork, bus even
 }
 
 type CreateInput struct {
-	Name                  string
-	Slug                  string
-	LogoDataURL           string
-	DefaultTimezone       string
-	DefaultLanguage       string
+	Name            string
+	Slug            string
+	Code            string
+	AllowSeededCode bool
+	AppName         string
+	WorkSiteLabel   string
+	IsDemo          bool
+	LogoDataURL     string
+	DefaultTimezone string
+	DefaultLanguage string
 	WeekendDays           []string
 	RetentionDays         int
 	LocationRetentionDays int
@@ -42,10 +47,15 @@ type CreateInput struct {
 	SignInPolicy          *domain.SignInPolicy
 	EmailSettings         *domain.EmailSettings
 	OnboardingConfig      *domain.OnboardingConfig
+	PhotoSettings         *domain.PhotoSettings
+	AttendanceWorkflow    *domain.AttendanceWorkflowConfig
 }
 
 type UpdateSettingsInput struct {
 	Name                  *string
+	Code                  *string
+	AppName               *string
+	WorkSiteLabel         *string
 	LogoDataURL           *string
 	DefaultTimezone       *string
 	DefaultLanguage       *string
@@ -58,6 +68,24 @@ type UpdateSettingsInput struct {
 	SignInPolicy          *domain.SignInPolicy
 	EmailSettings         *domain.EmailSettings
 	OnboardingConfig      *domain.OnboardingConfig
+	PhotoSettings         *domain.PhotoSettings
+	AttendanceWorkflow    *domain.AttendanceWorkflowConfig
+}
+
+func validateCompanyCodeForSet(code string, isDemo, allowSeeded bool) error {
+	if code == "" {
+		return nil
+	}
+	if code == domain.DemoCompanyCode && !isDemo {
+		return domain.ErrReservedCompanyCode
+	}
+	if allowSeeded && code == "TDC" {
+		return nil
+	}
+	if !domain.IsValidCompanyCode(code) {
+		return domain.ErrInvalidCompanyCode
+	}
+	return nil
 }
 
 func normalizeLanguage(lang string) string {
@@ -83,6 +111,18 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (domain.Company, e
 	slug := strings.ToLower(strings.TrimSpace(in.Slug))
 	if name == "" || slug == "" {
 		return domain.Company{}, domain.ErrInvalidCompany
+	}
+	code := domain.NormalizeCompanyCode(in.Code)
+	if err := validateCompanyCodeForSet(code, in.IsDemo, in.AllowSeededCode); err != nil {
+		return domain.Company{}, err
+	}
+	appName := strings.TrimSpace(in.AppName)
+	if appName == "" {
+		appName = domain.DefaultAppName
+	}
+	wsLabel := strings.TrimSpace(in.WorkSiteLabel)
+	if wsLabel == "" {
+		wsLabel = domain.DefaultWorkSiteLabel
 	}
 	tz := strings.TrimSpace(in.DefaultTimezone)
 	if tz == "" {
@@ -134,11 +174,34 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (domain.Company, e
 	if in.OnboardingConfig != nil && strings.TrimSpace(in.OnboardingConfig.EmployeeIDFormat) != "" {
 		onbCfg = *in.OnboardingConfig
 	}
+	photoCfg := domain.DefaultPhotoSettings()
+	if in.PhotoSettings != nil {
+		photoCfg = *in.PhotoSettings
+		if photoCfg.ChinCropRatio < 0.30 || photoCfg.ChinCropRatio > 1.50 {
+			photoCfg.ChinCropRatio = 0.70
+		}
+		if photoCfg.MaxUploadBytes <= 0 {
+			photoCfg.MaxUploadBytes = 2 * 1024 * 1024
+		}
+	}
+	wfCfg := domain.DefaultAttendanceWorkflowConfig()
+	if in.AttendanceWorkflow != nil {
+		if in.AttendanceWorkflow.ApprovalStages == 1 || in.AttendanceWorkflow.ApprovalStages == 2 {
+			wfCfg.ApprovalStages = in.AttendanceWorkflow.ApprovalStages
+		}
+		if strings.TrimSpace(in.AttendanceWorkflow.FieldActivityApprover) != "" {
+			wfCfg.FieldActivityApprover = strings.TrimSpace(in.AttendanceWorkflow.FieldActivityApprover)
+		}
+	}
 	now := time.Now().UTC()
 	c := domain.Company{
 		ID:                    id.MustNewV7(),
 		Name:                  name,
 		Slug:                  slug,
+		Code:                  code,
+		AppName:               appName,
+		WorkSiteLabel:         wsLabel,
+		IsDemo:                in.IsDemo,
 		LogoDataURL:           sanitizeLogoDataURL(in.LogoDataURL),
 		DefaultTimezone:       tz,
 		DefaultLanguage:       normalizeLanguage(in.DefaultLanguage),
@@ -151,6 +214,8 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (domain.Company, e
 		SignInPolicy:          policy,
 		EmailSettings:         emailCfg,
 		OnboardingConfig:      onbCfg,
+		PhotoSettings:         photoCfg,
+		AttendanceWorkflow:    wfCfg,
 		CreatedAtUTC:          now,
 		UpdatedAtUTC:          now,
 	}
@@ -184,8 +249,23 @@ func (s *Service) UpsertBySlug(ctx context.Context, in CreateInput) (domain.Comp
 		return domain.Company{}, err
 	}
 	name := strings.TrimSpace(in.Name)
+	var codePtr *string
+	if cleanCode := domain.NormalizeCompanyCode(in.Code); cleanCode != "" {
+		codePtr = &cleanCode
+	}
+	var appPtr *string
+	if cleanApp := strings.TrimSpace(in.AppName); cleanApp != "" {
+		appPtr = &cleanApp
+	}
+	var wsPtr *string
+	if cleanWs := strings.TrimSpace(in.WorkSiteLabel); cleanWs != "" {
+		wsPtr = &cleanWs
+	}
 	return s.UpdateSettings(ctx, existing.ID, UpdateSettingsInput{
 		Name:                  &name,
+		Code:                  codePtr,
+		AppName:               appPtr,
+		WorkSiteLabel:         wsPtr,
 		LogoDataURL:           &in.LogoDataURL,
 		DefaultTimezone:       &in.DefaultTimezone,
 		DefaultLanguage:       &in.DefaultLanguage,
@@ -209,6 +289,44 @@ func (s *Service) GetBySlug(ctx context.Context, slug string) (domain.Company, e
 	return s.repo.GetBySlug(ctx, slug)
 }
 
+func (s *Service) GetByCode(ctx context.Context, code string) (domain.Company, error) {
+	return s.repo.GetByCode(ctx, code)
+}
+
+func (s *Service) GetPublicBranding(ctx context.Context, code string) domain.PublicBranding {
+	norm := domain.NormalizeCompanyCode(code)
+	if norm == "" {
+		norm = domain.DemoCompanyCode
+	}
+	if c, err := s.repo.GetByCode(ctx, norm); err == nil {
+		appName := strings.TrimSpace(c.AppName)
+		if appName == "" {
+			appName = domain.DefaultAppName
+		}
+		wsLabel := strings.TrimSpace(c.WorkSiteLabel)
+		if wsLabel == "" {
+			wsLabel = domain.DefaultWorkSiteLabel
+		}
+		return domain.PublicBranding{
+			CompanyID:       c.ID,
+			CompanyName:     c.Name,
+			Code:            c.Code,
+			AppName:         appName,
+			WorkSiteLabel:   wsLabel,
+			IsDemo:          c.IsDemo,
+			LogoDataURL:     c.LogoDataURL,
+			DefaultLanguage: c.DefaultLanguage,
+		}
+	}
+	return domain.PublicBranding{
+		CompanyName:     domain.DefaultAppName,
+		AppName:         domain.DefaultAppName,
+		WorkSiteLabel:   domain.DefaultWorkSiteLabel,
+		IsDemo:          norm == domain.DemoCompanyCode,
+		DefaultLanguage: "en",
+	}
+}
+
 func (s *Service) List(ctx context.Context) ([]domain.Company, error) {
 	return s.repo.List(ctx)
 }
@@ -228,7 +346,18 @@ func (s *Service) UpdateSettings(ctx context.Context, companyID string, in Updat
 		if err != nil {
 			return err
 		}
+		actor, hasActor := security.PrincipalFromContext(txCtx)
+		if (in.Code != nil && domain.NormalizeCompanyCode(*in.Code) != domain.NormalizeCompanyCode(c.Code)) ||
+			(in.AppName != nil && strings.TrimSpace(*in.AppName) != c.AppName) ||
+			(in.WorkSiteLabel != nil && strings.TrimSpace(*in.WorkSiteLabel) != c.WorkSiteLabel) {
+			if hasActor && actor.Role != security.RoleSuperAdmin {
+				return domain.ErrForbiddenCompanyEdit
+			}
+		}
 		before := map[string]any{
+			"code":            c.Code,
+			"appName":         c.AppName,
+			"workSiteLabel":   c.WorkSiteLabel,
 			"defaultTimezone": c.DefaultTimezone,
 			"defaultLanguage": c.DefaultLanguage,
 			"weekendDays":     slices.Clone(c.WeekendDays),
@@ -237,6 +366,21 @@ func (s *Service) UpdateSettings(ctx context.Context, companyID string, in Updat
 		}
 		if in.Name != nil && strings.TrimSpace(*in.Name) != "" {
 			c.Name = strings.TrimSpace(*in.Name)
+		}
+		if in.Code != nil {
+			nextCode := domain.NormalizeCompanyCode(*in.Code)
+			if nextCode != domain.NormalizeCompanyCode(c.Code) {
+				if err := validateCompanyCodeForSet(nextCode, c.IsDemo, false); err != nil {
+					return err
+				}
+				c.Code = nextCode
+			}
+		}
+		if in.AppName != nil && strings.TrimSpace(*in.AppName) != "" {
+			c.AppName = strings.TrimSpace(*in.AppName)
+		}
+		if in.WorkSiteLabel != nil && strings.TrimSpace(*in.WorkSiteLabel) != "" {
+			c.WorkSiteLabel = strings.TrimSpace(*in.WorkSiteLabel)
 		}
 		if in.LogoDataURL != nil {
 			c.LogoDataURL = sanitizeLogoDataURL(*in.LogoDataURL)
@@ -284,12 +428,31 @@ func (s *Service) UpdateSettings(ctx context.Context, companyID string, in Updat
 		if in.OnboardingConfig != nil {
 			c.OnboardingConfig = *in.OnboardingConfig
 		}
+		if in.PhotoSettings != nil {
+			ps := *in.PhotoSettings
+			if ps.ChinCropRatio >= 0.30 && ps.ChinCropRatio <= 1.50 {
+				c.PhotoSettings.ChinCropRatio = ps.ChinCropRatio
+			}
+			c.PhotoSettings.RequireHRApproval = ps.RequireHRApproval
+			c.PhotoSettings.BackgroundRemovalEnabled = ps.BackgroundRemovalEnabled
+			if ps.MaxUploadBytes > 0 {
+				c.PhotoSettings.MaxUploadBytes = ps.MaxUploadBytes
+			}
+		}
+		if in.AttendanceWorkflow != nil {
+			if in.AttendanceWorkflow.ApprovalStages == 1 || in.AttendanceWorkflow.ApprovalStages == 2 {
+				c.AttendanceWorkflow.ApprovalStages = in.AttendanceWorkflow.ApprovalStages
+			}
+			switch in.AttendanceWorkflow.FieldActivityApprover {
+			case "ProjectManager", "ProjectAdmin", "HR":
+				c.AttendanceWorkflow.FieldActivityApprover = in.AttendanceWorkflow.FieldActivityApprover
+			}
+		}
 		c.UpdatedAtUTC = time.Now().UTC()
 		if err := s.repo.Update(txCtx, c); err != nil {
 			return err
 		}
 		updated = c
-		actor, _ := security.PrincipalFromContext(txCtx)
 		return s.bus.Publish(txCtx, events.DomainEvent{
 			ID:            id.MustNewV7(),
 			Name:          compEvents.EventCompanySettingsUpdated,
@@ -300,7 +463,7 @@ func (s *Service) UpdateSettings(ctx context.Context, companyID string, in Updat
 			TargetID:      c.ID,
 			Summary:       "Updated company settings",
 			Before:        before,
-			After:         map[string]any{"defaultTimezone": c.DefaultTimezone, "defaultLanguage": c.DefaultLanguage, "weekendDays": c.WeekendDays, "retentionDays": c.RetentionDays, "enabledModules": c.EnabledModules},
+			After:         map[string]any{"code": c.Code, "appName": c.AppName, "workSiteLabel": c.WorkSiteLabel, "defaultTimezone": c.DefaultTimezone, "defaultLanguage": c.DefaultLanguage, "weekendDays": c.WeekendDays, "retentionDays": c.RetentionDays, "enabledModules": c.EnabledModules},
 			Reason:        "Company settings administration",
 			OccurredAtUTC: c.UpdatedAtUTC,
 		})

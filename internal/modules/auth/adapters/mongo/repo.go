@@ -24,6 +24,9 @@ type userDoc struct {
 	PasswordHash       string    `bson:"passwordHash"`
 	MustChangePassword bool      `bson:"mustChangePassword"`
 	Role               string    `bson:"role"`
+	AssignedProjectIDs []string  `bson:"assignedProjectIds,omitempty"`
+	ThemePreference    string    `bson:"themePreference,omitempty"`
+	LanguagePreference string    `bson:"languagePreference,omitempty"`
 	Active             bool      `bson:"active"`
 	CreatedAtUTC       time.Time `bson:"createdAtUtc"`
 }
@@ -33,10 +36,16 @@ type sessionDoc struct {
 	UserID               string     `bson:"userId"`
 	CompanyID            string     `bson:"companyId"`
 	Scope                string     `bson:"scope"`
+	SessionKind          string     `bson:"sessionKind,omitempty"`
 	InvitationID         string     `bson:"invitationId,omitempty"`
 	TokenHash            string     `bson:"tokenHash"`
 	DeviceLabel          string     `bson:"deviceLabel"`
+	DeviceID             string     `bson:"deviceId,omitempty"`
+	Platform             string     `bson:"platform,omitempty"`
+	AppVersion           string     `bson:"appVersion,omitempty"`
+	PushToken            string     `bson:"pushToken,omitempty"`
 	IPAddress            string     `bson:"ipAddress"`
+	CustomIdleNs         int64      `bson:"customIdleNs,omitempty"`
 	IdleExpiresAtUTC     time.Time  `bson:"idleExpiresAtUtc"`
 	AbsoluteExpiresAtUTC time.Time  `bson:"absoluteExpiresAtUtc"`
 	LastSeenAtUTC        time.Time  `bson:"lastSeenAtUtc"`
@@ -87,6 +96,14 @@ func (r *AuthRepo) Create(ctx context.Context, u domain.User) error {
 	if sess := uow.SessionFromContext(ctx); sess != nil {
 		ctx = sess
 	}
+	themePref := strings.TrimSpace(u.ThemePreference)
+	if themePref == "" {
+		themePref = "system"
+	}
+	langPref := strings.TrimSpace(u.LanguagePreference)
+	if langPref != "ar" {
+		langPref = "en"
+	}
 	doc := userDoc{
 		ID:                 u.ID,
 		CompanyID:          u.CompanyID,
@@ -96,6 +113,9 @@ func (r *AuthRepo) Create(ctx context.Context, u domain.User) error {
 		PasswordHash:       u.PasswordHash,
 		MustChangePassword: u.MustChangePassword,
 		Role:               string(u.Role),
+		AssignedProjectIDs: append([]string(nil), u.AssignedProjectIDs...),
+		ThemePreference:    themePref,
+		LanguagePreference: langPref,
 		Active:             u.Active,
 		CreatedAtUTC:       u.CreatedAtUTC,
 	}
@@ -166,6 +186,32 @@ func (r *AuthRepo) UpdatePassword(ctx context.Context, userID, passwordHash stri
 	return nil
 }
 
+func (r *AuthRepo) UpdateThemePreference(ctx context.Context, userID, theme string) error {
+	res, err := r.users.UpdateOne(ctx, bson.M{"_id": userID}, bson.M{
+		"$set": bson.M{"themePreference": theme},
+	})
+	if err != nil {
+		return err
+	}
+	if res.MatchedCount == 0 {
+		return domain.ErrInvalidCredentials
+	}
+	return nil
+}
+
+func (r *AuthRepo) UpdateLanguagePreference(ctx context.Context, userID, language string) error {
+	res, err := r.users.UpdateOne(ctx, bson.M{"_id": userID}, bson.M{
+		"$set": bson.M{"languagePreference": language},
+	})
+	if err != nil {
+		return err
+	}
+	if res.MatchedCount == 0 {
+		return domain.ErrInvalidCredentials
+	}
+	return nil
+}
+
 func (r *AuthRepo) Save(ctx context.Context, s domain.Session) error {
 	if sess := uow.SessionFromContext(ctx); sess != nil {
 		ctx = sess
@@ -175,10 +221,16 @@ func (r *AuthRepo) Save(ctx context.Context, s domain.Session) error {
 		UserID:               s.UserID,
 		CompanyID:            s.CompanyID,
 		Scope:                string(s.Scope),
+		SessionKind:          s.SessionKind,
 		InvitationID:         s.InvitationID,
 		TokenHash:            s.TokenHash,
 		DeviceLabel:          s.DeviceLabel,
+		DeviceID:             s.DeviceID,
+		Platform:             s.Platform,
+		AppVersion:           s.AppVersion,
+		PushToken:            s.PushToken,
 		IPAddress:            s.IPAddress,
+		CustomIdleNs:         int64(s.CustomIdleTTL),
 		IdleExpiresAtUTC:     s.IdleExpiresAtUTC,
 		AbsoluteExpiresAtUTC: s.AbsoluteExpiresAtUTC,
 		LastSeenAtUTC:        s.LastSeenAtUTC,
@@ -205,6 +257,33 @@ func (r *AuthRepo) Touch(ctx context.Context, sessionID string, seenAt, newIdleE
 		"$set": bson.M{"lastSeenAtUtc": seenAt, "idleExpiresAtUtc": newIdleExpiry},
 	})
 	return err
+}
+
+func (r *AuthRepo) UpdateSessionMetadata(ctx context.Context, sessionID, deviceID, platform, appVersion, pushToken string) error {
+	set := bson.M{}
+	if strings.TrimSpace(deviceID) != "" {
+		set["deviceId"] = strings.TrimSpace(deviceID)
+	}
+	if strings.TrimSpace(platform) != "" {
+		set["platform"] = strings.TrimSpace(platform)
+	}
+	if strings.TrimSpace(appVersion) != "" {
+		set["appVersion"] = strings.TrimSpace(appVersion)
+	}
+	if strings.TrimSpace(pushToken) != "" {
+		set["pushToken"] = strings.TrimSpace(pushToken)
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	res, err := r.sessions.UpdateOne(ctx, bson.M{"_id": sessionID}, bson.M{"$set": set})
+	if err != nil {
+		return err
+	}
+	if res.MatchedCount == 0 {
+		return domain.ErrSessionInvalid
+	}
+	return nil
 }
 
 func (r *AuthRepo) ListByUser(ctx context.Context, userID string) ([]domain.Session, error) {
@@ -278,6 +357,14 @@ func (r *AuthRepo) DeleteLockout(ctx context.Context, key string) error {
 }
 
 func toUser(d userDoc) domain.User {
+	theme := d.ThemePreference
+	if theme == "" {
+		theme = "system"
+	}
+	lang := d.LanguagePreference
+	if lang != "ar" {
+		lang = "en"
+	}
 	return domain.User{
 		ID:                 d.ID,
 		CompanyID:          d.CompanyID,
@@ -287,6 +374,9 @@ func toUser(d userDoc) domain.User {
 		PasswordHash:       d.PasswordHash,
 		MustChangePassword: d.MustChangePassword,
 		Role:               security.Role(d.Role),
+		AssignedProjectIDs: append([]string(nil), d.AssignedProjectIDs...),
+		ThemePreference:    theme,
+		LanguagePreference: lang,
 		Active:             d.Active,
 		CreatedAtUTC:       d.CreatedAtUTC,
 	}
@@ -302,10 +392,16 @@ func toSession(d sessionDoc) domain.Session {
 		UserID:               d.UserID,
 		CompanyID:            d.CompanyID,
 		Scope:                scope,
+		SessionKind:          d.SessionKind,
 		InvitationID:         d.InvitationID,
 		TokenHash:            d.TokenHash,
 		DeviceLabel:          d.DeviceLabel,
+		DeviceID:             d.DeviceID,
+		Platform:             d.Platform,
+		AppVersion:           d.AppVersion,
+		PushToken:            d.PushToken,
 		IPAddress:            d.IPAddress,
+		CustomIdleTTL:        time.Duration(d.CustomIdleNs),
 		IdleExpiresAtUTC:     d.IdleExpiresAtUTC,
 		AbsoluteExpiresAtUTC: d.AbsoluteExpiresAtUTC,
 		LastSeenAtUTC:        d.LastSeenAtUTC,

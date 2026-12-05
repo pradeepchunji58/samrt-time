@@ -171,6 +171,15 @@
   font-size: 13px;
 }
 
+.demoBanner {
+  padding: 8px var(--space-6);
+  background-color: var(--color-demo-banner-bg);
+  border-bottom: 1px solid var(--color-demo-banner-border);
+  color: var(--color-demo-banner-text);
+  font-size: 13px;
+  font-weight: 500;
+}
+
 .content {
   padding: var(--space-6);
   max-width: 1280px;

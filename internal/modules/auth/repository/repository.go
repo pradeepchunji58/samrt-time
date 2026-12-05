@@ -14,12 +14,15 @@ type UserRepository interface {
 	FindByCompanyIdentifier(ctx context.Context, companyID, identifier string) (domain.User, error)
 	FindByID(ctx context.Context, id string) (domain.User, error)
 	UpdatePassword(ctx context.Context, userID, passwordHash string, mustChange bool) error
+	UpdateThemePreference(ctx context.Context, userID, theme string) error
+	UpdateLanguagePreference(ctx context.Context, userID, language string) error
 }
 
 type SessionRepository interface {
 	Save(ctx context.Context, s domain.Session) error
 	FindByHash(ctx context.Context, tokenHash string) (domain.Session, error)
 	Touch(ctx context.Context, sessionID string, seenAt, newIdleExpiry time.Time) error
+	UpdateSessionMetadata(ctx context.Context, sessionID, deviceID, platform, appVersion, pushToken string) error
 	ListByUser(ctx context.Context, userID string) ([]domain.Session, error)
 	RevokeByID(ctx context.Context, id string) error
 	RevokeAllForUser(ctx context.Context, userID string) error

@@ -20,6 +20,8 @@ import (
 const (
 	MaxFailedLoginAttempts = 5
 	LockoutWindow          = 15 * time.Minute
+	MobileIdleTTL          = 90 * 24 * time.Hour
+	MobileAbsoluteTTL      = 365 * 24 * time.Hour
 )
 
 type PermissionInfo struct {
@@ -74,9 +76,6 @@ func NewService(
 	}
 	svc.authProvider = domain.NewPasswordAuthProvider(func(ctx context.Context, companyID, identifier string) (domain.User, error) {
 		lookup := strings.TrimSpace(identifier)
-		if strings.EqualFold(lookup, "admin") {
-			lookup = "admin@smartattendance.local"
-		}
 		return svc.users.FindByCompanyIdentifier(ctx, companyID, lookup)
 	})
 	return svc
@@ -94,7 +93,19 @@ func (s *Service) SetNowFunc(fn func() time.Time) {
 
 type SessionResult struct {
 	RawSessionToken string
+	Session         domain.Session
 	Principal       security.Principal
+}
+
+type MobileLoginInput struct {
+	CompanyCode string
+	Identifier  string
+	Password    string
+	DeviceID    string
+	DeviceLabel string
+	Platform    string
+	AppVersion  string
+	IPAddress   string
 }
 
 func (s *Service) NeedsBootstrap(ctx context.Context) (bool, error) {
@@ -158,17 +169,9 @@ func (s *Service) BootstrapSuperAdmin(ctx context.Context, fullName, email, pass
 }
 
 func (s *Service) Login(ctx context.Context, companyCode, identifier, password, deviceLabel, ipAddress string) (SessionResult, error) {
-	var companyID string
 	cleanCode := strings.TrimSpace(companyCode)
-	if cleanCode != "" && s.companyBySlugFn != nil {
-		cid, err := s.companyBySlugFn(ctx, cleanCode)
-		if err != nil {
-			return SessionResult{}, domain.ErrInvalidCredentials
-		}
-		companyID = cid
-	}
-
-	lockKey := strings.ToLower(cleanCode + "|" + strings.TrimSpace(identifier))
+	cleanIdentifier := strings.TrimSpace(identifier)
+	lockKey := strings.ToLower(cleanCode + "|" + cleanIdentifier)
 	now := s.nowFn()
 	if s.lockouts != nil {
 		if st, ok, _ := s.lockouts.GetLockout(ctx, lockKey); ok && st.LockedUntilUTC != nil && now.Before(*st.LockedUntilUTC) {
@@ -176,12 +179,45 @@ func (s *Service) Login(ctx context.Context, companyCode, identifier, password, 
 		}
 	}
 
-	u, err := s.authProvider.Authenticate(ctx, domain.AuthCredentials{
-		CompanyID:  companyID,
-		Identifier: identifier,
-		Password:   password,
-	})
-	if err != nil {
+	var companyID string
+	companyLookupFailed := false
+	if s.companyBySlugFn != nil {
+		if cleanCode == "" {
+			companyLookupFailed = true
+		} else {
+			cid, err := s.companyBySlugFn(ctx, cleanCode)
+			if err != nil || cid == "" {
+				companyLookupFailed = true
+			} else {
+				companyID = cid
+			}
+		}
+	}
+
+	var u domain.User
+	var authErr error
+	if !companyLookupFailed {
+		u, authErr = s.authProvider.Authenticate(ctx, domain.AuthCredentials{
+			CompanyID:  companyID,
+			Identifier: cleanIdentifier,
+			Password:   password,
+		})
+	} else {
+		authErr = domain.ErrInvalidCredentials
+	}
+
+	if authErr != nil || (companyID != "" && u.CompanyID != companyID) {
+		_ = s.bus.Publish(ctx, events.DomainEvent{
+			ID:            id.MustNewV7(),
+			Name:          authEvents.EventLoginFailed,
+			CompanyID:     companyID,
+			ActorUserID:   "anonymous",
+			ActorRole:     "Anonymous",
+			TargetType:    "auth",
+			TargetID:      strings.ToUpper(cleanCode),
+			Summary:       "Failed login attempt",
+			OccurredAtUTC: now,
+		})
 		if s.lockouts != nil {
 			st, ok, _ := s.lockouts.GetLockout(ctx, lockKey)
 			if !ok || now.Sub(st.FirstFailedAt) > LockoutWindow {
@@ -211,10 +247,6 @@ func (s *Service) Login(ctx context.Context, companyCode, identifier, password, 
 		return SessionResult{}, domain.ErrInvalidCredentials
 	}
 
-	if companyID != "" && u.CompanyID != companyID {
-		return SessionResult{}, domain.ErrCrossCompanyDenied
-	}
-
 	if s.lockouts != nil {
 		_ = s.lockouts.DeleteLockout(ctx, lockKey)
 	}
@@ -237,6 +269,139 @@ func (s *Service) Login(ctx context.Context, companyCode, identifier, password, 
 	return res, nil
 }
 
+// LoginMobile authenticates a web account and issues an opaque long-lived mobile device session (90-day sliding idle TTL).
+func (s *Service) LoginMobile(ctx context.Context, in MobileLoginInput) (SessionResult, error) {
+	cleanCode := strings.TrimSpace(in.CompanyCode)
+	cleanIdentifier := strings.TrimSpace(in.Identifier)
+	lockKey := strings.ToLower(cleanCode + "|" + cleanIdentifier)
+	now := s.nowFn()
+	if s.lockouts != nil {
+		if st, ok, _ := s.lockouts.GetLockout(ctx, lockKey); ok && st.LockedUntilUTC != nil && now.Before(*st.LockedUntilUTC) {
+			return SessionResult{}, domain.ErrAccountLocked
+		}
+	}
+
+	var companyID string
+	companyLookupFailed := false
+	if s.companyBySlugFn != nil {
+		if cleanCode == "" {
+			companyLookupFailed = true
+		} else {
+			cid, err := s.companyBySlugFn(ctx, cleanCode)
+			if err != nil || cid == "" {
+				companyLookupFailed = true
+			} else {
+				companyID = cid
+			}
+		}
+	}
+
+	var u domain.User
+	var authErr error
+	if !companyLookupFailed {
+		u, authErr = s.authProvider.Authenticate(ctx, domain.AuthCredentials{
+			CompanyID:  companyID,
+			Identifier: cleanIdentifier,
+			Password:   in.Password,
+		})
+	} else {
+		authErr = domain.ErrInvalidCredentials
+	}
+
+	if authErr != nil || (companyID != "" && u.CompanyID != companyID) {
+		_ = s.bus.Publish(ctx, events.DomainEvent{
+			ID:            id.MustNewV7(),
+			Name:          authEvents.EventLoginFailed,
+			CompanyID:     companyID,
+			ActorUserID:   "anonymous",
+			ActorRole:     "Anonymous",
+			TargetType:    "auth",
+			TargetID:      strings.ToUpper(cleanCode),
+			Summary:       "Failed mobile login attempt",
+			OccurredAtUTC: now,
+		})
+		if s.lockouts != nil {
+			st, ok, _ := s.lockouts.GetLockout(ctx, lockKey)
+			if !ok || now.Sub(st.FirstFailedAt) > LockoutWindow {
+				st = domain.LoginAttemptState{Key: lockKey, FailedAttempts: 0, FirstFailedAt: now}
+			}
+			st.FailedAttempts++
+			if st.FailedAttempts >= MaxFailedLoginAttempts {
+				until := now.Add(LockoutWindow)
+				st.LockedUntilUTC = &until
+				_ = s.bus.Publish(ctx, events.DomainEvent{
+					ID:            id.MustNewV7(),
+					Name:          authEvents.EventLoginLocked,
+					CompanyID:     companyID,
+					ActorUserID:   "anonymous",
+					ActorRole:     "Anonymous",
+					TargetType:    "auth",
+					TargetID:      lockKey,
+					Summary:       "Account locked after repeated failed mobile login attempts",
+					OccurredAtUTC: now,
+				})
+			}
+			_ = s.lockouts.SaveLockout(ctx, st)
+			if st.LockedUntilUTC != nil {
+				return SessionResult{}, domain.ErrAccountLocked
+			}
+		}
+		return SessionResult{}, domain.ErrInvalidCredentials
+	}
+
+	if s.lockouts != nil {
+		_ = s.lockouts.DeleteLockout(ctx, lockKey)
+	}
+
+	rawToken, err := crypto.RandomTokenHex(32)
+	if err != nil {
+		return SessionResult{}, err
+	}
+	sessID := id.MustNewV7()
+	label := strings.TrimSpace(in.DeviceLabel)
+	if label == "" {
+		label = "Mobile App"
+	}
+	sess := domain.Session{
+		ID:                   sessID,
+		UserID:               u.ID,
+		CompanyID:            u.CompanyID,
+		Scope:                security.ScopeWorkspace,
+		SessionKind:          "mobile",
+		TokenHash:            crypto.SHA256Hex(rawToken),
+		DeviceLabel:          defaultDeviceLabel(label),
+		DeviceID:             strings.TrimSpace(in.DeviceID),
+		Platform:             strings.TrimSpace(in.Platform),
+		AppVersion:           strings.TrimSpace(in.AppVersion),
+		IPAddress:            in.IPAddress,
+		CustomIdleTTL:        MobileIdleTTL,
+		IdleExpiresAtUTC:     now.Add(MobileIdleTTL),
+		AbsoluteExpiresAtUTC: now.Add(MobileAbsoluteTTL),
+		LastSeenAtUTC:        now,
+		CreatedAtUTC:         now,
+	}
+	if err := s.sessions.Save(ctx, sess); err != nil {
+		return SessionResult{}, err
+	}
+	principal := s.buildPrincipal(sessID, u)
+	_ = s.bus.Publish(ctx, events.DomainEvent{
+		ID:            id.MustNewV7(),
+		Name:          authEvents.EventUserLoggedIn,
+		CompanyID:     u.CompanyID,
+		ActorUserID:   u.ID,
+		ActorRole:     string(u.Role),
+		TargetType:    "mobile_session",
+		TargetID:      sessID,
+		Summary:       "User signed in on mobile device " + sess.DeviceLabel,
+		OccurredAtUTC: now,
+	})
+	return SessionResult{
+		RawSessionToken: rawToken,
+		Session:         sess,
+		Principal:       principal,
+	}, nil
+}
+
 // AuthenticateSession validates an opaque session token against server-side store, checking revocation, idle, and absolute expiry.
 func (s *Service) AuthenticateSession(ctx context.Context, rawSessionToken string) (security.Principal, error) {
 	if strings.TrimSpace(rawSessionToken) == "" {
@@ -250,7 +415,15 @@ func (s *Service) AuthenticateSession(ctx context.Context, rawSessionToken strin
 	if now.After(stored.IdleExpiresAtUTC) || now.After(stored.AbsoluteExpiresAtUTC) {
 		return security.Principal{}, domain.ErrSessionInvalid
 	}
-	_ = s.sessions.Touch(ctx, stored.ID, now, now.Add(s.idleTTL))
+	idleWindow := s.idleTTL
+	if stored.CustomIdleTTL > 0 {
+		idleWindow = stored.CustomIdleTTL
+	}
+	nextIdle := now.Add(idleWindow)
+	if nextIdle.After(stored.AbsoluteExpiresAtUTC) {
+		nextIdle = stored.AbsoluteExpiresAtUTC
+	}
+	_ = s.sessions.Touch(ctx, stored.ID, now, nextIdle)
 
 	if stored.Scope == security.ScopeOnboarding {
 		return security.Principal{
@@ -315,9 +488,17 @@ func (s *Service) ListSessions(ctx context.Context, userID, currentSessionID str
 	})
 	out := make([]domain.SessionDeviceDTO, 0, len(rows))
 	for _, row := range rows {
+		kind := row.SessionKind
+		if kind == "" {
+			kind = "web"
+		}
 		out = append(out, domain.SessionDeviceDTO{
 			ID:                   row.ID,
+			SessionKind:          kind,
 			DeviceLabel:          row.DeviceLabel,
+			DeviceID:             row.DeviceID,
+			Platform:             row.Platform,
+			AppVersion:           row.AppVersion,
 			IPAddress:            row.IPAddress,
 			CreatedAtUTC:         row.CreatedAtUTC,
 			LastSeenAtUTC:        row.LastSeenAtUTC,
@@ -357,6 +538,94 @@ func (s *Service) RevokeSession(ctx context.Context, userID, sessionID string) e
 	return domain.ErrSessionInvalid
 }
 
+func (s *Service) ListSessionsAsHR(ctx context.Context, targetUserID string, actor security.Principal) ([]domain.SessionDeviceDTO, error) {
+	u, err := s.users.FindByID(ctx, targetUserID)
+	if err != nil {
+		return nil, err
+	}
+	if actor.Role != security.RoleSuperAdmin && u.CompanyID != actor.CompanyID {
+		return nil, domain.ErrCrossCompanyDenied
+	}
+	rows, err := s.sessions.ListByUser(ctx, targetUserID)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		return rows[i].CreatedAtUTC.After(rows[j].CreatedAtUTC)
+	})
+	out := make([]domain.SessionDeviceDTO, 0, len(rows))
+	for _, row := range rows {
+		if row.CompanyID != u.CompanyID {
+			continue
+		}
+		kind := row.SessionKind
+		if kind == "" {
+			kind = "web"
+		}
+		out = append(out, domain.SessionDeviceDTO{
+			ID:                   row.ID,
+			SessionKind:          kind,
+			DeviceLabel:          row.DeviceLabel,
+			DeviceID:             row.DeviceID,
+			Platform:             row.Platform,
+			AppVersion:           row.AppVersion,
+			IPAddress:            row.IPAddress,
+			CreatedAtUTC:         row.CreatedAtUTC,
+			LastSeenAtUTC:        row.LastSeenAtUTC,
+			IdleExpiresAtUTC:     row.IdleExpiresAtUTC,
+			AbsoluteExpiresAtUTC: row.AbsoluteExpiresAtUTC,
+			Current:              row.ID == actor.SessionID,
+			Revoked:              row.RevokedAtUTC != nil,
+		})
+	}
+	return out, nil
+}
+
+func (s *Service) RevokeSessionAsHR(ctx context.Context, targetUserID, sessionID string, actor security.Principal) error {
+	u, err := s.users.FindByID(ctx, targetUserID)
+	if err != nil {
+		return err
+	}
+	if actor.Role != security.RoleSuperAdmin && u.CompanyID != actor.CompanyID {
+		return domain.ErrCrossCompanyDenied
+	}
+	rows, err := s.sessions.ListByUser(ctx, targetUserID)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if row.ID == sessionID && row.CompanyID == u.CompanyID {
+			if err := s.sessions.RevokeByID(ctx, sessionID); err != nil {
+				return err
+			}
+			_ = s.bus.Publish(ctx, events.DomainEvent{
+				ID:            id.MustNewV7(),
+				Name:          authEvents.EventSessionRevoked,
+				CompanyID:     row.CompanyID,
+				ActorUserID:   actor.UserID,
+				ActorRole:     string(actor.Role),
+				TargetType:    "device_session",
+				TargetID:      sessionID,
+				Summary:       "HR revoked device session for employee",
+				OccurredAtUTC: s.nowFn(),
+			})
+			return nil
+		}
+	}
+	return domain.ErrSessionInvalid
+}
+
+func (s *Service) UpdateSessionMetadata(ctx context.Context, sessionID, deviceID, platform, appVersion, pushToken string) error {
+	return s.sessions.UpdateSessionMetadata(ctx, sessionID, deviceID, platform, appVersion, pushToken)
+}
+
+func (s *Service) GetSessionByRawToken(ctx context.Context, rawToken string) (domain.Session, error) {
+	if strings.TrimSpace(rawToken) == "" {
+		return domain.Session{}, domain.ErrSessionInvalid
+	}
+	return s.sessions.FindByHash(ctx, crypto.SHA256Hex(rawToken))
+}
+
 func (s *Service) RevokeOtherSessions(ctx context.Context, userID, currentSessionID string) (int, error) {
 	return s.sessions.RevokeOtherForUser(ctx, userID, currentSessionID)
 }
@@ -388,6 +657,58 @@ func (s *Service) ChangePassword(ctx context.Context, userID, currentPassword, n
 		OccurredAtUTC: s.nowFn(),
 	})
 	return nil
+}
+
+func (s *Service) UpdateThemePreference(ctx context.Context, userID, theme string) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(theme))
+	if norm != "light" && norm != "dark" && norm != "system" {
+		return "", errors.New("themePreference must be light, dark, or system")
+	}
+	u, err := s.users.FindByID(ctx, userID)
+	if err != nil {
+		return "", err
+	}
+	if err := s.users.UpdateThemePreference(ctx, userID, norm); err != nil {
+		return "", err
+	}
+	_ = s.bus.Publish(ctx, events.DomainEvent{
+		ID:            id.MustNewV7(),
+		Name:          authEvents.EventPreferencesUpdated,
+		CompanyID:     u.CompanyID,
+		ActorUserID:   userID,
+		ActorRole:     string(u.Role),
+		TargetType:    "user",
+		TargetID:      userID,
+		Summary:       "Updated theme preference to " + norm,
+		OccurredAtUTC: s.nowFn(),
+	})
+	return norm, nil
+}
+
+func (s *Service) UpdateLanguagePreference(ctx context.Context, userID, language string) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(language))
+	if norm != "en" && norm != "ar" {
+		return "", errors.New("language must be en or ar")
+	}
+	u, err := s.users.FindByID(ctx, userID)
+	if err != nil {
+		return "", err
+	}
+	if err := s.users.UpdateLanguagePreference(ctx, userID, norm); err != nil {
+		return "", err
+	}
+	_ = s.bus.Publish(ctx, events.DomainEvent{
+		ID:            id.MustNewV7(),
+		Name:          authEvents.EventPreferencesUpdated,
+		CompanyID:     u.CompanyID,
+		ActorUserID:   userID,
+		ActorRole:     string(u.Role),
+		TargetType:    "user",
+		TargetID:      userID,
+		Summary:       "Updated language preference to " + norm,
+		OccurredAtUTC: s.nowFn(),
+	})
+	return norm, nil
 }
 
 func (s *Service) ResetPasswordByHR(ctx context.Context, targetUserID string, actor security.Principal) (string, error) {
@@ -425,6 +746,10 @@ func (s *Service) ResetPasswordByHR(ctx context.Context, targetUserID string, ac
 }
 
 func (s *Service) RegisterUser(ctx context.Context, companyID, employeeCode, fullName, email, password string, role security.Role, mustChange bool) (domain.User, error) {
+	return s.RegisterUserWithProjects(ctx, companyID, employeeCode, fullName, email, password, role, nil, mustChange)
+}
+
+func (s *Service) RegisterUserWithProjects(ctx context.Context, companyID, employeeCode, fullName, email, password string, role security.Role, assignedProjectIDs []string, mustChange bool) (domain.User, error) {
 	hash, err := crypto.HashPassword(password)
 	if err != nil {
 		return domain.User{}, err
@@ -438,6 +763,7 @@ func (s *Service) RegisterUser(ctx context.Context, companyID, employeeCode, ful
 		PasswordHash:       hash,
 		MustChangePassword: mustChange,
 		Role:               role,
+		AssignedProjectIDs: append([]string(nil), assignedProjectIDs...),
 		Active:             true,
 		CreatedAtUTC:       s.nowFn(),
 	}
@@ -501,6 +827,14 @@ func (s *Service) buildPrincipal(sessionID string, u domain.User) security.Princ
 			allCodes = append(allCodes, item.Code)
 		}
 	}
+	theme := strings.TrimSpace(u.ThemePreference)
+	if theme == "" {
+		theme = "system"
+	}
+	lang := strings.TrimSpace(u.LanguagePreference)
+	if lang != "ar" {
+		lang = "en"
+	}
 	return security.Principal{
 		SessionID:          sessionID,
 		Scope:              security.ScopeWorkspace,
@@ -509,8 +843,11 @@ func (s *Service) buildPrincipal(sessionID string, u domain.User) security.Princ
 		Email:              u.Email,
 		FullName:           u.FullName,
 		Role:               u.Role,
+		AssignedProjectIDs: append([]string(nil), u.AssignedProjectIDs...),
 		Permissions:        security.RolePermissions(u.Role, allCodes),
 		MustChangePassword: u.MustChangePassword,
+		ThemePreference:    theme,
+		LanguagePreference: lang,
 	}
 }
 

@@ -1,9 +1,13 @@
 import { MongoClient, type Collection, type Db } from 'mongodb';
 import { uuidv7 } from './crypto.ts';
+import { defaultFeatureFlagsMap } from './version.ts';
 import {
   decodeAuditCursor,
+  DEFAULT_APP_NAME,
+  DEFAULT_WORK_SITE_LABEL,
   defaultCompanyPolicies,
   encodeAuditCursor,
+  normalizeCompanyCode,
   redactAuditSnapshot,
   type AttendanceRecord,
   type AuditEntry,
@@ -13,9 +17,14 @@ import {
   type Company,
   type DataStore,
   type EmployeeRecord,
+  type ExportedCollectionMap,
   type HelloGreeting,
   type RefreshTokenRecord,
   type Role,
+  type SchemaMigrationRecord,
+  type SystemSchemaState,
+  type SystemUpdateHistoryRecord,
+  type ThemePreference,
   type User,
   type WizardDraftPayload,
   type WorkSite,
@@ -70,6 +79,10 @@ export class MongoStore implements DataStore {
   private auditLogs: Collection<StringIdDoc & Record<string, unknown>>;
   private helloGreetings: Collection<StringIdDoc & Record<string, unknown>>;
   private wizardDrafts: Collection<StringIdDoc & Record<string, unknown>>;
+  private schemaMigrations: Collection<StringIdDoc & Record<string, unknown>>;
+  private schemaLocks: Collection<StringIdDoc & Record<string, unknown>>;
+  private schemaState: Collection<StringIdDoc & Record<string, unknown>>;
+  private updateHistory: Collection<StringIdDoc & Record<string, unknown>>;
 
   private constructor(client: MongoClient, db: Db, dbName: string) {
     this.client = client;
@@ -84,6 +97,10 @@ export class MongoStore implements DataStore {
     this.auditLogs = db.collection('audit_logs');
     this.helloGreetings = db.collection('hello_greetings');
     this.wizardDrafts = db.collection('wizard_drafts');
+    this.schemaMigrations = db.collection('schema_migrations');
+    this.schemaLocks = db.collection('schema_locks');
+    this.schemaState = db.collection('schema_state');
+    this.updateHistory = db.collection('update_history');
   }
 
   static async connect(uri: string, dbName: string): Promise<MongoStore> {
@@ -99,7 +116,9 @@ export class MongoStore implements DataStore {
   private async ensureIndexes(): Promise<void> {
     await Promise.all([
       this.companies.createIndex({ slug: 1 }, { unique: true }),
+      this.companies.createIndex({ code: 1 }, { unique: true, sparse: true }),
       this.users.createIndex({ email: 1 }, { unique: true }),
+      this.users.createIndex({ companyId: 1, employeeCode: 1 }),
       this.refreshTokens.createIndex({ tokenHash: 1 }, { unique: true }),
       this.refreshTokens.createIndex({ familyId: 1 }),
       this.worksites.createIndex({ companyId: 1, name: 1 }),
@@ -112,6 +131,9 @@ export class MongoStore implements DataStore {
       this.auditLogs.createIndex({ companyId: 1, occurredAtUtc: -1, _id: -1 }),
       this.auditLogs.createIndex({ companyId: 1, action: 1 }),
       this.helloGreetings.createIndex({ companyId: 1, createdAtUtc: -1 }),
+      this.schemaMigrations.createIndex({ version: 1, startedAtUtc: 1 }),
+      this.schemaLocks.createIndex({ expiresAtUtc: 1 }),
+      this.updateHistory.createIndex({ startedAtUtc: -1 }),
     ]);
   }
 
@@ -149,6 +171,18 @@ export class MongoStore implements DataStore {
     return doc ? toUser(doc) : null;
   }
 
+  async findUserByCompanyIdentifier(companyId: string, identifier: string): Promise<User | null> {
+    const cid = assertCompanyId(companyId);
+    const cleanLower = identifier.trim().toLowerCase();
+    const cleanUpper = identifier.trim().toUpperCase();
+    if (!cleanLower) return null;
+    const doc = await this.users.findOne({
+      companyId: cid,
+      $or: [{ email: cleanLower }, { employeeCode: cleanUpper }],
+    });
+    return doc ? toUser(doc) : null;
+  }
+
   async createUser(user: User): Promise<void> {
     await this.users.insertOne({
       _id: user.id,
@@ -158,8 +192,10 @@ export class MongoStore implements DataStore {
       fullName: user.fullName,
       passwordHash: user.passwordHash,
       role: user.role,
+      ...(Array.isArray(user.assignedProjectIds) ? { assignedProjectIds: user.assignedProjectIds } : {}),
       active: user.active,
       mustChangePassword: Boolean(user.mustChangePassword),
+      themePreference: user.themePreference ?? 'system',
       createdAtUtc: new Date(user.createdAtUtc),
     });
   }
@@ -168,6 +204,20 @@ export class MongoStore implements DataStore {
     await this.users.updateOne(
       { _id: assertString(userId, 'userId') },
       { $set: { passwordHash, mustChangePassword } },
+    );
+  }
+
+  async updateUserThemePreference(userId: string, theme: ThemePreference): Promise<void> {
+    await this.users.updateOne(
+      { _id: assertString(userId, 'userId') },
+      { $set: { themePreference: theme } },
+    );
+  }
+
+  async updateUserLanguagePreference(userId: string, lang: 'en' | 'ar'): Promise<void> {
+    await this.users.updateOne(
+      { _id: assertString(userId, 'userId') },
+      { $set: { languagePreference: lang } },
     );
   }
 
@@ -227,6 +277,13 @@ export class MongoStore implements DataStore {
 
   async findCompanyBySlug(slug: string): Promise<Company | null> {
     const doc = await this.companies.findOne({ slug: assertString(slug, 'slug').toLowerCase() });
+    return doc ? toCompany(doc) : null;
+  }
+
+  async findCompanyByCode(code: string): Promise<Company | null> {
+    const clean = normalizeCompanyCode(code);
+    if (!clean) return null;
+    const doc = await this.companies.findOne({ code: clean });
     return doc ? toCompany(doc) : null;
   }
 
@@ -304,7 +361,19 @@ export class MongoStore implements DataStore {
       ...(emp.fullNameAr ? { fullNameAr: emp.fullNameAr } : {}),
       email: emp.email.trim().toLowerCase(),
       role: emp.role,
+      ...(Array.isArray(emp.assignedProjectIds) ? { assignedProjectIds: emp.assignedProjectIds } : {}),
       department: emp.department,
+      ...(emp.jobTitle ? { jobTitle: emp.jobTitle } : {}),
+      ...(emp.photoFileId ? { photoFileId: emp.photoFileId } : {}),
+      ...(emp.originalPhotoFileId ? { originalPhotoFileId: emp.originalPhotoFileId } : {}),
+      ...(emp.processedPhotoFileId ? { processedPhotoFileId: emp.processedPhotoFileId } : {}),
+      ...(emp.pendingPhotoFileId ? { pendingPhotoFileId: emp.pendingPhotoFileId } : {}),
+      ...(emp.photoStatus ? { photoStatus: emp.photoStatus } : {}),
+      ...(emp.photoReviewComment ? { photoReviewComment: emp.photoReviewComment } : {}),
+      ...(emp.photoConsentAcceptedAtUtc ? { photoConsentAcceptedAtUtc: emp.photoConsentAcceptedAtUtc } : {}),
+      ...(emp.photoUpdatedAtUtc ? { photoUpdatedAtUtc: emp.photoUpdatedAtUtc } : {}),
+      ...(typeof emp.photoChinCropRatio === 'number' ? { photoChinCropRatio: emp.photoChinCropRatio } : {}),
+      ...(emp.photoProcessorName ? { photoProcessorName: emp.photoProcessorName } : {}),
       workSiteId: emp.workSiteId,
       ...(emp.managerId ? { managerId: emp.managerId } : {}),
       ...(emp.joiningDate ? { joiningDate: emp.joiningDate } : {}),
@@ -322,6 +391,46 @@ export class MongoStore implements DataStore {
       active: emp.active,
       createdAtUtc: new Date(emp.createdAtUtc),
     });
+  }
+
+  async updateEmployeeProfile(
+    companyId: string,
+    employeeId: string,
+    patch: Parameters<DataStore['updateEmployeeProfile']>[2],
+  ): Promise<EmployeeRecord | null> {
+    const cid = assertCompanyId(companyId);
+    const id = assertString(employeeId, 'employeeId');
+    const updates: Record<string, unknown> = {};
+    if (patch.fullName !== undefined) updates.fullName = patch.fullName;
+    if (patch.fullNameAr !== undefined) updates.fullNameAr = patch.fullNameAr;
+    if (patch.jobTitle !== undefined) updates.jobTitle = patch.jobTitle;
+    if (patch.photoFileId !== undefined) updates.photoFileId = patch.photoFileId;
+    if (patch.originalPhotoFileId !== undefined) updates.originalPhotoFileId = patch.originalPhotoFileId;
+    if (patch.processedPhotoFileId !== undefined) updates.processedPhotoFileId = patch.processedPhotoFileId;
+    if (patch.pendingPhotoFileId !== undefined) updates.pendingPhotoFileId = patch.pendingPhotoFileId;
+    if (patch.photoStatus !== undefined) updates.photoStatus = patch.photoStatus;
+    if (patch.photoReviewComment !== undefined) updates.photoReviewComment = patch.photoReviewComment;
+    if (patch.photoConsentAcceptedAtUtc !== undefined) updates.photoConsentAcceptedAtUtc = patch.photoConsentAcceptedAtUtc;
+    if (patch.photoUpdatedAtUtc !== undefined) updates.photoUpdatedAtUtc = patch.photoUpdatedAtUtc;
+    if (patch.photoChinCropRatio !== undefined) updates.photoChinCropRatio = patch.photoChinCropRatio;
+    if (patch.photoProcessorName !== undefined) updates.photoProcessorName = patch.photoProcessorName;
+    if (patch.department !== undefined) updates.department = patch.department;
+    if (patch.workSiteId !== undefined) updates.workSiteId = patch.workSiteId;
+    if (patch.role !== undefined) updates.role = patch.role;
+    if (patch.assignedProjectIds !== undefined) updates.assignedProjectIds = patch.assignedProjectIds;
+    if (Object.keys(updates).length > 0) {
+      await this.employees.updateOne({ _id: id, companyId: cid }, { $set: updates });
+    }
+    const doc = await this.employees.findOne({ _id: id, companyId: cid });
+    if (!doc) return null;
+    const userUpdates: Record<string, unknown> = {};
+    if (patch.fullName) userUpdates.fullName = patch.fullName;
+    if (patch.role) userUpdates.role = patch.role;
+    if (patch.assignedProjectIds !== undefined) userUpdates.assignedProjectIds = patch.assignedProjectIds;
+    if (doc.userId && Object.keys(userUpdates).length > 0) {
+      await this.users.updateOne({ _id: String(doc.userId) }, { $set: userUpdates });
+    }
+    return toEmployee(doc);
   }
 
   async listAttendance(companyId: string, employeeIdFilter?: string): Promise<AttendanceRecord[]> {
@@ -439,9 +548,277 @@ export class MongoStore implements DataStore {
       { upsert: true },
     );
   }
+
+  async listSchemaMigrations(): Promise<SchemaMigrationRecord[]> {
+    const docs = await this.schemaMigrations.find({}).sort({ _id: 1 }).toArray();
+    return docs.map((d) => ({
+      id: String(d._id),
+      version: String(d.version),
+      name: String(d.name),
+      checksum: String(d.checksum),
+      status: String(d.status) as SchemaMigrationRecord['status'],
+      startedAtUtc: toIso(d.startedAtUtc),
+      ...(d.finishedAtUtc ? { finishedAtUtc: toIso(d.finishedAtUtc) } : {}),
+      ...(typeof d.durationMs === 'number' ? { durationMs: d.durationMs } : {}),
+      executedBy: String(d.executedBy || 'system'),
+      log: Array.isArray(d.log) ? d.log.map(String) : [],
+      ...(typeof d.cursorState === 'string' ? { cursorState: d.cursorState } : {}),
+      ...(typeof d.processedCount === 'number' ? { processedCount: d.processedCount } : {}),
+      ...(typeof d.totalCount === 'number' ? { totalCount: d.totalCount } : {}),
+    }));
+  }
+
+  async upsertSchemaMigration(rec: SchemaMigrationRecord): Promise<void> {
+    await this.schemaMigrations.replaceOne(
+      { _id: rec.id },
+      {
+        _id: rec.id,
+        version: rec.version,
+        name: rec.name,
+        checksum: rec.checksum,
+        status: rec.status,
+        startedAtUtc: rec.startedAtUtc,
+        ...(rec.finishedAtUtc ? { finishedAtUtc: rec.finishedAtUtc } : {}),
+        ...(typeof rec.durationMs === 'number' ? { durationMs: rec.durationMs } : {}),
+        executedBy: rec.executedBy,
+        log: [...rec.log],
+        ...(rec.cursorState !== undefined ? { cursorState: rec.cursorState } : {}),
+        ...(typeof rec.processedCount === 'number' ? { processedCount: rec.processedCount } : {}),
+        ...(typeof rec.totalCount === 'number' ? { totalCount: rec.totalCount } : {}),
+      },
+      { upsert: true },
+    );
+  }
+
+  async acquireMigrationLock(lockId: string, ownerId: string, ttlMs: number): Promise<boolean> {
+    const nowIso = new Date().toISOString();
+    const expIso = new Date(Date.now() + Math.max(1000, ttlMs)).toISOString();
+    const existing = await this.schemaLocks.findOne({ _id: lockId });
+    if (existing) {
+      const exp = String(existing.expiresAtUtc || '');
+      if (String(existing.ownerId) !== ownerId && exp > nowIso) {
+        return false;
+      }
+    }
+    await this.schemaLocks.replaceOne(
+      { _id: lockId },
+      { _id: lockId, ownerId, acquiredAtUtc: nowIso, expiresAtUtc: expIso },
+      { upsert: true },
+    );
+    return true;
+  }
+
+  async releaseMigrationLock(lockId: string, ownerId: string): Promise<void> {
+    await this.schemaLocks.deleteOne({ _id: lockId, ownerId });
+  }
+
+  async getSystemSchemaState(): Promise<SystemSchemaState | null> {
+    const doc = await this.schemaState.findOne({ _id: 'global' });
+    if (!doc) return null;
+    return {
+      id: String(doc._id),
+      schemaVersion: String(doc.schemaVersion),
+      codeVersionAtUpdate: String(doc.codeVersionAtUpdate || doc.schemaVersion),
+      lastUpdateAtUtc: toIso(doc.lastUpdateAtUtc),
+      maintenanceMode: Boolean(doc.maintenanceMode),
+      ...(typeof doc.maintenanceReason === 'string' ? { maintenanceReason: doc.maintenanceReason } : {}),
+      ...(typeof doc.activeReleaseId === 'string' ? { activeReleaseId: doc.activeReleaseId } : {}),
+    };
+  }
+
+  async saveSystemSchemaState(state: SystemSchemaState): Promise<void> {
+    await this.schemaState.replaceOne(
+      { _id: state.id || 'global' },
+      {
+        _id: state.id || 'global',
+        schemaVersion: state.schemaVersion,
+        codeVersionAtUpdate: state.codeVersionAtUpdate,
+        lastUpdateAtUtc: state.lastUpdateAtUtc,
+        maintenanceMode: Boolean(state.maintenanceMode),
+        ...(state.maintenanceReason ? { maintenanceReason: state.maintenanceReason } : {}),
+        ...(state.activeReleaseId ? { activeReleaseId: state.activeReleaseId } : {}),
+      },
+      { upsert: true },
+    );
+  }
+
+  async listSystemUpdateHistory(): Promise<SystemUpdateHistoryRecord[]> {
+    const docs = await this.updateHistory.find({}).sort({ startedAtUtc: -1 }).toArray();
+    return docs.map((d) => ({
+      id: String(d._id),
+      type: String(d.type) as SystemUpdateHistoryRecord['type'],
+      fromVersion: String(d.fromVersion),
+      toVersion: String(d.toVersion),
+      status: String(d.status) as SystemUpdateHistoryRecord['status'],
+      executedBy: String(d.executedBy),
+      startedAtUtc: toIso(d.startedAtUtc),
+      ...(d.finishedAtUtc ? { finishedAtUtc: toIso(d.finishedAtUtc) } : {}),
+      ...(typeof d.durationMs === 'number' ? { durationMs: d.durationMs } : {}),
+      ...(typeof d.preUpdateBackupId === 'string' ? { preUpdateBackupId: d.preUpdateBackupId } : {}),
+      ...(typeof d.dryRunAffectedCount === 'number' ? { dryRunAffectedCount: d.dryRunAffectedCount } : {}),
+      logs: Array.isArray(d.logs) ? d.logs.map(String) : [],
+      ...(typeof d.notes === 'string' ? { notes: d.notes } : {}),
+    }));
+  }
+
+  async appendSystemUpdateHistory(rec: SystemUpdateHistoryRecord): Promise<void> {
+    await this.updateHistory.replaceOne(
+      { _id: rec.id },
+      {
+        _id: rec.id,
+        type: rec.type,
+        fromVersion: rec.fromVersion,
+        toVersion: rec.toVersion,
+        status: rec.status,
+        executedBy: rec.executedBy,
+        startedAtUtc: rec.startedAtUtc,
+        ...(rec.finishedAtUtc ? { finishedAtUtc: rec.finishedAtUtc } : {}),
+        ...(typeof rec.durationMs === 'number' ? { durationMs: rec.durationMs } : {}),
+        ...(rec.preUpdateBackupId ? { preUpdateBackupId: rec.preUpdateBackupId } : {}),
+        ...(typeof rec.dryRunAffectedCount === 'number' ? { dryRunAffectedCount: rec.dryRunAffectedCount } : {}),
+        logs: [...rec.logs],
+        ...(rec.notes ? { notes: rec.notes } : {}),
+      },
+      { upsert: true },
+    );
+  }
+
+  async countCollections(): Promise<Record<string, number>> {
+    const [companies, users, refresh_tokens, worksites, employees, attendance, audit_logs, hello_greetings, schema_migrations, update_history] =
+      await Promise.all([
+        this.companies.countDocuments({}),
+        this.users.countDocuments({}),
+        this.refreshTokens.countDocuments({}),
+        this.worksites.countDocuments({}),
+        this.employees.countDocuments({}),
+        this.attendance.countDocuments({}),
+        this.auditLogs.countDocuments({}),
+        this.helloGreetings.countDocuments({}),
+        this.schemaMigrations.countDocuments({}),
+        this.updateHistory.countDocuments({}),
+      ]);
+    return {
+      companies,
+      users,
+      refresh_tokens,
+      worksites,
+      employees,
+      attendance,
+      audit_logs,
+      hello_greetings,
+      schema_migrations,
+      update_history,
+    };
+  }
+
+  async exportAllCollections(companyIdFilter?: string): Promise<ExportedCollectionMap> {
+    const mapDocs = (docs: Array<Record<string, unknown>>) =>
+      docs.map((d) => {
+        const copy: Record<string, unknown> = { ...d };
+        if (copy._id !== undefined && copy.id === undefined) {
+          copy.id = String(copy._id);
+        }
+        return copy;
+      });
+    const compFilter = companyIdFilter ? { _id: companyIdFilter } : {};
+    const cidFilter = companyIdFilter ? { companyId: companyIdFilter } : {};
+    return {
+      companies: (await this.listCompanies()).filter((c) => !companyIdFilter || c.id === companyIdFilter).map((c) => ({ ...c })),
+      users: mapDocs(await this.users.find(cidFilter).toArray()),
+      worksites: (await this.worksites.find(cidFilter).toArray()).map(toWorkSite).map((w) => ({ ...w })),
+      employees: (await this.employees.find(cidFilter).toArray()).map(toEmployee).map((e) => ({ ...e })),
+      attendance: (await this.attendance.find(cidFilter).toArray()).map(toAttendance).map((a) => ({ ...a })),
+      audit_logs: (await this.auditLogs.find(cidFilter).toArray()).map(toAuditEntry).map((a) => ({ ...a })),
+      hello_greetings: mapDocs(await this.helloGreetings.find(cidFilter).toArray()),
+      schema_migrations: companyIdFilter ? [] : (await this.listSchemaMigrations()).map((m) => ({ ...m })),
+      schema_state: companyIdFilter
+        ? []
+        : await (async () => {
+            const st = await this.getSystemSchemaState();
+            return st ? [{ ...st }] : [];
+          })(),
+      update_history: companyIdFilter ? [] : (await this.listSystemUpdateHistory()).map((h) => ({ ...h })),
+      ...(Object.keys(compFilter).length ? {} : {}),
+    };
+  }
+
+  async clearCollections(opts?: { companyIdFilter?: string }): Promise<void> {
+    const cid = opts?.companyIdFilter;
+    if (!cid) {
+      await Promise.all([
+        this.companies.deleteMany({}),
+        this.users.deleteMany({}),
+        this.refreshTokens.deleteMany({}),
+        this.worksites.deleteMany({}),
+        this.employees.deleteMany({}),
+        this.attendance.deleteMany({}),
+        this.auditLogs.deleteMany({}),
+        this.helloGreetings.deleteMany({}),
+      ]);
+      return;
+    }
+    await Promise.all([
+      this.companies.deleteMany({ _id: cid }),
+      this.users.deleteMany({ companyId: cid }),
+      this.refreshTokens.deleteMany({ companyId: cid }),
+      this.worksites.deleteMany({ companyId: cid }),
+      this.employees.deleteMany({ companyId: cid }),
+      this.attendance.deleteMany({ companyId: cid }),
+      this.auditLogs.deleteMany({ companyId: cid }),
+      this.helloGreetings.deleteMany({ companyId: cid }),
+    ]);
+  }
+
+  async importCollectionRecords(
+    collectionName: string,
+    records: Record<string, unknown>[],
+    opts?: { mode?: 'replace' | 'merge'; companyIdFilter?: string },
+  ): Promise<number> {
+    const cid = opts?.companyIdFilter;
+    const filtered = cid
+      ? records.filter((r) => (collectionName === 'companies' ? r.id === cid || r._id === cid : r.companyId === cid))
+      : records;
+    const targetMap: Record<string, Collection<StringIdDoc & Record<string, unknown>> | undefined> = {
+      companies: this.companies,
+      users: this.users,
+      worksites: this.worksites,
+      employees: this.employees,
+      attendance: this.attendance,
+      audit_logs: this.auditLogs,
+      hello_greetings: this.helloGreetings,
+      schema_migrations: this.schemaMigrations,
+      schema_state: this.schemaState,
+      update_history: this.updateHistory,
+    };
+    const col = targetMap[collectionName];
+    if (!col) return 0;
+    if (opts?.mode === 'replace') {
+      if (cid) {
+        await col.deleteMany(collectionName === 'companies' ? { _id: cid } : { companyId: cid });
+      } else {
+        await col.deleteMany({});
+      }
+    }
+    let count = 0;
+    for (const r of filtered) {
+      if (collectionName === 'companies') {
+        const comp = r as unknown as Company;
+        await col.replaceOne({ _id: comp.id }, companyToDoc(comp), { upsert: true });
+        count++;
+        continue;
+      }
+      const id = String(r.id || r._id || uuidv7());
+      const doc: StringIdDoc & Record<string, unknown> = { ...r, _id: id };
+      await col.replaceOne({ _id: id }, doc, { upsert: true });
+      count++;
+    }
+    return count;
+  }
 }
 
 function toUser(d: Record<string, unknown>): User {
+  const pref = d.themePreference === 'light' || d.themePreference === 'dark' ? d.themePreference : 'system';
+  const lang = d.languagePreference === 'ar' ? 'ar' : d.languagePreference === 'en' ? 'en' : undefined;
   return {
     id: String(d._id),
     companyId: String(d.companyId),
@@ -450,8 +827,11 @@ function toUser(d: Record<string, unknown>): User {
     fullName: String(d.fullName),
     passwordHash: String(d.passwordHash),
     role: String(d.role) as Role,
+    ...(Array.isArray(d.assignedProjectIds) ? { assignedProjectIds: d.assignedProjectIds.map(String) } : {}),
     active: Boolean(d.active),
     mustChangePassword: Boolean(d.mustChangePassword),
+    themePreference: pref,
+    ...(lang ? { languagePreference: lang } : {}),
     createdAtUtc: toIso(d.createdAtUtc),
   };
 }
@@ -462,6 +842,12 @@ function companyToDoc(c: Company): StringIdDoc & Record<string, unknown> {
     name: c.name,
     ...(c.nameAr ? { nameAr: c.nameAr } : {}),
     slug: c.slug,
+    ...(c.code ? { code: normalizeCompanyCode(c.code) } : {}),
+    appName: c.appName || DEFAULT_APP_NAME,
+    workSiteLabel: c.workSiteLabel || DEFAULT_WORK_SITE_LABEL,
+    isDemo: Boolean(c.isDemo),
+    dedicatedDbConfigured: Boolean(c.dedicatedDbConfigured),
+    ...(c.dedicatedDbConfigRef ? { dedicatedDbConfigRef: c.dedicatedDbConfigRef } : {}),
     ...(c.registrationNumber ? { registrationNumber: c.registrationNumber } : {}),
     ...(c.address ? { address: c.address } : {}),
     ...(c.contactEmail ? { contactEmail: c.contactEmail } : {}),
@@ -478,6 +864,9 @@ function companyToDoc(c: Company): StringIdDoc & Record<string, unknown> {
     defaultShift: c.defaultShift,
     signInPolicy: c.signInPolicy,
     emailSettings: c.emailSettings,
+    ...(c.photoSettings ? { photoSettings: c.photoSettings } : {}),
+    ...(c.attendanceWorkflow ? { attendanceWorkflow: c.attendanceWorkflow } : {}),
+    ...(c.featureFlags ? { featureFlags: c.featureFlags } : {}),
     createdAtUtc: new Date(c.createdAtUtc),
     updatedAtUtc: new Date(c.updatedAtUtc),
   };
@@ -494,6 +883,14 @@ function toCompany(d: Record<string, unknown>): Company {
     name: String(d.name),
     ...(typeof d.nameAr === 'string' && d.nameAr ? { nameAr: d.nameAr } : {}),
     slug: String(d.slug),
+    ...(typeof d.code === 'string' && d.code ? { code: normalizeCompanyCode(d.code) } : {}),
+    appName: typeof d.appName === 'string' && d.appName ? d.appName : DEFAULT_APP_NAME,
+    workSiteLabel: typeof d.workSiteLabel === 'string' && d.workSiteLabel ? d.workSiteLabel : DEFAULT_WORK_SITE_LABEL,
+    isDemo: Boolean(d.isDemo),
+    dedicatedDbConfigured: Boolean(d.dedicatedDbConfigured),
+    ...(typeof d.dedicatedDbConfigRef === 'string' && d.dedicatedDbConfigRef
+      ? { dedicatedDbConfigRef: d.dedicatedDbConfigRef }
+      : {}),
     ...(typeof d.registrationNumber === 'string' && d.registrationNumber ? { registrationNumber: d.registrationNumber } : {}),
     ...(typeof d.address === 'string' && d.address ? { address: d.address } : {}),
     ...(typeof d.contactEmail === 'string' && d.contactEmail ? { contactEmail: d.contactEmail } : {}),
@@ -547,6 +944,20 @@ function toCompany(d: Record<string, unknown>): Company {
             hasPassword: Boolean((d.emailSettings as Record<string, unknown>).hasPassword),
           }
         : defaults.emailSettings,
+    ...(d.photoSettings && typeof d.photoSettings === 'object'
+      ? { photoSettings: { ...defaults.photoSettings!, ...(d.photoSettings as Partial<Company['photoSettings']>) } }
+      : { photoSettings: defaults.photoSettings }),
+    ...(d.attendanceWorkflow && typeof d.attendanceWorkflow === 'object'
+      ? {
+          attendanceWorkflow: {
+            ...defaults.attendanceWorkflow!,
+            ...(d.attendanceWorkflow as Partial<Company['attendanceWorkflow']>),
+          },
+        }
+      : { attendanceWorkflow: defaults.attendanceWorkflow }),
+    featureFlags: defaultFeatureFlagsMap(
+      d.featureFlags && typeof d.featureFlags === 'object' ? (d.featureFlags as Record<string, boolean>) : undefined,
+    ),
     createdAtUtc: toIso(d.createdAtUtc),
     updatedAtUtc: toIso(d.updatedAtUtc),
   };
@@ -567,6 +978,10 @@ function workSiteToDoc(cid: string, site: WorkSite): StringIdDoc & Record<string
     longitude: site.longitude,
     radiusMeters: site.radiusMeters,
     verificationMode: site.verificationMode,
+    ...(site.webPunchPolicy ? { webPunchPolicy: site.webPunchPolicy } : {}),
+    ...(Array.isArray(site.allowedNetworkCidrs) && site.allowedNetworkCidrs.length > 0
+      ? { allowedNetworkCidrs: site.allowedNetworkCidrs }
+      : {}),
     ...(site.defaultShiftId ? { defaultShiftId: site.defaultShiftId } : {}),
     shiftStartLocal: site.shiftStartLocal,
     shiftEndLocal: site.shiftEndLocal,
@@ -600,6 +1015,10 @@ function toWorkSite(d: Record<string, unknown>): WorkSite {
     verificationMode: (['geofence', 'remote_reason', 'supervisor_approval'].includes(String(d.verificationMode))
       ? String(d.verificationMode)
       : 'geofence') as WorkSite['verificationMode'],
+    webPunchPolicy: (['allow', 'allow_network_only', 'require_mobile_app'].includes(String(d.webPunchPolicy))
+      ? String(d.webPunchPolicy)
+      : 'allow') as WorkSite['webPunchPolicy'],
+    ...(Array.isArray(d.allowedNetworkCidrs) ? { allowedNetworkCidrs: d.allowedNetworkCidrs.map(String) } : {}),
     ...(d.defaultShiftId ? { defaultShiftId: String(d.defaultShiftId) } : {}),
     shiftStartLocal: String(d.shiftStartLocal),
     shiftEndLocal: String(d.shiftEndLocal),
@@ -626,7 +1045,19 @@ function toEmployee(d: Record<string, unknown>): EmployeeRecord {
     ...(d.fullNameAr ? { fullNameAr: String(d.fullNameAr) } : {}),
     email: String(d.email),
     role: String(d.role) as Role,
+    ...(Array.isArray(d.assignedProjectIds) ? { assignedProjectIds: d.assignedProjectIds.map(String) } : {}),
     department: String(d.department),
+    ...(d.jobTitle ? { jobTitle: String(d.jobTitle) } : {}),
+    ...(d.photoFileId ? { photoFileId: String(d.photoFileId) } : {}),
+    ...(d.originalPhotoFileId ? { originalPhotoFileId: String(d.originalPhotoFileId) } : {}),
+    ...(d.processedPhotoFileId ? { processedPhotoFileId: String(d.processedPhotoFileId) } : {}),
+    ...(d.pendingPhotoFileId ? { pendingPhotoFileId: String(d.pendingPhotoFileId) } : {}),
+    ...(d.photoStatus ? { photoStatus: String(d.photoStatus) as EmployeeRecord['photoStatus'] } : {}),
+    ...(d.photoReviewComment ? { photoReviewComment: String(d.photoReviewComment) } : {}),
+    ...(d.photoConsentAcceptedAtUtc ? { photoConsentAcceptedAtUtc: String(d.photoConsentAcceptedAtUtc) } : {}),
+    ...(d.photoUpdatedAtUtc ? { photoUpdatedAtUtc: String(d.photoUpdatedAtUtc) } : {}),
+    ...(typeof d.photoChinCropRatio === 'number' ? { photoChinCropRatio: d.photoChinCropRatio } : {}),
+    ...(d.photoProcessorName ? { photoProcessorName: String(d.photoProcessorName) } : {}),
     workSiteId: String(d.workSiteId),
     ...(d.managerId ? { managerId: String(d.managerId) } : {}),
     ...(d.joiningDate ? { joiningDate: String(d.joiningDate) } : {}),
@@ -666,6 +1097,10 @@ function attendanceToDoc(cid: string, r: AttendanceRecord): StringIdDoc & Record
     ...(r.checkedZoneSnapshot !== undefined ? { checkedZoneSnapshot: r.checkedZoneSnapshot } : {}),
     remoteNote: r.remoteNote,
     workedMinutes: r.workedMinutes,
+    ...(r.source ? { source: r.source } : {}),
+    ...(r.fieldActivityId ? { fieldActivityId: r.fieldActivityId } : {}),
+    ...(r.fieldActivityCategory ? { fieldActivityCategory: r.fieldActivityCategory } : {}),
+    ...(r.fieldActivityStatus ? { fieldActivityStatus: r.fieldActivityStatus } : {}),
     ...(r.reviewedBy ? { reviewedBy: r.reviewedBy } : {}),
     ...(r.reviewedAtUtc ? { reviewedAtUtc: new Date(r.reviewedAtUtc) } : {}),
   };
@@ -693,6 +1128,14 @@ function toAttendance(d: Record<string, unknown>): AttendanceRecord {
       : {}),
     remoteNote: String(d.remoteNote ?? ''),
     workedMinutes: Number(d.workedMinutes) || 0,
+    ...(d.source ? { source: String(d.source) as AttendanceRecord['source'] } : {}),
+    ...(d.fieldActivityId ? { fieldActivityId: String(d.fieldActivityId) } : {}),
+    ...(d.fieldActivityCategory
+      ? { fieldActivityCategory: String(d.fieldActivityCategory) as AttendanceRecord['fieldActivityCategory'] }
+      : {}),
+    ...(d.fieldActivityStatus
+      ? { fieldActivityStatus: String(d.fieldActivityStatus) as AttendanceRecord['fieldActivityStatus'] }
+      : {}),
     ...(d.reviewedBy ? { reviewedBy: String(d.reviewedBy) } : {}),
     ...(d.reviewedAtUtc ? { reviewedAtUtc: toIso(d.reviewedAtUtc) } : {}),
   };

@@ -15,20 +15,22 @@ import (
 )
 
 type AttendanceRepo struct {
-	col      *mongo.Collection
-	punchCol *mongo.Collection
-	dailyCol *mongo.Collection
-	lockCol  *mongo.Collection
-	leaveCol *mongo.Collection
+	col         *mongo.Collection
+	punchCol    *mongo.Collection
+	dailyCol    *mongo.Collection
+	lockCol     *mongo.Collection
+	leaveCol    *mongo.Collection
+	fieldActCol *mongo.Collection
 }
 
 func NewAttendanceRepo(db *mongo.Database) *AttendanceRepo {
 	return &AttendanceRepo{
-		col:      db.Collection("attendance_records"),
-		punchCol: db.Collection("raw_punch_events"),
-		dailyCol: db.Collection("attendance_daily_summaries"),
-		lockCol:  db.Collection("payroll_month_locks"),
-		leaveCol: db.Collection("attendance_leaves"),
+		col:         db.Collection("attendance_records"),
+		punchCol:    db.Collection("raw_punch_events"),
+		dailyCol:    db.Collection("attendance_daily_summaries"),
+		lockCol:     db.Collection("payroll_month_locks"),
+		leaveCol:    db.Collection("attendance_leaves"),
+		fieldActCol: db.Collection("field_activity_requests"),
 	}
 }
 
@@ -117,6 +119,66 @@ func (r *AttendanceRepo) List(ctx context.Context, employeeIDFilter string) ([]d
 		out = append(out, d)
 	}
 	return out, cur.Err()
+}
+
+func (r *AttendanceRepo) CreateFieldActivity(ctx context.Context, fa domain.FieldActivityRequest) error {
+	cid, err := tenant.RequireCompanyID(ctx)
+	if err != nil {
+		return err
+	}
+	fa.CompanyID = cid
+	_, err = r.fieldActCol.InsertOne(ctx, fa)
+	return err
+}
+
+func (r *AttendanceRepo) GetFieldActivity(ctx context.Context, id string) (domain.FieldActivityRequest, error) {
+	cid, err := tenant.RequireCompanyID(ctx)
+	if err != nil {
+		return domain.FieldActivityRequest{}, err
+	}
+	var out domain.FieldActivityRequest
+	err = r.fieldActCol.FindOne(ctx, bson.M{"_id": id, "companyId": cid}).Decode(&out)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return domain.FieldActivityRequest{}, domain.ErrFieldActivityNotFound
+	}
+	return out, err
+}
+
+func (r *AttendanceRepo) ListFieldActivities(ctx context.Context) ([]domain.FieldActivityRequest, error) {
+	cid, err := tenant.RequireCompanyID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cur, err := r.fieldActCol.Find(ctx, bson.M{"companyId": cid}, options.Find().SetSort(bson.D{{Key: "createdAtUtc", Value: -1}}))
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	var out []domain.FieldActivityRequest
+	for cur.Next(ctx) {
+		var fa domain.FieldActivityRequest
+		if err := cur.Decode(&fa); err != nil {
+			return nil, err
+		}
+		out = append(out, fa)
+	}
+	return out, cur.Err()
+}
+
+func (r *AttendanceRepo) UpdateFieldActivity(ctx context.Context, fa domain.FieldActivityRequest) error {
+	cid, err := tenant.RequireCompanyID(ctx)
+	if err != nil {
+		return err
+	}
+	fa.CompanyID = cid
+	res, err := r.fieldActCol.ReplaceOne(ctx, bson.M{"_id": fa.ID, "companyId": cid}, fa)
+	if err != nil {
+		return err
+	}
+	if res.MatchedCount == 0 {
+		return domain.ErrFieldActivityNotFound
+	}
+	return nil
 }
 
 func (r *AttendanceRepo) Update(ctx context.Context, rec domain.AttendanceRecord) error {

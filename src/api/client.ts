@@ -1,13 +1,18 @@
 import type {
+  AttendanceOverviewDTO,
   AttendanceRecord,
+  AttendanceWorkflowConfig,
   AuditEntry,
   Company,
   CompanyTemplate,
+  DailyApprovalRecordDTO,
+  DailyApprovalState,
   DailySummaryDTO,
   DatabaseConfigInput,
   DatabaseConfigState,
   EmailSettings,
   EmployeeDTO,
+  FieldActivityRequestDTO,
   GeocodeResponseDTO,
   GeofenceDecisionDTO,
   GeofenceZoneDTO,
@@ -17,12 +22,17 @@ import type {
   LiveDashboardSnapshotDTO,
   MapProviderConfig,
   MenuEntry,
+  MobileProfileReviewItemDTO,
   ModuleDescriptor,
   NationalIdType,
   OnboardingConfig,
   OnboardingSubmissionDTO,
   OutsideZonePolicy,
   PageResult,
+  PhotoAdjustments,
+  PhotoPipelineResponse,
+  PhotoReviewItemDTO,
+  PhotoSettings,
   Principal,
   PublicCompanyBrandingDTO,
   RamadanScheduleDTO,
@@ -37,15 +47,25 @@ import type {
   ShiftType,
   SignInPolicy,
   TestResult,
+  ThemeMode,
   WizardDraftPayload,
+  WorkflowNotificationDTO,
   WorkSite,
   LatLng,
+  ApplyUpdateJobDTO,
+  BackupMetadataDTO,
+  DeploymentSlotStateDTO,
+  MigrationDryRunResultDTO,
+  RestoreValidationReportDTO,
+  SystemUpdateHistoryDTO,
+  SystemVersionStatusDTO,
+  UploadedReleaseResponseDTO,
 } from '../types/api';
 
 let csrfToken: string | null = null;
 let activeCompanyHeader: string | null = null;
 let directWorkspaceMode = false;
-let directWorkspaceRole: 'SuperAdmin' | 'Manager' | 'Employee' = 'SuperAdmin';
+let directWorkspaceRole: 'SuperAdmin' | 'Manager' | 'ProjectAdmin' | 'ProjectManager' | 'Employee' = 'SuperAdmin';
 
 export function setActiveCompanyHeader(companyId: string | null) {
   activeCompanyHeader = companyId;
@@ -68,6 +88,13 @@ async function ensureCsrf(): Promise<string> {
   const data = (await res.json()) as { csrfToken?: string };
   csrfToken = data.csrfToken || '';
   return csrfToken;
+}
+
+export interface ApiError extends Error {
+  code?: string;
+  appLink?: string;
+  policy?: string;
+  status?: number;
 }
 
 async function request<T>(path: string, init: RequestInit = {}, allowCompanyRetry = true): Promise<T> {
@@ -111,17 +138,19 @@ async function request<T>(path: string, init: RequestInit = {}, allowCompanyRetr
 
   const payload = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const code = (payload as { code?: string }).code;
+    const pObj = payload as { error?: string; code?: string; appLink?: string; policy?: string };
+    const code = pObj.code;
     if (allowCompanyRetry && res.status === 404 && code === 'COMPANY_NOT_FOUND' && sentCompanyHeader) {
       activeCompanyHeader = null;
       const retryHeaders = new Headers(init.headers);
       retryHeaders.delete('X-Company-ID');
       return request<T>(path, { ...init, headers: retryHeaders }, false);
     }
-    const err = new Error((payload as { error?: string }).error || `Request failed (${res.status})`) as Error & {
-      code?: string;
-    };
+    const err = new Error(pObj.error || `Request failed (${res.status})`) as ApiError;
     err.code = code;
+    err.appLink = pObj.appLink;
+    err.policy = pObj.policy;
+    err.status = res.status;
     throw err;
   }
   return payload as T;
@@ -203,7 +232,9 @@ export const api = {
     request<Company>('/onboarding/apply', { method: 'POST', body: JSON.stringify(draft) }),
 
   // Identity & Direct Workspace Mode
-  enterDirectWorkspace: async (role: 'SuperAdmin' | 'Manager' | 'Employee' = 'SuperAdmin') => {
+  enterDirectWorkspace: async (
+    role: 'SuperAdmin' | 'Manager' | 'ProjectAdmin' | 'ProjectManager' | 'Employee' = 'SuperAdmin',
+  ) => {
     directWorkspaceMode = true;
     directWorkspaceRole = role;
     const res = await request<{ csrfToken?: string; user: Principal }>('/auth/direct-workspace', {
@@ -227,6 +258,11 @@ export const api = {
     clearAuthMemory();
   },
   me: () => request<{ user: Principal; menu: MenuEntry[] }>('/auth/me'),
+  updatePreferences: (themePreference: ThemeMode) =>
+    request<{ themePreference: ThemeMode }>('/auth/preferences', {
+      method: 'PUT',
+      body: JSON.stringify({ themePreference }),
+    }),
   changePassword: (currentPassword: string, newPassword: string) =>
     request<{ ok: boolean; mustChangePassword: boolean }>('/auth/change-password', {
       method: 'POST',
@@ -244,6 +280,30 @@ export const api = {
       `/employees/${employeeId}/reset-password`,
       { method: 'POST', body: '{}' },
     ),
+  employeeSessions: (employeeId: string) =>
+    request<{ employeeId: string; userId: string; employeeCode?: string; devices: SessionDeviceDTO[] }>(
+      `/employees/${encodeURIComponent(employeeId)}/sessions`,
+    ),
+  revokeEmployeeSession: (employeeId: string, sessionId: string) =>
+    request<{ revoked: boolean; sessionId: string; employeeId: string }>(
+      `/employees/${encodeURIComponent(employeeId)}/sessions/${encodeURIComponent(sessionId)}`,
+      { method: 'DELETE' },
+    ),
+  mobileProfileReviews: () =>
+    request<{ items: MobileProfileReviewItemDTO[] }>('/employees/profile-reviews'),
+  decideMobileProfileReview: (
+    userId: string,
+    decision: 'approve' | 'request_changes' | 'reject',
+    comment?: string,
+  ) =>
+    request<{
+      profile: MobileProfileReviewItemDTO;
+      submissionStatus: MobileProfileReviewItemDTO['submissionStatus'];
+      latestHrComment?: string;
+    }>(`/employees/profile-reviews/${encodeURIComponent(userId)}`, {
+      method: 'POST',
+      body: JSON.stringify({ decision, comment: comment?.trim() || undefined }),
+    }),
 
   // Core Admin & Companies
   modules: () => request<{ items: ModuleDescriptor[] }>('/modules'),
@@ -253,13 +313,16 @@ export const api = {
   applyDatabaseConfig: (body: DatabaseConfigInput) =>
     request<DatabaseConfigState>('/system/database/apply', { method: 'POST', body: JSON.stringify(body) }),
   companies: () => request<{ items: Company[] }>('/companies'),
-  createCompany: (body: { name: string; slug: string; defaultTimezone: string; weekendDays: string[]; retentionDays: number }) =>
+  createCompany: (body: { name: string; slug: string; code?: string; defaultTimezone: string; weekendDays: string[]; retentionDays: number }) =>
     request<Company>('/companies', { method: 'POST', body: JSON.stringify(body) }),
   updateCompanySettings: (
     companyId: string,
     body: {
       name?: string;
       nameAr?: string;
+      code?: string;
+      appName?: string;
+      workSiteLabel?: string;
       registrationNumber?: string;
       address?: string;
       contactEmail?: string;
@@ -275,6 +338,8 @@ export const api = {
       signInPolicy?: SignInPolicy;
       emailSettings?: EmailSettings;
       onboardingConfig?: OnboardingConfig;
+      photoSettings?: PhotoSettings;
+      attendanceWorkflow?: AttendanceWorkflowConfig;
       reason?: string;
     },
   ) => request<Company>(`/companies/${companyId}/settings`, { method: 'PATCH', body: JSON.stringify(body) }),
@@ -328,6 +393,8 @@ export const api = {
     contactPhone?: string;
     notes?: string;
     active?: boolean;
+    webPunchPolicy?: 'allow' | 'allow_network_only' | 'require_mobile_app';
+    allowedNetworkCidrs?: string[];
     zones?: Array<{
       id?: string;
       name: string;
@@ -364,6 +431,8 @@ export const api = {
       contactPhone?: string;
       notes?: string;
       active?: boolean;
+      webPunchPolicy?: 'allow' | 'allow_network_only' | 'require_mobile_app';
+      allowedNetworkCidrs?: string[];
       zones?: Array<{
         id?: string;
         name: string;
@@ -392,12 +461,98 @@ export const api = {
     role: string;
     department: string;
     workSiteId: string;
+    assignedProjectIds?: string[];
     nationalId: string;
     mobile: string;
     consentAccepted: boolean;
     consentVersion: string;
     password?: string;
   }) => request<EmployeeDTO>('/employees', { method: 'POST', body: JSON.stringify(body) }),
+  updateEmployee: (
+    employeeId: string,
+    body: {
+      fullName?: string;
+      fullNameAr?: string;
+      department?: string;
+      jobTitle?: string;
+      workSiteId?: string;
+      role?: string;
+      assignedProjectIds?: string[];
+    },
+  ) =>
+    request<EmployeeDTO>(`/employees/${encodeURIComponent(employeeId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  exportEmployeesCsv: async (q = '') => {
+    const res = await fetch(`/api/v1/employees/export${q ? `?q=${encodeURIComponent(q)}` : ''}`, {
+      credentials: 'include',
+      headers: activeCompanyHeader ? { 'X-Company-ID': activeCompanyHeader } : undefined,
+    });
+    if (!res.ok) throw new Error(`Export failed (${res.status})`);
+    return res.text();
+  },
+  photoConfig: () =>
+    request<{
+      chinCropRatio: number;
+      chinCropRationale: string;
+      requireHrApproval: boolean;
+      consentLine: string;
+      processorName: string;
+    }>('/employees/photos/config'),
+  photoReviews: () => request<{ items: PhotoReviewItemDTO[] }>('/employees/photo-reviews'),
+  uploadMyPhoto: (body: {
+    dataBase64?: string;
+    photoDataUrl?: string;
+    mimeType?: string;
+    originalName?: string;
+    adjustments?: PhotoAdjustments;
+    consentAccepted: boolean;
+    previewOnly?: boolean;
+    chinCropRatio?: number;
+  }) =>
+    request<PhotoPipelineResponse>('/employees/me/photo', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  uploadEmployeePhoto: (
+    userId: string,
+    body: {
+      dataBase64?: string;
+      photoDataUrl?: string;
+      mimeType?: string;
+      originalName?: string;
+      adjustments?: PhotoAdjustments;
+      consentAccepted: boolean;
+      previewOnly?: boolean;
+      chinCropRatio?: number;
+    },
+  ) =>
+    request<PhotoPipelineResponse>(`/employees/${encodeURIComponent(userId)}/photo`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  reprocessEmployeePhoto: (
+    userId: string,
+    body: {
+      adjustments?: PhotoAdjustments;
+      consentAccepted?: boolean;
+      previewOnly?: boolean;
+      chinCropRatio?: number;
+    },
+  ) =>
+    request<PhotoPipelineResponse>(`/employees/${encodeURIComponent(userId)}/photo/reprocess`, {
+      method: 'POST',
+      body: JSON.stringify({ consentAccepted: true, ...body }),
+    }),
+  approveEmployeePhoto: (userId: string, decision: 'approve' | 'reject', comment?: string) =>
+    request<{ photoStatus: string; processedPhotoUrl: string | null; employee?: EmployeeDTO }>(
+      `/employees/${encodeURIComponent(userId)}/photo/approve`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ decision, comment }),
+      },
+    ),
 
   // Invitations & Onboarding (Tasks 5 & 6)
   invitations: () => request<{ items: InvitationDTO[] }>('/invitations'),
@@ -566,13 +721,15 @@ export const api = {
   reviewShiftSwap: (id: string, approve: boolean) =>
     request<ShiftSwapRequestDTO>(`/scheduling/swaps/${id}/review`, { method: 'POST', body: JSON.stringify({ approve }) }),
 
-  // Attendance & Rules Engine (Tasks 8 & 9)
+  // Attendance & Rules Engine (Tasks 8, 9, R7, R9)
   attendance: () => request<{ items: AttendanceRecord[] }>('/attendance'),
+  attendanceOverview: (workSiteId?: string) =>
+    request<AttendanceOverviewDTO>(
+      `/attendance/overview${workSiteId ? `?workSiteId=${encodeURIComponent(workSiteId)}` : ''}`,
+    ),
   checkIn: (body: {
     workSiteId: string;
     mode: 'office_geofence' | 'remote_no_biometric';
-    latitude?: number;
-    longitude?: number;
     remoteNote?: string;
   }) => request<AttendanceRecord>('/attendance/check-in', { method: 'POST', body: JSON.stringify(body) }),
   checkOut: () => request<AttendanceRecord>('/attendance/check-out', { method: 'POST', body: '{}' }),
@@ -581,23 +738,113 @@ export const api = {
   punch: (body: {
     workSiteId: string;
     punchType: 'check_in' | 'check_out' | 'break_start' | 'break_end';
-    source: 'web' | 'mobile' | 'manual' | 'biometric' | 'kiosk' | 'qr';
-    latitude?: number;
-    longitude?: number;
-    accuracyMeters?: number;
-    deviceId: string;
-    deviceTimeUtc: string;
+    source?: 'web' | 'mobile' | 'manual' | 'biometric' | 'kiosk' | 'qr';
+    deviceId?: string;
+    deviceTimeUtc?: string;
     idempotencyKey: string;
     remoteNote?: string;
-    isMockedLocation?: boolean;
-    photoDataUrl?: string;
+    fieldActivityCategory?: string;
+    fieldActivityAttachmentUrl?: string;
   }) =>
     request<{
       punch: RawPunchEventDTO;
+      source?: string;
       deduplicated: boolean;
       geofence: GeofenceDecisionDTO;
       summary: DailySummaryDTO | null;
     }>('/attendance/punch', { method: 'POST', body: JSON.stringify(body) }),
+  dailyApprovals: (params?: {
+    workSiteId?: string;
+    dateFrom?: string;
+    dateTo?: string;
+    period?: 'daily' | 'weekly' | 'monthly';
+    state?: DailyApprovalState | '';
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.workSiteId) qs.set('workSiteId', params.workSiteId);
+    if (params?.dateFrom) qs.set('dateFrom', params.dateFrom);
+    if (params?.dateTo) qs.set('dateTo', params.dateTo);
+    if (params?.period) qs.set('period', params.period);
+    if (params?.state) qs.set('state', params.state);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{
+      items: DailyApprovalRecordDTO[];
+      stagesRequired: 1 | 2;
+      fieldActivityApprover: string;
+    }>(`/attendance/daily/approvals${suffix}`);
+  },
+  exportDailyApprovalsCsv: async (params?: {
+    workSiteId?: string;
+    dateFrom?: string;
+    dateTo?: string;
+    period?: 'daily' | 'weekly' | 'monthly';
+    state?: DailyApprovalState | '';
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.workSiteId) qs.set('workSiteId', params.workSiteId);
+    if (params?.dateFrom) qs.set('dateFrom', params.dateFrom);
+    if (params?.dateTo) qs.set('dateTo', params.dateTo);
+    if (params?.period) qs.set('period', params.period);
+    if (params?.state) qs.set('state', params.state);
+    qs.set('format', 'csv');
+    const res = await fetch(`/api/v1/attendance/daily/approvals?${qs.toString()}`, {
+      credentials: 'include',
+      headers: activeCompanyHeader ? { 'X-Company-ID': activeCompanyHeader } : undefined,
+    });
+    if (!res.ok) throw new Error(`CSV export failed (${res.status})`);
+    return res.text();
+  },
+  approveStage1: (ids: string | string[]) =>
+    request<{ updatedCount: number; updated: DailyApprovalRecordDTO[] }>('/attendance/daily/approve-stage1', {
+      method: 'POST',
+      body: JSON.stringify(Array.isArray(ids) ? { ids } : { id: ids }),
+    }),
+  bulkApproveDaily: (body: {
+    ids?: string[];
+    rejectIds?: string[];
+    reason?: string;
+    approveClean?: boolean;
+    workSiteId?: string;
+    dateFrom?: string;
+    dateTo?: string;
+  }) =>
+    request<{ approvedCount: number; rejectedCount: number; approved: DailyApprovalRecordDTO[]; rejected: DailyApprovalRecordDTO[] }>(
+      '/attendance/daily/bulk-approve',
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  approveStage2: (body: { ids?: string[]; workSiteId?: string; dateFrom?: string; dateTo?: string }) =>
+    request<{ updatedCount: number; updated: DailyApprovalRecordDTO[] }>('/attendance/daily/approve-stage2', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  returnDaily: (id: string, comment: string) =>
+    request<DailyApprovalRecordDTO>('/attendance/daily/return', {
+      method: 'POST',
+      body: JSON.stringify({ id, comment }),
+    }),
+  rejectDaily: (id: string, reason: string) =>
+    request<DailyApprovalRecordDTO>('/attendance/daily/reject', {
+      method: 'POST',
+      body: JSON.stringify({ id, reason }),
+    }),
+  correctDaily: (id: string, nextState: DailyApprovalState, reason: string) =>
+    request<DailyApprovalRecordDTO>('/attendance/daily/correct', {
+      method: 'POST',
+      body: JSON.stringify({ id, nextState, reason }),
+    }),
+  fieldActivities: (status?: 'Pending' | 'Approved' | 'Rejected') =>
+    request<{ items: FieldActivityRequestDTO[]; categories: string[] }>(
+      `/attendance/field-activities${status ? `?status=${encodeURIComponent(status)}` : ''}`,
+    ),
+  reviewFieldActivity: (id: string, decision: 'Approved' | 'Rejected', comment?: string) =>
+    request<{ fieldActivity: FieldActivityRequestDTO; summary: DailySummaryDTO | null }>(
+      `/attendance/field-activities/${encodeURIComponent(id)}/review`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ decision, comment }),
+      },
+    ),
+  workflowNotifications: () => request<{ items: WorkflowNotificationDTO[] }>('/notifications'),
   attendanceTimeline: (params?: { yearMonth?: string; employeeId?: string }) => {
     const qs = new URLSearchParams();
     if (params?.yearMonth) qs.set('yearMonth', params.yearMonth);
@@ -735,4 +982,92 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ message }),
     }),
+
+  // U1-U4: SuperAdmin System Updates, Versioning, Migrations & Encrypted Backups
+  systemVerifyPassword: (password: string) =>
+    request<{ verified: boolean; reauthToken: string; expiresAtUtc: string }>('/system/verify-password', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+  systemVersion: () => request<SystemVersionStatusDTO>('/system/version'),
+  systemToggleFeatureFlag: (companyId: string, featureFlags: Record<string, boolean>) =>
+    request<{ companyId: string; featureFlags: Record<string, boolean> }>(
+      `/system/feature-flags/${encodeURIComponent(companyId)}`,
+      { method: 'PUT', body: JSON.stringify({ featureFlags }) },
+    ),
+  systemDryRunMigrations: () =>
+    request<{
+      pendingCount: number;
+      dryRunReports: Array<{ id: string; version: string; name: string; checksum: string; result: MigrationDryRunResultDTO }>;
+    }>('/system/migrations/dry-run', { method: 'POST', body: '{}' }),
+  systemRunMigrations: (reauthToken: string, batchSize = 100) =>
+    request<{ dryRun: boolean; appliedCount: number; schemaVersion: string }>('/system/migrations/run', {
+      method: 'POST',
+      headers: { 'X-Reauth-Token': reauthToken },
+      body: JSON.stringify({ batchSize }),
+    }),
+  systemBackups: () => request<{ items: BackupMetadataDTO[] }>('/system/backups'),
+  systemCreateBackup: (companyId?: string) =>
+    request<BackupMetadataDTO>('/system/backups', {
+      method: 'POST',
+      body: JSON.stringify({ companyId: companyId || undefined }),
+    }),
+  systemDownloadBackupUrl: (backupId: string) =>
+    `/api/v1/system/backups/${encodeURIComponent(backupId)}/download`,
+  systemVerifyBackup: (backupId: string) =>
+    request<RestoreValidationReportDTO>(`/system/backups/${encodeURIComponent(backupId)}/verify`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  systemRestoreBackup: (backupId: string, params: { dryRun: boolean; companyId?: string; reauthToken?: string }) =>
+    request<RestoreValidationReportDTO>(`/system/backups/${encodeURIComponent(backupId)}/restore`, {
+      method: 'POST',
+      headers: params.reauthToken ? { 'X-Reauth-Token': params.reauthToken } : undefined,
+      body: JSON.stringify({
+        dryRun: params.dryRun,
+        companyId: params.companyId || undefined,
+      }),
+    }),
+  systemUploadRelease: (pkg: {
+    manifest: unknown;
+    appBundle: unknown;
+    migrationPack: unknown;
+    extraFiles?: Array<{ name: string; contentBase64: string }>;
+  }) =>
+    request<UploadedReleaseResponseDTO>('/system/updates/upload', {
+      method: 'POST',
+      body: JSON.stringify(pkg),
+    }),
+  systemApplyRelease: (
+    reauthToken: string,
+    body: {
+      releaseId: string;
+      enableMaintenanceMode: boolean;
+      rolloutMode: 'none' | 'all_companies' | 'selected_companies' | 'demo_first';
+      selectedCompanyIds?: string[];
+    },
+  ) =>
+    request<ApplyUpdateJobDTO>('/system/updates/apply', {
+      method: 'POST',
+      headers: { 'X-Reauth-Token': reauthToken },
+      body: JSON.stringify(body),
+    }),
+  systemRollbackUpdate: (
+    reauthToken: string,
+    body: { targetVersion: string; restoreBackupId?: string; reason?: string },
+  ) =>
+    request<{
+      rolledBackMigrations: number;
+      restoredBackup: boolean;
+      schemaVersion: string;
+      dataLossWindowExplanation: string;
+    }>('/system/updates/rollback', {
+      method: 'POST',
+      headers: { 'X-Reauth-Token': reauthToken },
+      body: JSON.stringify(body),
+    }),
+  systemUpdateHistory: () => request<{ items: SystemUpdateHistoryDTO[] }>('/system/updates/history'),
+  systemHistoryExportUrl: (format: 'csv' | 'pdf') =>
+    `/api/v1/system/updates/history/export?format=${format}`,
+  systemDeployStatus: () => request<DeploymentSlotStateDTO>('/system/deploy/status'),
 };

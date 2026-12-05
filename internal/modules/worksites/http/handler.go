@@ -34,15 +34,17 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 }
 
 type createReq struct {
-	Name             string                  `json:"name"`
-	SiteType         domain.SiteType         `json:"siteType"`
-	Timezone         string                  `json:"timezone"`
-	Latitude         float64                 `json:"latitude"`
-	Longitude        float64                 `json:"longitude"`
-	RadiusMeters     int                     `json:"radiusMeters"`
-	VerificationMode domain.VerificationMode `json:"verificationMode"`
-	ShiftStartLocal  string                  `json:"shiftStartLocal"`
-	ShiftEndLocal    string                  `json:"shiftEndLocal"`
+	Name                string                  `json:"name"`
+	SiteType            domain.SiteType         `json:"siteType"`
+	Timezone            string                  `json:"timezone"`
+	Latitude            float64                 `json:"latitude"`
+	Longitude           float64                 `json:"longitude"`
+	RadiusMeters        int                     `json:"radiusMeters"`
+	VerificationMode    domain.VerificationMode `json:"verificationMode"`
+	WebPunchPolicy      domain.WebPunchPolicy   `json:"webPunchPolicy"`
+	AllowedNetworkCIDRs []string                `json:"allowedNetworkCidrs"`
+	ShiftStartLocal     string                  `json:"shiftStartLocal"`
+	ShiftEndLocal       string                  `json:"shiftEndLocal"`
 }
 
 func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
@@ -52,15 +54,17 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ws, err := h.svc.Create(r.Context(), service.CreateInput{
-		Name:             req.Name,
-		SiteType:         req.SiteType,
-		Timezone:         req.Timezone,
-		Latitude:         req.Latitude,
-		Longitude:        req.Longitude,
-		RadiusMeters:     req.RadiusMeters,
-		VerificationMode: req.VerificationMode,
-		ShiftStartLocal:  req.ShiftStartLocal,
-		ShiftEndLocal:    req.ShiftEndLocal,
+		Name:                req.Name,
+		SiteType:            req.SiteType,
+		Timezone:            req.Timezone,
+		Latitude:            req.Latitude,
+		Longitude:           req.Longitude,
+		RadiusMeters:        req.RadiusMeters,
+		VerificationMode:    req.VerificationMode,
+		WebPunchPolicy:      req.WebPunchPolicy,
+		AllowedNetworkCIDRs: req.AllowedNetworkCIDRs,
+		ShiftStartLocal:     req.ShiftStartLocal,
+		ShiftEndLocal:       req.ShiftEndLocal,
 	})
 	if err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "CREATE_WORKSITE_FAILED", err.Error())

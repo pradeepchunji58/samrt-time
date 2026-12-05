@@ -33,6 +33,8 @@ export interface FileStorage {
   getMeta(id: string): StoredFileMeta | null;
   get(meta: StoredFileMeta): Promise<Buffer>;
   delete(meta: StoredFileMeta): Promise<void>;
+  listAll?(): StoredFileMeta[];
+  restoreEntry?(meta: StoredFileMeta, buffer: Buffer): Promise<void>;
 }
 
 const ALLOWED_UPLOAD_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'application/pdf']);
@@ -142,6 +144,17 @@ export class LocalFileStorage implements FileStorage {
     const fullPath = this.resolveSafePath(meta.storageKey);
     await fs.promises.unlink(fullPath).catch(() => undefined);
     this.files.delete(meta.id);
+    this.persistIndex();
+  }
+
+  listAll(): StoredFileMeta[] {
+    return Array.from(this.files.values());
+  }
+
+  async restoreEntry(meta: StoredFileMeta, buffer: Buffer): Promise<void> {
+    const fullPath = this.resolveSafePath(meta.storageKey);
+    await fs.promises.writeFile(fullPath, buffer, { mode: 0o600 });
+    this.files.set(meta.id, { ...meta });
     this.persistIndex();
   }
 }

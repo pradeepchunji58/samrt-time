@@ -20,6 +20,15 @@ func NewHandler(svc *service.Service) *Handler {
 	return &Handler{svc: svc}
 }
 
+func (h *Handler) RegisterPublic(r chi.Router) {
+	r.Get("/public/company-branding", h.publicBranding)
+}
+
+func (h *Handler) publicBranding(w http.ResponseWriter, r *http.Request) {
+	code := r.URL.Query().Get("companyCode")
+	httpx.WriteJSON(w, http.StatusOK, h.svc.GetPublicBranding(r.Context(), code))
+}
+
 func (h *Handler) Register(r chi.Router) {
 	r.With(security.RequirePermission("companies:read")).Get("/companies", h.list)
 	r.With(security.RequirePermission("*")).Post("/companies", h.create)
@@ -54,6 +63,9 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 type createReq struct {
 	Name            string                `json:"name"`
 	Slug            string                `json:"slug"`
+	Code            string                `json:"code"`
+	AppName         string                `json:"appName"`
+	WorkSiteLabel   string                `json:"workSiteLabel"`
 	LogoDataURL     string                `json:"logoDataUrl"`
 	DefaultTimezone string                `json:"defaultTimezone"`
 	DefaultLanguage string                `json:"defaultLanguage"`
@@ -75,6 +87,9 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 	c, err := h.svc.Create(r.Context(), service.CreateInput{
 		Name:            req.Name,
 		Slug:            req.Slug,
+		Code:            req.Code,
+		AppName:         req.AppName,
+		WorkSiteLabel:   req.WorkSiteLabel,
 		LogoDataURL:     req.LogoDataURL,
 		DefaultTimezone: req.DefaultTimezone,
 		DefaultLanguage: req.DefaultLanguage,
@@ -91,6 +106,10 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteError(w, http.StatusConflict, "DUPLICATE_SLUG", err.Error())
 			return
 		}
+		if errors.Is(err, domain.ErrDuplicateCode) {
+			httpx.WriteError(w, http.StatusConflict, "DUPLICATE_CODE", err.Error())
+			return
+		}
 		httpx.WriteError(w, http.StatusBadRequest, "INVALID_COMPANY", err.Error())
 		return
 	}
@@ -99,6 +118,9 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 
 type updateSettingsReq struct {
 	Name                  *string                  `json:"name"`
+	Code                  *string                  `json:"code"`
+	AppName               *string                  `json:"appName"`
+	WorkSiteLabel         *string                  `json:"workSiteLabel"`
 	LogoDataURL           *string                  `json:"logoDataUrl"`
 	DefaultTimezone       *string                  `json:"defaultTimezone"`
 	DefaultLanguage       *string                  `json:"defaultLanguage"`
@@ -110,7 +132,9 @@ type updateSettingsReq struct {
 	DefaultShift          *domain.ShiftConfig      `json:"defaultShift"`
 	SignInPolicy          *domain.SignInPolicy     `json:"signInPolicy"`
 	EmailSettings         *domain.EmailSettings    `json:"emailSettings"`
-	OnboardingConfig      *domain.OnboardingConfig `json:"onboardingConfig"`
+	OnboardingConfig      *domain.OnboardingConfig         `json:"onboardingConfig"`
+	PhotoSettings         *domain.PhotoSettings            `json:"photoSettings"`
+	AttendanceWorkflow    *domain.AttendanceWorkflowConfig `json:"attendanceWorkflow"`
 }
 
 func (h *Handler) updateSettings(w http.ResponseWriter, r *http.Request) {
@@ -127,6 +151,9 @@ func (h *Handler) updateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	c, err := h.svc.UpdateSettings(r.Context(), companyID, service.UpdateSettingsInput{
 		Name:                  req.Name,
+		Code:                  req.Code,
+		AppName:               req.AppName,
+		WorkSiteLabel:         req.WorkSiteLabel,
 		LogoDataURL:           req.LogoDataURL,
 		DefaultTimezone:       req.DefaultTimezone,
 		DefaultLanguage:       req.DefaultLanguage,
@@ -139,8 +166,18 @@ func (h *Handler) updateSettings(w http.ResponseWriter, r *http.Request) {
 		SignInPolicy:          req.SignInPolicy,
 		EmailSettings:         req.EmailSettings,
 		OnboardingConfig:      req.OnboardingConfig,
+		PhotoSettings:         req.PhotoSettings,
+		AttendanceWorkflow:    req.AttendanceWorkflow,
 	})
 	if err != nil {
+		if errors.Is(err, domain.ErrForbiddenCompanyEdit) {
+			httpx.WriteError(w, http.StatusForbidden, "FORBIDDEN", err.Error())
+			return
+		}
+		if errors.Is(err, domain.ErrDuplicateCode) {
+			httpx.WriteError(w, http.StatusConflict, "DUPLICATE_CODE", err.Error())
+			return
+		}
 		httpx.WriteError(w, http.StatusBadRequest, "UPDATE_FAILED", err.Error())
 		return
 	}

@@ -106,8 +106,9 @@ func DefaultDraft() domain.WizardDraftPayload {
 			MongoDB: "smart_attendance",
 		},
 		Company: domain.CompanyStep{
-			Name:            "Arabian Desert Operations",
-			Slug:            "arabian-desert-ops",
+			Name:            "Demo",
+			Slug:            "demo",
+			Code:            "DEMO",
 			DefaultTimezone: timezone.DefaultTimezone,
 			DefaultLanguage: "en",
 			WeekendDays:     []string{"FRI", "SAT"},
@@ -353,6 +354,8 @@ func (s *Service) applyCompanyAndSites(ctx context.Context, in domain.WizardDraf
 	comp, err := s.companies.UpsertBySlug(ctx, compSvc.CreateInput{
 		Name:            in.Company.Name,
 		Slug:            slug,
+		Code:            in.Company.Code,
+		IsDemo:          strings.EqualFold(strings.TrimSpace(in.Company.Code), compDomain.DemoCompanyCode),
 		LogoDataURL:     in.Company.LogoDataURL,
 		DefaultTimezone: in.Company.DefaultTimezone,
 		DefaultLanguage: in.Company.DefaultLanguage,

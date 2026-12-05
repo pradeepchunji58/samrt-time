@@ -153,3 +153,29 @@ func NewStoreSet(ctx context.Context, adapter string, client *mongo.Client, db *
 		return nil, fmt.Errorf("unknown DB_ADAPTER %q (supported: memory, mongo)", adapter)
 	}
 }
+
+// TenantPersistenceResolver routes persistence operations to a shared or company-dedicated StoreSet.
+type TenantPersistenceResolver struct {
+	shared     *StoreSet
+	dedicated  map[string]*StoreSet
+}
+
+func NewTenantPersistenceResolver(shared *StoreSet) *TenantPersistenceResolver {
+	return &TenantPersistenceResolver{
+		shared:    shared,
+		dedicated: make(map[string]*StoreSet),
+	}
+}
+
+func (r *TenantPersistenceResolver) RegisterDedicated(companyID string, store *StoreSet) {
+	if companyID != "" && store != nil {
+		r.dedicated[companyID] = store
+	}
+}
+
+func (r *TenantPersistenceResolver) ResolveForCompany(companyID string) *StoreSet {
+	if s, ok := r.dedicated[companyID]; ok && s != nil {
+		return s
+	}
+	return r.shared
+}

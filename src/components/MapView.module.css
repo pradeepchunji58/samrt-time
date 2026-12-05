@@ -240,7 +240,7 @@
   width: 100%;
   flex: 1 1 auto;
   min-height: 220px;
-  background-color: #e2e8f0;
+  background-color: var(--color-map-canvas);
 }
 
 .mapCanvas {
@@ -263,15 +263,19 @@
 
 /* Override Leaflet controls safely so attribution & markers render crisply */
 .mapCanvas :global(.leaflet-control-attribution) {
-  background: rgba(255, 255, 255, 0.92);
-  color: #334155;
+  background: var(--color-map-attribution-bg);
+  color: var(--color-map-attribution-text);
   font-size: 11px;
   padding: 2px 6px;
   border-top-left-radius: 4px;
 }
 
 .mapCanvas :global(.leaflet-control-attribution a) {
-  color: #1d4ed8;
+  color: var(--color-primary);
+}
+
+:global([data-theme='dark']) .mapCanvas :global(.leaflet-tile-pane) {
+  filter: brightness(0.78) invert(1) contrast(0.95) hue-rotate(195deg) saturate(0.75);
 }
 
 @media (max-width: 480px) {

@@ -1,9 +1,13 @@
 import mysql, { type Pool, type RowDataPacket } from 'mysql2/promise';
 import { uuidv7 } from './crypto.ts';
+import { BASELINE_SCHEMA_VERSION, defaultFeatureFlagsMap } from './version.ts';
 import {
   decodeAuditCursor,
+  DEFAULT_APP_NAME,
+  DEFAULT_WORK_SITE_LABEL,
   defaultCompanyPolicies,
   encodeAuditCursor,
+  normalizeCompanyCode,
   redactAuditSnapshot,
   type AttendanceRecord,
   type AuditEntry,
@@ -14,11 +18,16 @@ import {
   type DataStore,
   type EmailSettings,
   type EmployeeRecord,
+  type ExportedCollectionMap,
   type HelloGreeting,
   type RefreshTokenRecord,
   type Role,
+  type SchemaMigrationRecord,
   type ShiftConfig,
   type SignInPolicy,
+  type SystemSchemaState,
+  type SystemUpdateHistoryRecord,
+  type ThemePreference,
   type User,
   type WizardDraftPayload,
   type WorkSite,
@@ -137,6 +146,7 @@ export class MysqlStore implements DataStore {
         id VARCHAR(64) NOT NULL PRIMARY KEY,
         name VARCHAR(255) NOT NULL,
         slug VARCHAR(191) NOT NULL,
+        code VARCHAR(16) NULL,
         logo_data_url MEDIUMTEXT NULL,
         profile_json JSON NULL,
         default_timezone VARCHAR(128) NOT NULL,
@@ -150,7 +160,8 @@ export class MysqlStore implements DataStore {
         email_settings_json JSON NOT NULL,
         created_at_utc DATETIME(3) NOT NULL,
         updated_at_utc DATETIME(3) NOT NULL,
-        UNIQUE KEY uniq_companies_slug (slug)
+        UNIQUE KEY uniq_companies_slug (slug),
+        UNIQUE KEY uniq_companies_code (code)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
       `CREATE TABLE IF NOT EXISTS users (
@@ -162,6 +173,7 @@ export class MysqlStore implements DataStore {
         password_hash VARCHAR(255) NOT NULL,
         role VARCHAR(32) NOT NULL,
         active TINYINT(1) NOT NULL DEFAULT 1,
+        theme_preference VARCHAR(16) NOT NULL DEFAULT 'system',
         created_at_utc DATETIME(3) NOT NULL,
         UNIQUE KEY uniq_users_email (email),
         KEY idx_users_company (company_id),
@@ -292,12 +304,69 @@ export class MysqlStore implements DataStore {
         payload_json JSON NOT NULL,
         updated_at_utc DATETIME(3) NOT NULL
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS schema_migrations (
+        id VARCHAR(128) NOT NULL PRIMARY KEY,
+        version VARCHAR(32) NOT NULL,
+        name VARCHAR(255) NOT NULL,
+        checksum VARCHAR(128) NOT NULL,
+        status VARCHAR(32) NOT NULL,
+        started_at_utc DATETIME(3) NOT NULL,
+        finished_at_utc DATETIME(3) NULL,
+        duration_ms INT NULL,
+        executed_by VARCHAR(191) NOT NULL,
+        log_json JSON NOT NULL,
+        cursor_state VARCHAR(255) NULL,
+        processed_count INT NULL,
+        total_count INT NULL
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS schema_locks (
+        lock_id VARCHAR(128) NOT NULL PRIMARY KEY,
+        owner_id VARCHAR(191) NOT NULL,
+        acquired_at_utc DATETIME(3) NOT NULL,
+        expires_at_utc DATETIME(3) NOT NULL
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS schema_state (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        schema_version VARCHAR(32) NOT NULL,
+        code_version_at_update VARCHAR(32) NOT NULL,
+        last_update_at_utc DATETIME(3) NOT NULL,
+        maintenance_mode TINYINT(1) NOT NULL DEFAULT 0,
+        maintenance_reason VARCHAR(512) NULL,
+        active_release_id VARCHAR(128) NULL
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS update_history (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        type VARCHAR(32) NOT NULL,
+        from_version VARCHAR(32) NOT NULL,
+        to_version VARCHAR(32) NOT NULL,
+        status VARCHAR(32) NOT NULL,
+        executed_by VARCHAR(191) NOT NULL,
+        started_at_utc DATETIME(3) NOT NULL,
+        finished_at_utc DATETIME(3) NULL,
+        duration_ms INT NULL,
+        pre_update_backup_id VARCHAR(128) NULL,
+        dry_run_affected_count INT NULL,
+        logs_json JSON NOT NULL,
+        notes TEXT NULL,
+        KEY idx_uh_started (started_at_utc)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
     ];
 
     for (const sql of statements) {
       await this.pool.query(sql);
     }
     const alterStatements = [
+      'ALTER TABLE companies ADD COLUMN code VARCHAR(16) NULL',
+      'ALTER TABLE companies ADD UNIQUE KEY uniq_companies_code (code)',
+      "ALTER TABLE users ADD COLUMN theme_preference VARCHAR(16) NOT NULL DEFAULT 'system'",
+      'ALTER TABLE users ADD COLUMN language_preference VARCHAR(8) NULL',
+      'ALTER TABLE employees ADD COLUMN full_name_ar VARCHAR(255) NULL',
+      'ALTER TABLE employees ADD COLUMN job_title VARCHAR(191) NULL',
+      'ALTER TABLE employees ADD COLUMN photo_file_id VARCHAR(64) NULL',
       'ALTER TABLE worksites ADD COLUMN code VARCHAR(64) NULL',
       'ALTER TABLE worksites ADD COLUMN name_ar VARCHAR(191) NULL',
       'ALTER TABLE worksites ADD COLUMN address VARCHAR(512) NULL',
@@ -362,10 +431,22 @@ export class MysqlStore implements DataStore {
     return rows[0] ? toUser(rows[0]) : null;
   }
 
+  async findUserByCompanyIdentifier(companyId: string, identifier: string): Promise<User | null> {
+    const cid = assertCompanyId(companyId);
+    const cleanLower = identifier.trim().toLowerCase();
+    const cleanUpper = identifier.trim().toUpperCase();
+    if (!cleanLower) return null;
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT * FROM users WHERE company_id = ? AND (email = ? OR employee_code = ?) LIMIT 1',
+      [cid, cleanLower, cleanUpper],
+    );
+    return rows[0] ? toUser(rows[0]) : null;
+  }
+
   async createUser(user: User): Promise<void> {
     await this.pool.query(
-      `INSERT INTO users (id, company_id, email, employee_code, full_name, password_hash, role, active, created_at_utc)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO users (id, company_id, email, employee_code, full_name, password_hash, role, active, theme_preference, created_at_utc)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         user.id,
         assertCompanyId(user.companyId),
@@ -375,6 +456,7 @@ export class MysqlStore implements DataStore {
         user.passwordHash,
         user.role,
         user.active ? 1 : 0,
+        user.themePreference ?? 'system',
         toMysqlUtc(user.createdAtUtc),
       ],
     );
@@ -384,6 +466,20 @@ export class MysqlStore implements DataStore {
     await this.pool.query(
       'UPDATE users SET password_hash = ? WHERE id = ?',
       [passwordHash, assertString(userId, 'userId')],
+    );
+  }
+
+  async updateUserThemePreference(userId: string, theme: ThemePreference): Promise<void> {
+    await this.pool.query(
+      'UPDATE users SET theme_preference = ? WHERE id = ?',
+      [theme, assertString(userId, 'userId')],
+    );
+  }
+
+  async updateUserLanguagePreference(userId: string, lang: 'en' | 'ar'): Promise<void> {
+    await this.pool.query(
+      'UPDATE users SET language_preference = ? WHERE id = ?',
+      [lang, assertString(userId, 'userId')],
     );
   }
 
@@ -459,26 +555,46 @@ export class MysqlStore implements DataStore {
     return rows[0] ? toCompany(rows[0]) : null;
   }
 
+  async findCompanyByCode(code: string): Promise<Company | null> {
+    const clean = normalizeCompanyCode(code);
+    if (!clean) return null;
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT * FROM companies WHERE code = ? LIMIT 1',
+      [clean],
+    );
+    return rows[0] ? toCompany(rows[0]) : null;
+  }
+
   async createCompany(company: Company): Promise<void> {
+    const normCode = company.code ? normalizeCompanyCode(company.code) : null;
     const profileMeta = {
       nameAr: company.nameAr,
+      appName: company.appName || DEFAULT_APP_NAME,
+      workSiteLabel: company.workSiteLabel || DEFAULT_WORK_SITE_LABEL,
+      isDemo: Boolean(company.isDemo),
+      dedicatedDbConfigured: Boolean(company.dedicatedDbConfigured),
+      dedicatedDbConfigRef: company.dedicatedDbConfigRef,
       registrationNumber: company.registrationNumber,
       address: company.address,
       contactEmail: company.contactEmail,
       contactPhone: company.contactPhone,
       logoFileId: company.logoFileId,
       logoVersion: company.logoVersion,
+      photoSettings: company.photoSettings,
+      attendanceWorkflow: company.attendanceWorkflow,
+      featureFlags: company.featureFlags,
     };
     await this.pool.query(
       `INSERT INTO companies (
-        id, name, slug, logo_data_url, profile_json, default_timezone, default_language,
+        id, name, slug, code, logo_data_url, profile_json, default_timezone, default_language,
         weekend_days_json, retention_days, enabled_modules_json, departments_json,
         default_shift_json, sign_in_policy_json, email_settings_json, created_at_utc, updated_at_utc
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         company.id,
         company.name,
         company.slug.trim().toLowerCase(),
+        normCode,
         company.logoDataUrl ?? null,
         JSON.stringify(profileMeta),
         company.defaultTimezone,
@@ -497,24 +613,34 @@ export class MysqlStore implements DataStore {
   }
 
   async updateCompany(company: Company): Promise<void> {
+    const normCode = company.code ? normalizeCompanyCode(company.code) : null;
     const profileMeta = {
       nameAr: company.nameAr,
+      appName: company.appName || DEFAULT_APP_NAME,
+      workSiteLabel: company.workSiteLabel || DEFAULT_WORK_SITE_LABEL,
+      isDemo: Boolean(company.isDemo),
+      dedicatedDbConfigured: Boolean(company.dedicatedDbConfigured),
+      dedicatedDbConfigRef: company.dedicatedDbConfigRef,
       registrationNumber: company.registrationNumber,
       address: company.address,
       contactEmail: company.contactEmail,
       contactPhone: company.contactPhone,
       logoFileId: company.logoFileId,
       logoVersion: company.logoVersion,
+      photoSettings: company.photoSettings,
+      attendanceWorkflow: company.attendanceWorkflow,
+      featureFlags: company.featureFlags,
     };
     await this.pool.query(
       `UPDATE companies SET
-        name = ?, slug = ?, logo_data_url = ?, profile_json = ?, default_timezone = ?, default_language = ?,
+        name = ?, slug = ?, code = ?, logo_data_url = ?, profile_json = ?, default_timezone = ?, default_language = ?,
         weekend_days_json = ?, retention_days = ?, enabled_modules_json = ?, departments_json = ?,
         default_shift_json = ?, sign_in_policy_json = ?, email_settings_json = ?, updated_at_utc = ?
        WHERE id = ?`,
       [
         company.name,
         company.slug.trim().toLowerCase(),
+        normCode,
         company.logoDataUrl ?? null,
         JSON.stringify(profileMeta),
         company.defaultTimezone,
@@ -701,6 +827,79 @@ export class MysqlStore implements DataStore {
         toMysqlUtc(emp.createdAtUtc),
       ],
     );
+    if (emp.fullNameAr || emp.jobTitle || emp.photoFileId) {
+      await this.pool.query(
+        'UPDATE employees SET full_name_ar = ?, job_title = ?, photo_file_id = ? WHERE id = ? AND company_id = ?',
+        [emp.fullNameAr ?? null, emp.jobTitle ?? null, emp.photoFileId ?? null, emp.id, cid],
+      );
+    }
+  }
+
+  async updateEmployeeProfile(
+    companyId: string,
+    employeeId: string,
+    patch: Parameters<DataStore['updateEmployeeProfile']>[2],
+  ): Promise<EmployeeRecord | null> {
+    const cid = assertCompanyId(companyId);
+    const id = assertString(employeeId, 'employeeId');
+    const fields: string[] = [];
+    const args: unknown[] = [];
+    if (patch.fullName !== undefined) {
+      fields.push('full_name = ?');
+      args.push(patch.fullName);
+    }
+    if (patch.fullNameAr !== undefined) {
+      fields.push('full_name_ar = ?');
+      args.push(patch.fullNameAr);
+    }
+    if (patch.jobTitle !== undefined) {
+      fields.push('job_title = ?');
+      args.push(patch.jobTitle);
+    }
+    if (patch.photoFileId !== undefined) {
+      fields.push('photo_file_id = ?');
+      args.push(patch.photoFileId);
+    }
+    if (patch.department !== undefined) {
+      fields.push('department = ?');
+      args.push(patch.department);
+    }
+    if (patch.workSiteId !== undefined) {
+      fields.push('work_site_id = ?');
+      args.push(patch.workSiteId);
+    }
+    if (patch.role !== undefined) {
+      fields.push('role = ?');
+      args.push(patch.role);
+    }
+    if (fields.length > 0) {
+      args.push(id, cid);
+      await this.pool.query(
+        `UPDATE employees SET ${fields.join(', ')} WHERE id = ? AND company_id = ?`,
+        args,
+      );
+    }
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT * FROM employees WHERE id = ? AND company_id = ? LIMIT 1',
+      [id, cid],
+    );
+    const row = rows[0];
+    if (!row) return null;
+    if (row.user_id && (patch.fullName || patch.role)) {
+      const uFields: string[] = [];
+      const uArgs: unknown[] = [];
+      if (patch.fullName) {
+        uFields.push('full_name = ?');
+        uArgs.push(patch.fullName);
+      }
+      if (patch.role) {
+        uFields.push('role = ?');
+        uArgs.push(patch.role);
+      }
+      uArgs.push(String(row.user_id));
+      await this.pool.query(`UPDATE users SET ${uFields.join(', ')} WHERE id = ?`, uArgs);
+    }
+    return toEmployee(row);
   }
 
   async listAttendance(companyId: string, employeeIdFilter?: string): Promise<AttendanceRecord[]> {
@@ -891,9 +1090,319 @@ export class MysqlStore implements DataStore {
       [assertString(key, 'draftKey'), JSON.stringify(payload), toMysqlUtc(new Date())],
     );
   }
+
+  async listSchemaMigrations(): Promise<SchemaMigrationRecord[]> {
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT * FROM schema_migrations ORDER BY id ASC',
+    );
+    return rows.map((r) => ({
+      id: String(r.id),
+      version: String(r.version),
+      name: String(r.name),
+      checksum: String(r.checksum),
+      status: String(r.status) as SchemaMigrationRecord['status'],
+      startedAtUtc: toIsoUtc(r.started_at_utc),
+      ...(r.finished_at_utc ? { finishedAtUtc: toIsoUtc(r.finished_at_utc) } : {}),
+      ...(typeof r.duration_ms === 'number' ? { durationMs: r.duration_ms } : {}),
+      executedBy: String(r.executed_by),
+      log: parseJsonField<string[]>(r.log_json, []),
+      ...(r.cursor_state ? { cursorState: String(r.cursor_state) } : {}),
+      ...(typeof r.processed_count === 'number' ? { processedCount: r.processed_count } : {}),
+      ...(typeof r.total_count === 'number' ? { totalCount: r.total_count } : {}),
+    }));
+  }
+
+  async upsertSchemaMigration(rec: SchemaMigrationRecord): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO schema_migrations (
+        id, version, name, checksum, status, started_at_utc, finished_at_utc, duration_ms,
+        executed_by, log_json, cursor_state, processed_count, total_count
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON DUPLICATE KEY UPDATE
+        version = VALUES(version), name = VALUES(name), checksum = VALUES(checksum), status = VALUES(status),
+        finished_at_utc = VALUES(finished_at_utc), duration_ms = VALUES(duration_ms), executed_by = VALUES(executed_by),
+        log_json = VALUES(log_json), cursor_state = VALUES(cursor_state), processed_count = VALUES(processed_count),
+        total_count = VALUES(total_count)`,
+      [
+        rec.id,
+        rec.version,
+        rec.name,
+        rec.checksum,
+        rec.status,
+        toMysqlUtc(rec.startedAtUtc),
+        rec.finishedAtUtc ? toMysqlUtc(rec.finishedAtUtc) : null,
+        rec.durationMs ?? null,
+        rec.executedBy,
+        JSON.stringify(rec.log),
+        rec.cursorState ?? null,
+        rec.processedCount ?? null,
+        rec.totalCount ?? null,
+      ],
+    );
+  }
+
+  async acquireMigrationLock(lockId: string, ownerId: string, ttlMs: number): Promise<boolean> {
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT owner_id, expires_at_utc FROM schema_locks WHERE lock_id = ? LIMIT 1',
+      [lockId],
+    );
+    const now = Date.now();
+    if (rows[0]) {
+      const expMs = Date.parse(toIsoUtc(rows[0].expires_at_utc));
+      if (String(rows[0].owner_id) !== ownerId && Number.isFinite(expMs) && expMs > now) {
+        return false;
+      }
+    }
+    await this.pool.query(
+      `INSERT INTO schema_locks (lock_id, owner_id, acquired_at_utc, expires_at_utc)
+       VALUES (?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE owner_id = VALUES(owner_id), acquired_at_utc = VALUES(acquired_at_utc), expires_at_utc = VALUES(expires_at_utc)`,
+      [lockId, ownerId, toMysqlUtc(now), toMysqlUtc(now + Math.max(1000, ttlMs))],
+    );
+    return true;
+  }
+
+  async releaseMigrationLock(lockId: string, ownerId: string): Promise<void> {
+    await this.pool.query('DELETE FROM schema_locks WHERE lock_id = ? AND owner_id = ?', [lockId, ownerId]);
+  }
+
+  async getSystemSchemaState(): Promise<SystemSchemaState | null> {
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT * FROM schema_state WHERE id = ? LIMIT 1',
+      ['global'],
+    );
+    const r = rows[0];
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      schemaVersion: String(r.schema_version),
+      codeVersionAtUpdate: String(r.code_version_at_update),
+      lastUpdateAtUtc: toIsoUtc(r.last_update_at_utc),
+      maintenanceMode: Boolean(r.maintenance_mode),
+      ...(r.maintenance_reason ? { maintenanceReason: String(r.maintenance_reason) } : {}),
+      ...(r.active_release_id ? { activeReleaseId: String(r.active_release_id) } : {}),
+    };
+  }
+
+  async saveSystemSchemaState(state: SystemSchemaState): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO schema_state (
+        id, schema_version, code_version_at_update, last_update_at_utc, maintenance_mode, maintenance_reason, active_release_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON DUPLICATE KEY UPDATE
+        schema_version = VALUES(schema_version),
+        code_version_at_update = VALUES(code_version_at_update),
+        last_update_at_utc = VALUES(last_update_at_utc),
+        maintenance_mode = VALUES(maintenance_mode),
+        maintenance_reason = VALUES(maintenance_reason),
+        active_release_id = VALUES(active_release_id)`,
+      [
+        state.id || 'global',
+        state.schemaVersion || BASELINE_SCHEMA_VERSION,
+        state.codeVersionAtUpdate || state.schemaVersion || BASELINE_SCHEMA_VERSION,
+        toMysqlUtc(state.lastUpdateAtUtc),
+        state.maintenanceMode ? 1 : 0,
+        state.maintenanceReason ?? null,
+        state.activeReleaseId ?? null,
+      ],
+    );
+  }
+
+  async listSystemUpdateHistory(): Promise<SystemUpdateHistoryRecord[]> {
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT * FROM update_history ORDER BY started_at_utc DESC',
+    );
+    return rows.map((r) => ({
+      id: String(r.id),
+      type: String(r.type) as SystemUpdateHistoryRecord['type'],
+      fromVersion: String(r.from_version),
+      toVersion: String(r.to_version),
+      status: String(r.status) as SystemUpdateHistoryRecord['status'],
+      executedBy: String(r.executed_by),
+      startedAtUtc: toIsoUtc(r.started_at_utc),
+      ...(r.finished_at_utc ? { finishedAtUtc: toIsoUtc(r.finished_at_utc) } : {}),
+      ...(typeof r.duration_ms === 'number' ? { durationMs: r.duration_ms } : {}),
+      ...(r.pre_update_backup_id ? { preUpdateBackupId: String(r.pre_update_backup_id) } : {}),
+      ...(typeof r.dry_run_affected_count === 'number' ? { dryRunAffectedCount: r.dry_run_affected_count } : {}),
+      logs: parseJsonField<string[]>(r.logs_json, []),
+      ...(r.notes ? { notes: String(r.notes) } : {}),
+    }));
+  }
+
+  async appendSystemUpdateHistory(rec: SystemUpdateHistoryRecord): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO update_history (
+        id, type, from_version, to_version, status, executed_by, started_at_utc, finished_at_utc,
+        duration_ms, pre_update_backup_id, dry_run_affected_count, logs_json, notes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON DUPLICATE KEY UPDATE
+        status = VALUES(status), finished_at_utc = VALUES(finished_at_utc), duration_ms = VALUES(duration_ms),
+        logs_json = VALUES(logs_json), notes = VALUES(notes)`,
+      [
+        rec.id,
+        rec.type,
+        rec.fromVersion,
+        rec.toVersion,
+        rec.status,
+        rec.executedBy,
+        toMysqlUtc(rec.startedAtUtc),
+        rec.finishedAtUtc ? toMysqlUtc(rec.finishedAtUtc) : null,
+        rec.durationMs ?? null,
+        rec.preUpdateBackupId ?? null,
+        rec.dryRunAffectedCount ?? null,
+        JSON.stringify(rec.logs),
+        rec.notes ?? null,
+      ],
+    );
+  }
+
+  async countCollections(): Promise<Record<string, number>> {
+    const tables = [
+      ['companies', 'companies'],
+      ['users', 'users'],
+      ['refresh_tokens', 'refresh_tokens'],
+      ['worksites', 'worksites'],
+      ['employees', 'employees'],
+      ['attendance', 'attendance_records'],
+      ['audit_logs', 'audit_logs'],
+      ['hello_greetings', 'hello_greetings'],
+      ['schema_migrations', 'schema_migrations'],
+      ['update_history', 'update_history'],
+    ];
+    const out: Record<string, number> = {};
+    for (const [key, tbl] of tables) {
+      const [rows] = await this.pool.query<RowDataPacket[]>(`SELECT COUNT(*) AS cnt FROM ${tbl}`);
+      out[key] = Number(rows[0]?.cnt || 0);
+    }
+    return out;
+  }
+
+  async exportAllCollections(companyIdFilter?: string): Promise<ExportedCollectionMap> {
+    const companies = (await this.listCompanies()).filter((c) => !companyIdFilter || c.id === companyIdFilter);
+    const [uRows] = await this.pool.query<RowDataPacket[]>(
+      companyIdFilter ? 'SELECT * FROM users WHERE company_id = ?' : 'SELECT * FROM users',
+      companyIdFilter ? [companyIdFilter] : [],
+    );
+    const [wsRows] = await this.pool.query<RowDataPacket[]>(
+      companyIdFilter ? 'SELECT * FROM worksites WHERE company_id = ?' : 'SELECT * FROM worksites',
+      companyIdFilter ? [companyIdFilter] : [],
+    );
+    const [empRows] = await this.pool.query<RowDataPacket[]>(
+      companyIdFilter ? 'SELECT * FROM employees WHERE company_id = ?' : 'SELECT * FROM employees',
+      companyIdFilter ? [companyIdFilter] : [],
+    );
+    const [attRows] = await this.pool.query<RowDataPacket[]>(
+      companyIdFilter ? 'SELECT * FROM attendance_records WHERE company_id = ?' : 'SELECT * FROM attendance_records',
+      companyIdFilter ? [companyIdFilter] : [],
+    );
+    const [auditRows] = await this.pool.query<RowDataPacket[]>(
+      companyIdFilter ? 'SELECT * FROM audit_logs WHERE company_id = ?' : 'SELECT * FROM audit_logs',
+      companyIdFilter ? [companyIdFilter] : [],
+    );
+    const [helloRows] = await this.pool.query<RowDataPacket[]>(
+      companyIdFilter ? 'SELECT * FROM hello_greetings WHERE company_id = ?' : 'SELECT * FROM hello_greetings',
+      companyIdFilter ? [companyIdFilter] : [],
+    );
+    const st = companyIdFilter ? null : await this.getSystemSchemaState();
+    return {
+      companies: companies.map((c) => ({ ...c })),
+      users: uRows.map(toUser).map((u) => ({ ...u })),
+      worksites: wsRows.map(toWorkSite).map((w) => ({ ...w })),
+      employees: empRows.map(toEmployee).map((e) => ({ ...e })),
+      attendance: attRows.map(toAttendance).map((a) => ({ ...a })),
+      audit_logs: auditRows.map(toAuditEntry).map((a) => ({ ...a })),
+      hello_greetings: helloRows.map((r) => ({
+        id: String(r.id),
+        companyId: String(r.company_id),
+        message: String(r.message),
+        createdBy: String(r.created_by),
+        createdAtUtc: toIsoUtc(r.created_at_utc),
+      })),
+      schema_migrations: companyIdFilter ? [] : (await this.listSchemaMigrations()).map((m) => ({ ...m })),
+      schema_state: st ? [{ ...st }] : [],
+      update_history: companyIdFilter ? [] : (await this.listSystemUpdateHistory()).map((h) => ({ ...h })),
+    };
+  }
+
+  async clearCollections(opts?: { companyIdFilter?: string }): Promise<void> {
+    const cid = opts?.companyIdFilter;
+    const pairs: Array<[string, string]> = [
+      ['hello_greetings', 'company_id'],
+      ['audit_logs', 'company_id'],
+      ['attendance_records', 'company_id'],
+      ['employees', 'company_id'],
+      ['worksites', 'company_id'],
+      ['refresh_tokens', 'company_id'],
+      ['users', 'company_id'],
+      ['companies', 'id'],
+    ];
+    for (const [tbl, col] of pairs) {
+      if (cid) {
+        await this.pool.query(`DELETE FROM ${tbl} WHERE ${col} = ?`, [cid]);
+      } else {
+        await this.pool.query(`DELETE FROM ${tbl}`);
+      }
+    }
+  }
+
+  async importCollectionRecords(
+    collectionName: string,
+    records: Record<string, unknown>[],
+    opts?: { mode?: 'replace' | 'merge'; companyIdFilter?: string },
+  ): Promise<number> {
+    const cid = opts?.companyIdFilter;
+    const filtered = cid
+      ? records.filter((r) => (collectionName === 'companies' ? r.id === cid : r.companyId === cid))
+      : records;
+    let count = 0;
+    for (const r of filtered) {
+      if (collectionName === 'companies') {
+        const comp = r as unknown as Company;
+        const existing = await this.getCompanyById(comp.id);
+        if (existing) await this.updateCompany(comp);
+        else await this.createCompany(comp);
+        count++;
+      } else if (collectionName === 'users') {
+        const u = r as unknown as User;
+        const existing = await this.getUserById(u.id);
+        if (!existing) await this.createUser(u);
+        count++;
+      } else if (collectionName === 'worksites') {
+        const w = r as unknown as WorkSite;
+        const existing = await this.getWorkSiteById(w.companyId, w.id);
+        if (existing) await this.updateWorkSite(w);
+        else await this.createWorkSite(w);
+        count++;
+      } else if (collectionName === 'employees') {
+        const e = r as unknown as EmployeeRecord;
+        const list = await this.listEmployees(e.companyId, '', '');
+        if (!list.some((x) => x.id === e.id)) await this.createEmployee(e);
+        else await this.updateEmployeeProfile(e.companyId, e.id, e);
+        count++;
+      } else if (collectionName === 'attendance') {
+        const a = r as unknown as AttendanceRecord;
+        const existing = await this.getAttendanceById(a.companyId, a.id);
+        if (existing) await this.updateAttendance(a);
+        else await this.createAttendance(a);
+        count++;
+      } else if (collectionName === 'schema_migrations') {
+        await this.upsertSchemaMigration(r as unknown as SchemaMigrationRecord);
+        count++;
+      } else if (collectionName === 'schema_state') {
+        await this.saveSystemSchemaState(r as unknown as SystemSchemaState);
+        count++;
+      } else if (collectionName === 'update_history') {
+        await this.appendSystemUpdateHistory(r as unknown as SystemUpdateHistoryRecord);
+        count++;
+      }
+    }
+    return count;
+  }
 }
 
 function toUser(r: RowDataPacket): User {
+  const pref = r.theme_preference === 'light' || r.theme_preference === 'dark' ? r.theme_preference : 'system';
+  const lang = r.language_preference === 'ar' ? 'ar' : r.language_preference === 'en' ? 'en' : undefined;
   return {
     id: String(r.id),
     companyId: String(r.company_id),
@@ -903,6 +1412,8 @@ function toUser(r: RowDataPacket): User {
     passwordHash: String(r.password_hash),
     role: String(r.role) as Role,
     active: Boolean(r.active),
+    themePreference: pref,
+    ...(lang ? { languagePreference: lang } : {}),
     createdAtUtc: toIsoUtc(r.created_at_utc),
   };
 }
@@ -923,6 +1434,17 @@ function toCompany(r: RowDataPacket): Company {
     name: String(r.name),
     ...(typeof rawProfile.nameAr === 'string' && rawProfile.nameAr ? { nameAr: rawProfile.nameAr } : {}),
     slug: String(r.slug),
+    ...(typeof r.code === 'string' && r.code ? { code: normalizeCompanyCode(r.code) } : {}),
+    appName: typeof rawProfile.appName === 'string' && rawProfile.appName ? rawProfile.appName : DEFAULT_APP_NAME,
+    workSiteLabel:
+      typeof rawProfile.workSiteLabel === 'string' && rawProfile.workSiteLabel
+        ? rawProfile.workSiteLabel
+        : DEFAULT_WORK_SITE_LABEL,
+    isDemo: Boolean(rawProfile.isDemo),
+    dedicatedDbConfigured: Boolean(rawProfile.dedicatedDbConfigured),
+    ...(typeof rawProfile.dedicatedDbConfigRef === 'string' && rawProfile.dedicatedDbConfigRef
+      ? { dedicatedDbConfigRef: rawProfile.dedicatedDbConfigRef }
+      : {}),
     ...(typeof rawProfile.registrationNumber === 'string' && rawProfile.registrationNumber
       ? { registrationNumber: rawProfile.registrationNumber }
       : {}),
@@ -971,6 +1493,22 @@ function toCompany(r: RowDataPacket): Company {
       useTls: rawEmail.useTls !== false,
       hasPassword: Boolean(rawEmail.hasPassword),
     },
+    photoSettings:
+      rawProfile.photoSettings && typeof rawProfile.photoSettings === 'object'
+        ? { ...defaults.photoSettings!, ...(rawProfile.photoSettings as Partial<Company['photoSettings']>) }
+        : defaults.photoSettings,
+    attendanceWorkflow:
+      rawProfile.attendanceWorkflow && typeof rawProfile.attendanceWorkflow === 'object'
+        ? {
+            ...defaults.attendanceWorkflow!,
+            ...(rawProfile.attendanceWorkflow as Partial<Company['attendanceWorkflow']>),
+          }
+        : defaults.attendanceWorkflow,
+    featureFlags: defaultFeatureFlagsMap(
+      rawProfile.featureFlags && typeof rawProfile.featureFlags === 'object'
+        ? (rawProfile.featureFlags as Record<string, boolean>)
+        : undefined,
+    ),
     createdAtUtc: toIsoUtc(r.created_at_utc),
     updatedAtUtc: toIsoUtc(r.updated_at_utc),
   };
@@ -1015,9 +1553,12 @@ function toEmployee(r: RowDataPacket): EmployeeRecord {
     userId: String(r.user_id),
     ...(r.employee_code ? { employeeCode: String(r.employee_code) } : {}),
     fullName: String(r.full_name),
+    ...(r.full_name_ar ? { fullNameAr: String(r.full_name_ar) } : {}),
     email: String(r.email),
     role: String(r.role) as Role,
     department: String(r.department),
+    ...(r.job_title ? { jobTitle: String(r.job_title) } : {}),
+    ...(r.photo_file_id ? { photoFileId: String(r.photo_file_id) } : {}),
     workSiteId: String(r.work_site_id),
     nationalIdEncrypted: String(r.national_id_encrypted),
     nationalIdHash: String(r.national_id_hash),

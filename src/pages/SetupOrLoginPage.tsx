@@ -1,30 +1,48 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { api } from '../api/client';
 import { ActivationPortalPage } from '../components/ActivationPortalPage';
+import { ArabesqueBackground } from '../components/ArabesqueBackground';
 import { CompanyLogo } from '../components/CompanyLogo';
 import { OnboardingWizard } from '../components/OnboardingWizard';
+import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { Button } from '../components/ui/Button';
 import { TextField } from '../components/ui/Input';
 import { Tabs } from '../components/ui/Tabs';
 import { translations, type Lang } from '../i18n/translations';
-import type { Principal, PublicCompanyBrandingDTO } from '../types/api';
+import type { Principal, PublicCompanyBrandingDTO, ThemeMode } from '../types/api';
+import { DEMO_CODE, getInitialLoginCompanyCode, saveLastRealCompanyCode } from '../utils/theme';
 import styles from './SetupOrLoginPage.module.css';
 
 interface Props {
   lang: Lang;
   onToggleLang: () => void;
+  themeMode: ThemeMode;
+  onChangeTheme: (mode: ThemeMode) => void;
   needsBootstrap: boolean;
   onAuthenticated: (user: Principal) => Promise<void> | void;
-  onEnterDirectWorkspace?: () => Promise<void>;
 }
 
-export function SetupOrLoginPage({ lang, onToggleLang, needsBootstrap, onAuthenticated, onEnterDirectWorkspace }: Props) {
+const DEMO_ACCOUNTS = [
+  { key: 'employee', id: 'EMP-001', pass: 'DemoEmp@123' },
+  { key: 'manager', id: 'MGR-001', pass: 'DemoMgr@123' },
+  { key: 'projectAdmin', id: 'PJM-001', pass: 'DemoProj@123' },
+  { key: 'admin', id: 'ADMIN', pass: 'DemoAdmin@123' },
+] as const;
+
+export function SetupOrLoginPage({
+  lang,
+  onToggleLang,
+  themeMode,
+  onChangeTheme,
+  needsBootstrap,
+  onAuthenticated,
+}: Props) {
   const t = translations[lang];
   const [showLoginOverride, setShowLoginOverride] = useState(false);
   const [authTab, setAuthTab] = useState<'login' | 'activate'>('login');
   const [linkToken, setLinkToken] = useState('');
   const [initialCode, setInitialCode] = useState('');
-  const [companyCode, setCompanyCode] = useState('arabian-desert-ops');
+  const [companyCode, setCompanyCode] = useState<string>(() => getInitialLoginCompanyCode());
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [branding, setBranding] = useState<PublicCompanyBrandingDTO | null>(null);
@@ -44,15 +62,15 @@ export function SetupOrLoginPage({ lang, onToggleLang, needsBootstrap, onAuthent
 
   useEffect(() => {
     let active = true;
+    const trimmed = companyCode.trim();
     const timer = window.setTimeout(() => {
       api
-        .publicCompanyBranding(companyCode.trim() || undefined)
+        .publicCompanyBranding(trimmed || undefined)
         .then((res) => {
           if (active) setBranding(res);
         })
         .catch(() => {
-          if (active && companyCode.trim()) {
-            // Keep existing fallback or clear unknown slug cleanly
+          if (active && trimmed) {
             setBranding(null);
           }
         });
@@ -64,6 +82,13 @@ export function SetupOrLoginPage({ lang, onToggleLang, needsBootstrap, onAuthent
   }, [companyCode]);
 
   const inSetupMode = needsBootstrap && !showLoginOverride;
+  const normalizedCode = companyCode.trim().toUpperCase();
+  const showDemoHelper = !needsBootstrap && normalizedCode === DEMO_CODE;
+  const appTitle = branding?.appName || t.appName;
+
+  useEffect(() => {
+    document.title = appTitle;
+  }, [appTitle]);
 
   async function handleLoginSubmit(e: FormEvent) {
     e.preventDefault();
@@ -71,17 +96,32 @@ export function SetupOrLoginPage({ lang, onToggleLang, needsBootstrap, onAuthent
     setSubmitting(true);
     try {
       const user = await api.login(identifier, password, companyCode);
+      saveLastRealCompanyCode(companyCode);
       await onAuthenticated(user);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Authentication failed');
+      setError(err instanceof Error ? err.message : t.invalidCredentialsFallback);
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  function demoRoleLabel(key: (typeof DEMO_ACCOUNTS)[number]['key']): string {
+    switch (key) {
+      case 'employee':
+        return t.demoRoleEmployee;
+      case 'manager':
+        return t.demoRoleManager;
+      case 'projectAdmin':
+        return t.demoRoleProjectAdmin;
+      case 'admin':
+        return t.demoRoleAdmin;
     }
   }
 
   if (inSetupMode) {
     return (
       <div className={styles.page}>
+        <ArabesqueBackground />
         <div className={styles.wizardContainer}>
           <div className={styles.wizardTopBar}>
             <div>
@@ -89,6 +129,7 @@ export function SetupOrLoginPage({ lang, onToggleLang, needsBootstrap, onAuthent
               <p className={styles.subtitle}>{t.setupSubtitle}</p>
             </div>
             <div className={styles.topActions}>
+              <ThemeSwitcher lang={lang} value={themeMode} onChange={onChangeTheme} />
               <Button variant="secondary" size="sm" onClick={() => setShowLoginOverride(true)}>
                 {t.switchToLogin}
               </Button>
@@ -109,7 +150,7 @@ export function SetupOrLoginPage({ lang, onToggleLang, needsBootstrap, onAuthent
                   setError(null);
                   await onAuthenticated(user);
                 } catch (err) {
-                  setError(err instanceof Error ? err.message : 'Authentication failed');
+                  setError(err instanceof Error ? err.message : t.invalidCredentialsFallback);
                 }
               }
             }}
@@ -122,7 +163,20 @@ export function SetupOrLoginPage({ lang, onToggleLang, needsBootstrap, onAuthent
   if (authTab === 'activate') {
     return (
       <div className={styles.page}>
+        <ArabesqueBackground />
         <div className={styles.wizardContainer}>
+          <div className={styles.wizardTopBar}>
+            <div className={styles.brandBanner}>
+              <CompanyLogo company={branding} size="sm" />
+              <span className={styles.brandTitle}>{appTitle}</span>
+            </div>
+            <div className={styles.topActions}>
+              <ThemeSwitcher lang={lang} value={themeMode} onChange={onChangeTheme} />
+              <Button variant="secondary" size="sm" onClick={onToggleLang}>
+                {t.languageLabel}
+              </Button>
+            </div>
+          </div>
           <ActivationPortalPage
             lang={lang}
             initialLinkToken={linkToken}
@@ -134,39 +188,33 @@ export function SetupOrLoginPage({ lang, onToggleLang, needsBootstrap, onAuthent
     );
   }
 
-  const brandName =
-    lang === 'ar' && branding?.nameAr ? branding.nameAr : branding?.name || t.appName;
-
   return (
     <div className={styles.page}>
+      <ArabesqueBackground />
+
+      <div className={styles.utilityBar}>
+        <ThemeSwitcher lang={lang} value={themeMode} onChange={onChangeTheme} />
+        <Button variant="secondary" size="sm" onClick={onToggleLang}>
+          {t.languageLabel}
+        </Button>
+      </div>
+
       <div className={styles.panel}>
         <div className={styles.topRow}>
           <div className={styles.brandBanner}>
             <CompanyLogo company={branding} size="md" />
-            <div style={{ minWidth: 0 }}>
-              <div className={styles.brandTitle}>{brandName}</div>
-              <div className={styles.brandSub}>
-                {branding?.registrationNumber
-                  ? `${t.signInTitle} · ${branding.registrationNumber}`
-                  : t.signInTitle}
-              </div>
-            </div>
+            <h1 className={styles.brandTitle}>{appTitle}</h1>
           </div>
-          <Button variant="secondary" size="sm" onClick={onToggleLang}>
-            {t.languageLabel}
-          </Button>
         </div>
 
-        <div style={{ marginBottom: 14 }}>
-          <Tabs
-            value={authTab}
-            onChange={(v) => setAuthTab(v)}
-            options={[
-              { value: 'login', label: t.signInTab },
-              { value: 'activate', label: t.activateAccountTab },
-            ]}
-          />
-        </div>
+        <Tabs
+          value={authTab}
+          onChange={(v) => setAuthTab(v)}
+          options={[
+            { value: 'login', label: t.signInTab },
+            { value: 'activate', label: t.activateAccountTab },
+          ]}
+        />
 
         {error && <div className={styles.errorBox}>{error}</div>}
 
@@ -175,8 +223,10 @@ export function SetupOrLoginPage({ lang, onToggleLang, needsBootstrap, onAuthent
             id="auth-company-code"
             label={t.companyCodeLabel}
             value={companyCode}
-            onChange={(e) => setCompanyCode(e.target.value)}
+            onChange={(e) => setCompanyCode(e.target.value.toUpperCase())}
             placeholder={t.companyCodePlaceholder}
+            autoComplete="organization"
+            required
           />
           <TextField
             id="auth-identifier"
@@ -184,6 +234,7 @@ export function SetupOrLoginPage({ lang, onToggleLang, needsBootstrap, onAuthent
             value={identifier}
             onChange={(e) => setIdentifier(e.target.value)}
             placeholder={t.signInIdentifierPlaceholder}
+            autoComplete="username"
             required
           />
           <TextField
@@ -192,6 +243,7 @@ export function SetupOrLoginPage({ lang, onToggleLang, needsBootstrap, onAuthent
             label={t.password}
             value={password}
             onChange={(e) => setPassword(e.target.value)}
+            autoComplete="current-password"
             required
           />
 
@@ -199,73 +251,36 @@ export function SetupOrLoginPage({ lang, onToggleLang, needsBootstrap, onAuthent
             {t.signIn}
           </Button>
 
-          {onEnterDirectWorkspace && (
-            <Button
-              type="button"
-              variant="secondary"
-              disabled={submitting}
-              onClick={async () => {
-                setError(null);
-                setSubmitting(true);
-                try {
-                  await onEnterDirectWorkspace();
-                } catch (err) {
-                  setError(err instanceof Error ? err.message : 'Unable to enter workspace');
-                } finally {
-                  setSubmitting(false);
-                }
-              }}
-            >
-              Continue to Attendance &amp; Geofencing (No Sign-In)
-            </Button>
-          )}
-
-          {!needsBootstrap && (
-            <div className={styles.defaultAdminBox}>
-              <span>{t.defaultAdminNotice}</span>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => {
-                    setCompanyCode('arabian-desert-ops');
-                    setIdentifier('ADMIN');
-                    setPassword('admin@123');
-                  }}
-                >
-                  {t.fillDefaultAdmin}
-                </Button>
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => {
-                    setCompanyCode('arabian-desert-ops');
-                    setIdentifier('MGR-001');
-                    setPassword('Manager@1234');
-                  }}
-                >
-                  Manager (MGR-001)
-                </Button>
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => {
-                    setCompanyCode('arabian-desert-ops');
-                    setIdentifier('EMP-001');
-                    setPassword('Employee@1234');
-                  }}
-                >
-                  Employee (EMP-001)
-                </Button>
+          {showDemoHelper && (
+            <div className={styles.demoBox}>
+              <div className={styles.demoHeader}>
+                <span>{t.demoAccountsTitle}</span>
+              </div>
+              <p className={styles.demoHint}>{t.demoAccountsHint}</p>
+              <div className={styles.demoGrid}>
+                {DEMO_ACCOUNTS.map((acc) => (
+                  <button
+                    key={acc.id}
+                    type="button"
+                    className={styles.demoRoleBtn}
+                    onClick={() => {
+                      setCompanyCode(DEMO_CODE);
+                      setIdentifier(acc.id);
+                      setPassword(acc.pass);
+                    }}
+                  >
+                    <span className={styles.demoRoleTitle}>{demoRoleLabel(acc.key)}</span>
+                    <span className={styles.demoRoleCreds}>
+                      {acc.id} / {acc.pass}
+                    </span>
+                  </button>
+                ))}
               </div>
             </div>
           )}
 
           {needsBootstrap && (
-            <Button variant="secondary" size="sm" onClick={() => setShowLoginOverride(false)}>
+            <Button type="button" variant="secondary" size="sm" onClick={() => setShowLoginOverride(false)}>
               {t.switchToSetup}
             </Button>
           )}

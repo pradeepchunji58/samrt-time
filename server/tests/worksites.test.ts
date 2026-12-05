@@ -9,6 +9,7 @@ import { FieldCipher, uuidv7 } from '../crypto.ts';
 import { createAppContext } from '../app-context.ts';
 import { GeofenceStore } from '../modules/geofence.ts';
 import { createModulesRouter, type RequestWithAuth } from '../routes/modules-router.ts';
+import { createMobileRouter } from '../routes/mobile-router.ts';
 import { createWorkSiteRouter } from '../routes/worksite-router.ts';
 import { defaultCompanyPolicies, MemoryStore, rolePermissions, type Role } from '../store.ts';
 
@@ -95,6 +96,15 @@ function makeTestApp(params: { store: MemoryStore; geofenceStoragePath: string }
       requirePermission,
       asyncHandler,
       getStore: () => params.store,
+    }),
+  );
+
+  app.use(
+    '/api/v1/mobile',
+    createMobileRouter(ctx, {
+      asyncHandler,
+      checkCompositeLoginLimit: () => true,
+      getClientMeta: () => ({ userAgent: 'worksites-test', ipAddress: '127.0.0.1' }),
     }),
   );
 
@@ -419,7 +429,7 @@ test('Work sites: area update applies to next punch while old punches keep zone 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-worksites-snap-'));
   try {
     const { store, companyA, companiesFile, geofenceFile } = await setupTenants(tmpDir);
-    const { app } = makeTestApp({ store, geofenceStoragePath: geofenceFile });
+    const { app, ctx } = makeTestApp({ store, geofenceStoragePath: geofenceFile });
 
     const empUserId = uuidv7();
 
@@ -522,24 +532,38 @@ test('Work sites: area update applies to next punch while old punches keep zone 
         createdAtUtc: new Date().toISOString(),
       });
 
+      const mobileSess = ctx.sessions.createMobileSession({
+        user: {
+          id: empUserId,
+          companyId: companyA.id,
+          email: 'tariq@alpha.sa',
+          fullName: 'Tariq Al-Harbi',
+          passwordHash: 'unused',
+          role: 'Employee',
+          active: true,
+          createdAtUtc: new Date().toISOString(),
+        },
+        deviceId: 'dev-1',
+        platform: 'android',
+        userAgent: 'worksites-test',
+        ipAddress: '127.0.0.1',
+      });
+
       // Punch #1 (~150m away from v1 40m zone -> outside Gate Alpha v1)
-      const punch1Res = await fetch(`${baseUrl}/api/v1/attendance/punch`, {
+      const punch1Res = await fetch(`${baseUrl}/api/v1/mobile/punch`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-test-role': 'Employee',
-          'x-test-company': companyA.id,
-          'x-test-user': empUserId,
+          Authorization: `Bearer ${mobileSess.rawToken}`,
         },
         body: JSON.stringify({
           workSiteId: site.id,
-          punchType: 'check_in',
-          source: 'web',
+          type: 'check-in',
           latitude: 21.48715,
           longitude: 39.1925,
-          accuracyMeters: 12,
+          accuracy: 12,
           deviceId: 'dev-1',
-          deviceTimeUtc: new Date().toISOString(),
+          deviceTime: new Date().toISOString(),
           idempotencyKey: 'punch-v1-1',
         }),
       });
@@ -552,23 +576,20 @@ test('Work sites: area update applies to next punch while old punches keep zone 
       assert.equal(punch1Json.geofence.matchedZone.radiusMeters, 40);
 
       // Check out employee so next check-in opens a fresh AttendanceRecord
-      const punchOutRes = await fetch(`${baseUrl}/api/v1/attendance/punch`, {
+      const punchOutRes = await fetch(`${baseUrl}/api/v1/mobile/punch`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-test-role': 'Employee',
-          'x-test-company': companyA.id,
-          'x-test-user': empUserId,
+          Authorization: `Bearer ${mobileSess.rawToken}`,
         },
         body: JSON.stringify({
           workSiteId: site.id,
-          punchType: 'check_out',
-          source: 'web',
+          type: 'check-out',
           latitude: 21.4858,
           longitude: 39.1925,
-          accuracyMeters: 12,
+          accuracy: 12,
           deviceId: 'dev-1',
-          deviceTimeUtc: new Date().toISOString(),
+          deviceTime: new Date().toISOString(),
           idempotencyKey: 'punch-v1-out',
         }),
       });
@@ -612,23 +633,20 @@ test('Work sites: area update applies to next punch while old punches keep zone 
       assert.equal(attendanceBeforeSecondPunch[0].checkedZoneSnapshot?.radiusMeters, 40);
 
       // Punch #2 at same ~150m coordinate NOW lands INSIDE the updated 300m area
-      const punch2Res = await fetch(`${baseUrl}/api/v1/attendance/punch`, {
+      const punch2Res = await fetch(`${baseUrl}/api/v1/mobile/punch`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-test-role': 'Employee',
-          'x-test-company': companyA.id,
-          'x-test-user': empUserId,
+          Authorization: `Bearer ${mobileSess.rawToken}`,
         },
         body: JSON.stringify({
           workSiteId: site.id,
-          punchType: 'check_in',
-          source: 'web',
+          type: 'check-in',
           latitude: 21.48715,
           longitude: 39.1925,
-          accuracyMeters: 12,
+          accuracy: 12,
           deviceId: 'dev-1',
-          deviceTimeUtc: new Date().toISOString(),
+          deviceTime: new Date().toISOString(),
           idempotencyKey: 'punch-v2-2',
         }),
       });
@@ -673,23 +691,20 @@ test('Work sites: area update applies to next punch while old punches keep zone 
       const deactJson = (await deactRes.json()) as { active: boolean };
       assert.equal(deactJson.active, false);
 
-      const blockedPunchRes = await fetch(`${baseUrl}/api/v1/attendance/punch`, {
+      const blockedPunchRes = await fetch(`${baseUrl}/api/v1/mobile/punch`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-test-role': 'Employee',
-          'x-test-company': companyA.id,
-          'x-test-user': empUserId,
+          Authorization: `Bearer ${mobileSess.rawToken}`,
         },
         body: JSON.stringify({
           workSiteId: site.id,
-          punchType: 'check_in',
-          source: 'web',
+          type: 'check-in',
           latitude: 21.4858,
           longitude: 39.1925,
-          accuracyMeters: 10,
+          accuracy: 10,
           deviceId: 'dev-1',
-          deviceTimeUtc: new Date().toISOString(),
+          deviceTime: new Date().toISOString(),
           idempotencyKey: 'punch-inactive-blocked',
         }),
       });

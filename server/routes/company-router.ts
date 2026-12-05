@@ -1,7 +1,17 @@
 import express from 'express';
 import { processAndStoreCompanyLogo, LogoValidationError, MAX_COMPANY_LOGO_BYTES } from '../modules/company-logo.ts';
 import type { AppContext } from '../app-context.ts';
-import { defaultOnboardingConfig, withCompanyLogoUrl, type Company, type DataStore } from '../store.ts';
+import {
+  DEFAULT_APP_NAME,
+  DEFAULT_WORK_SITE_LABEL,
+  defaultOnboardingConfig,
+  DEMO_COMPANY_CODE,
+  isValidCompanyCode,
+  normalizeCompanyCode,
+  sanitizeCompanyForClient,
+  type Company,
+  type DataStore,
+} from '../store.ts';
 import type { RequestWithAuth } from './modules-router.ts';
 
 export interface CompanyRouterDeps {
@@ -22,6 +32,10 @@ function sanitizeProfileSnapshot(c: Company) {
   return {
     name: c.name,
     nameAr: c.nameAr ?? null,
+    code: c.code ?? null,
+    appName: c.appName ?? DEFAULT_APP_NAME,
+    workSiteLabel: c.workSiteLabel ?? DEFAULT_WORK_SITE_LABEL,
+    isDemo: Boolean(c.isDemo),
     registrationNumber: c.registrationNumber ?? null,
     address: c.address ?? null,
     contactEmail: c.contactEmail ?? null,
@@ -34,6 +48,8 @@ function sanitizeProfileSnapshot(c: Company) {
     enabledModules: [...c.enabledModules],
     logoFileId: c.logoFileId ?? null,
     logoVersion: c.logoVersion ?? 0,
+    photoSettings: c.photoSettings ?? null,
+    attendanceWorkflow: c.attendanceWorkflow ?? null,
   };
 }
 
@@ -116,24 +132,36 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
     '/public/company-branding',
     asyncHandler(async (req, res) => {
       const store = resolveStore();
-      const companyCode = typeof req.query.companyCode === 'string' ? req.query.companyCode.trim().toLowerCase() : '';
-      let company = companyCode ? await store.findCompanyBySlug(companyCode) : null;
-      if (!company && !companyCode) {
-        company = (await store.findCompanyBySlug('arabian-desert-ops')) || (await store.listCompanies())[0] || null;
+      const rawCode = typeof req.query.companyCode === 'string' ? req.query.companyCode.trim() : '';
+      let company = rawCode
+        ? (await store.findCompanyByCode(normalizeCompanyCode(rawCode))) ??
+          (await store.findCompanyBySlug(rawCode.toLowerCase()))
+        : null;
+      if (!company && !rawCode) {
+        company =
+          (await store.findCompanyByCode(DEMO_COMPANY_CODE)) ??
+          (await store.findCompanyBySlug('demo')) ??
+          (await store.listCompanies())[0] ??
+          null;
       }
       if (!company) {
         res.status(404).json({ error: 'Company not found', code: 'NOT_FOUND' });
         return;
       }
-      const enriched = withCompanyLogoUrl(company);
+      const safe = sanitizeCompanyForClient(company);
       res.json({
-        id: enriched.id,
-        slug: enriched.slug,
-        name: enriched.name,
-        nameAr: enriched.nameAr,
-        registrationNumber: enriched.registrationNumber,
-        logoUrl: enriched.logoUrl,
-        logoVersion: enriched.logoVersion ?? 0,
+        id: safe.id,
+        slug: safe.slug,
+        code: safe.code ?? safe.slug.toUpperCase(),
+        name: safe.name,
+        nameAr: safe.nameAr,
+        appName: safe.appName ?? DEFAULT_APP_NAME,
+        workSiteLabel: safe.workSiteLabel ?? DEFAULT_WORK_SITE_LABEL,
+        isDemo: Boolean(safe.isDemo),
+        defaultLanguage: safe.defaultLanguage,
+        registrationNumber: safe.registrationNumber,
+        logoUrl: safe.logoUrl,
+        logoVersion: safe.logoVersion ?? 0,
       });
     }),
   );
@@ -185,7 +213,7 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
         res.status(404).json({ error: 'Company not found', code: 'NOT_FOUND' });
         return;
       }
-      res.json(withCompanyLogoUrl(company));
+      res.json(sanitizeCompanyForClient(company));
     }),
   );
 
@@ -212,6 +240,9 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
       const {
         name,
         nameAr,
+        code,
+        appName,
+        workSiteLabel,
         registrationNumber,
         address,
         contactEmail,
@@ -227,8 +258,76 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
         signInPolicy,
         emailSettings,
         onboardingConfig,
+        photoSettings,
+        attendanceWorkflow,
         reason,
       } = body;
+
+      // Rules 13, 14, 17: company code, app name, and project/site label are SuperAdmin-only
+      const codeAttempt =
+        code !== undefined && normalizeCompanyCode(String(code)) !== normalizeCompanyCode(existing.code ?? '');
+      const appNameAttempt =
+        appName !== undefined && String(appName).trim() !== (existing.appName ?? DEFAULT_APP_NAME);
+      const workSiteLabelAttempt =
+        workSiteLabel !== undefined && String(workSiteLabel).trim() !== (existing.workSiteLabel ?? DEFAULT_WORK_SITE_LABEL);
+
+      if (p.role !== 'SuperAdmin' && (codeAttempt || appNameAttempt || workSiteLabelAttempt)) {
+        res.status(403).json({
+          error: 'Only SuperAdmin can modify company code, app name, or project label',
+          code: 'FORBIDDEN',
+        });
+        return;
+      }
+
+      let nextCode = existing.code;
+      if (code !== undefined && codeAttempt) {
+        if (typeof code !== 'string') {
+          res.status(400).json({ error: 'Company code must be 4 or 5 uppercase ASCII letters', code: 'INVALID_COMPANY_CODE' });
+          return;
+        }
+        const normCode = normalizeCompanyCode(code);
+        if (!isValidCompanyCode(normCode)) {
+          res.status(400).json({
+            error: 'Company code must be 4 to 5 uppercase letters (A-Z)',
+            code: 'INVALID_COMPANY_CODE',
+          });
+          return;
+        }
+        if (normCode === DEMO_COMPANY_CODE && !existing.isDemo) {
+          res.status(409).json({
+            error: 'Company code DEMO is reserved for the demo company',
+            code: 'RESERVED_COMPANY_CODE',
+          });
+          return;
+        }
+        const duplicate = await store.findCompanyByCode(normCode);
+        if (duplicate && duplicate.id !== existing.id) {
+          res.status(409).json({
+            error: `Company code ${normCode} is already assigned to another company`,
+            code: 'DUPLICATE_COMPANY_CODE',
+          });
+          return;
+        }
+        nextCode = normCode;
+      }
+
+      let nextAppName = existing.appName ?? DEFAULT_APP_NAME;
+      if (appName !== undefined && appNameAttempt) {
+        if (typeof appName !== 'string' || appName.trim().length < 2 || appName.trim().length > 60) {
+          res.status(400).json({ error: 'Application name must be 2 to 60 characters', code: 'INVALID_APP_NAME' });
+          return;
+        }
+        nextAppName = appName.trim();
+      }
+
+      let nextWorkSiteLabel = existing.workSiteLabel ?? DEFAULT_WORK_SITE_LABEL;
+      if (workSiteLabel !== undefined && workSiteLabelAttempt) {
+        if (typeof workSiteLabel !== 'string' || workSiteLabel.trim().length < 2 || workSiteLabel.trim().length > 40) {
+          res.status(400).json({ error: 'Project / work-site label must be 2 to 40 characters', code: 'INVALID_WORKSITE_LABEL' });
+          return;
+        }
+        nextWorkSiteLabel = workSiteLabel.trim();
+      }
 
       // Validate all profile fields before applying mutations
       let nextName = existing.name;
@@ -359,6 +458,9 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
 
       existing.name = nextName;
       existing.nameAr = nextNameAr;
+      existing.code = nextCode;
+      existing.appName = nextAppName;
+      existing.workSiteLabel = nextWorkSiteLabel;
       existing.registrationNumber = nextRegNo;
       existing.address = nextAddress;
       existing.contactEmail = nextContactEmail;
@@ -443,6 +545,76 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
           hasPassword: Boolean(es.hasPassword || existing.emailSettings.hasPassword),
         };
       }
+      if (photoSettings && typeof photoSettings === 'object') {
+        const ps = photoSettings as Record<string, unknown>;
+        const curPs = existing.photoSettings ?? {
+          chinCropRatio: 0.7,
+          chinCropRationale:
+            'Derived from ~15 cm of upper-chest clearance below the chin divided by ~21.5 cm average adult head height (15 / 21.5 = 0.70), framing head, neck, shoulders, and upper chest at 4:5 (600x750 px).',
+          maxUploadBytes: 2 * 1024 * 1024,
+          outputWidth: 600,
+          outputHeight: 750,
+          requireHrApproval: false,
+          consentLine:
+            'Your photo is used only for employee profiles, attendance cards, and team directories — never for facial recognition.',
+        };
+        let nextRatio = curPs.chinCropRatio;
+        if (ps.chinCropRatio !== undefined) {
+          const num = Number(ps.chinCropRatio);
+          if (!Number.isFinite(num) || num < 0.35 || num > 1.5) {
+            res.status(400).json({
+              error: 'Chin crop ratio must be between 0.35 and 1.50 (default 0.70 ≈ 15 cm below chin)',
+              code: 'INVALID_CHIN_CROP_RATIO',
+            });
+            return;
+          }
+          nextRatio = Number(num.toFixed(2));
+        }
+        existing.photoSettings = {
+          ...curPs,
+          chinCropRatio: nextRatio,
+          requireHrApproval:
+            ps.requireHrApproval !== undefined ? Boolean(ps.requireHrApproval) : curPs.requireHrApproval,
+          ...(typeof ps.consentLine === 'string' && ps.consentLine.trim()
+            ? { consentLine: ps.consentLine.trim() }
+            : {}),
+        };
+      }
+      if (attendanceWorkflow && typeof attendanceWorkflow === 'object') {
+        const aw = attendanceWorkflow as Record<string, unknown>;
+        const curAw = existing.attendanceWorkflow ?? {
+          approvalStages: 2,
+          fieldActivityApprover: 'ProjectManager' as const,
+        };
+        let nextStages: 1 | 2 = curAw.approvalStages;
+        if (aw.approvalStages !== undefined) {
+          const st = Number(aw.approvalStages);
+          if (st !== 1 && st !== 2) {
+            res.status(400).json({
+              error: 'Attendance approval stages must be 1 or 2',
+              code: 'INVALID_APPROVAL_STAGES',
+            });
+            return;
+          }
+          nextStages = st;
+        }
+        let nextApprover = curAw.fieldActivityApprover;
+        if (aw.fieldActivityApprover !== undefined) {
+          const appr = String(aw.fieldActivityApprover);
+          if (appr !== 'ProjectManager' && appr !== 'ProjectAdmin' && appr !== 'HR') {
+            res.status(400).json({
+              error: 'Field activity approver must be ProjectManager, ProjectAdmin, or HR',
+              code: 'INVALID_FIELD_ACTIVITY_APPROVER',
+            });
+            return;
+          }
+          nextApprover = appr;
+        }
+        existing.attendanceWorkflow = {
+          approvalStages: nextStages,
+          fieldActivityApprover: nextApprover,
+        };
+      }
 
       existing.updatedAtUtc = new Date().toISOString();
       await store.updateCompany(existing);
@@ -458,7 +630,7 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
         after: sanitizeProfileSnapshot(existing),
         reason: typeof reason === 'string' && reason.trim() ? reason.trim() : 'Company profile updated',
       });
-      res.json(withCompanyLogoUrl(existing));
+      res.json(sanitizeCompanyForClient(existing));
     }),
   );
 
@@ -545,7 +717,7 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
         reason: 'Company logo updated',
       });
 
-      res.json(withCompanyLogoUrl(existing));
+      res.json(sanitizeCompanyForClient(existing));
     }),
   );
 
@@ -595,7 +767,7 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
         reason: 'Company logo removed',
       });
 
-      res.json(withCompanyLogoUrl(existing));
+      res.json(sanitizeCompanyForClient(existing));
     }),
   );
 

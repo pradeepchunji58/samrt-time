@@ -53,10 +53,15 @@ func TestIdentityWrongPasswordLockoutExpiryRevocationAndCrossCompany(t *testing.
 		t.Fatalf("locked account must reject even correct password, got %v", err)
 	}
 
-	// Cross-company login denied
+	// Wrong company code returns identical generic ErrInvalidCredentials
 	now = now.Add(16 * time.Minute)
-	if _, err := svc.Login(ctx, "comp-b", "EMP-101", "CorrectPass#2026", "Chrome", "10.0.0.1"); err == nil {
-		t.Fatal("expected cross-company login rejection")
+	if _, err := svc.Login(ctx, "unknown-co", "EMP-101", "CorrectPass#2026", "Chrome", "10.0.0.1"); !errors.Is(err, domain.ErrInvalidCredentials) {
+		t.Fatalf("expected generic ErrInvalidCredentials for unknown company, got %v", err)
+	}
+
+	// Cross-company login denied with identical generic ErrInvalidCredentials (no leak)
+	if _, err := svc.Login(ctx, "comp-b", "EMP-101", "CorrectPass#2026", "Chrome", "10.0.0.1"); !errors.Is(err, domain.ErrInvalidCredentials) {
+		t.Fatalf("expected generic ErrInvalidCredentials for cross-company login, got %v", err)
 	}
 
 	// Successful login with employeeCode

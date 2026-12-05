@@ -23,4 +23,9 @@ type AttendanceRepository interface {
 	ListMonthLocks(ctx context.Context) ([]domain.MonthLock, error)
 	CreateLeave(ctx context.Context, l domain.LeaveEntry) error
 	ListLeaves(ctx context.Context, employeeID string) ([]domain.LeaveEntry, error)
+
+	CreateFieldActivity(ctx context.Context, fa domain.FieldActivityRequest) error
+	GetFieldActivity(ctx context.Context, id string) (domain.FieldActivityRequest, error)
+	ListFieldActivities(ctx context.Context) ([]domain.FieldActivityRequest, error)
+	UpdateFieldActivity(ctx context.Context, fa domain.FieldActivityRequest) error
 }

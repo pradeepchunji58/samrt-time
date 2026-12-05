@@ -90,3 +90,32 @@ func (r *EmployeeRepo) List(ctx context.Context, searchHash string, textQuery st
 	}
 	return out, nil
 }
+
+func (r *EmployeeRepo) UpdateProfile(ctx context.Context, e domain.Employee) error {
+	cid, err := tenant.RequireCompanyID(ctx)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cur, ok := r.items[e.ID]
+	if !ok || cur.CompanyID != cid {
+		return domain.ErrEmployeeNotFound
+	}
+	cur.FullName = e.FullName
+	cur.FullNameAR = e.FullNameAR
+	cur.Department = e.Department
+	cur.JobTitle = e.JobTitle
+	cur.PhotoFileID = e.PhotoFileID
+	cur.OriginalPhotoFileID = e.OriginalPhotoFileID
+	cur.ProcessedPhotoFileID = e.ProcessedPhotoFileID
+	cur.PhotoStatus = e.PhotoStatus
+	cur.PhotoConsentAcceptedAtUTC = e.PhotoConsentAcceptedAtUTC
+	cur.PhotoConsentVersion = e.PhotoConsentVersion
+	cur.AssignedProjectIDs = append([]string(nil), e.AssignedProjectIDs...)
+	cur.MobileEncrypted = e.MobileEncrypted
+	cur.MobileHash = e.MobileHash
+	cur.MobileMasked = e.MobileMasked
+	r.items[e.ID] = cur
+	return nil
+}

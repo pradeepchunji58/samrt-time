@@ -42,8 +42,9 @@ function emptyDraft(mode: 'first-run' | 'add-company'): WizardDraftPayload {
     database: { adapter: 'memory', mongoDb: 'smart_attendance', mysqlHost: '', mysqlPort: 3306, mysqlDatabase: 'time_db', mysqlUser: '' },
     admin: { fullName: mode === 'first-run' ? 'Amina Al-Mansoor' : '', email: '', password: '' },
     company: {
-      name: mode === 'first-run' ? 'Arabian Desert Operations' : '',
-      slug: mode === 'first-run' ? 'arabian-desert-ops' : '',
+      name: mode === 'first-run' ? 'Demo' : '',
+      slug: mode === 'first-run' ? 'demo' : '',
+      code: mode === 'first-run' ? 'DEMO' : '',
       defaultTimezone: 'Asia/Riyadh',
       defaultLanguage: 'en',
       weekendDays: ['FRI', 'SAT'],
@@ -593,10 +594,24 @@ export function OnboardingWizard({ mode, lang, modules, onCompleted, onCancel }:
                 label={t.companySlug}
                 value={draft.company.slug}
                 onChange={(e) => setDraft((prev) => ({ ...prev, company: { ...prev.company, slug: e.target.value } }))}
-                placeholder="red-sea-grid"
+                placeholder="acme-ops"
                 required
               />
             </div>
+
+            <TextField
+              id="wiz-comp-code"
+              label={t.companyCodeRuleLabel}
+              value={draft.company.code || ''}
+              onChange={(e) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  company: { ...prev.company, code: e.target.value.toUpperCase() },
+                }))
+              }
+              placeholder="ACME"
+              maxLength={5}
+            />
 
             <div className={styles.twoCol}>
               <SelectField

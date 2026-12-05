@@ -128,6 +128,162 @@ export interface MonthLock {
   lockedAtUtc: string;
 }
 
+export type DailyApprovalState =
+  | 'Pending'
+  | 'Approved by Project Admin'
+  | 'Approved by Project Manager'
+  | 'Rejected'
+  | 'Returned';
+
+export type ApprovalExceptionCode =
+  | 'outside_zone'
+  | 'field_activity'
+  | 'missing_punch'
+  | 'low_accuracy'
+  | 'flagged_risk';
+
+export interface DailyApprovalCorrection {
+  id: string;
+  correctedBy: string;
+  correctedByName: string;
+  correctedByRole: string;
+  correctedAtUtc: string;
+  previousState: DailyApprovalState;
+  nextState: DailyApprovalState;
+  reason: string;
+}
+
+export interface DailyApprovalRecord {
+  id: string;
+  companyId: string;
+  employeeId: string;
+  employeeName: string;
+  employeeCode?: string;
+  workSiteId: string;
+  workSiteName: string;
+  workDateLocal: string; // YYYY-MM-DD
+  attendanceRecordId?: string;
+  state: DailyApprovalState;
+  stagesRequired: 1 | 2;
+  exceptionFlags: ApprovalExceptionCode[];
+  hasException: boolean;
+  workedMinutes: number;
+  source?: PunchSourceType;
+  stage1By?: string;
+  stage1ByName?: string;
+  stage1AtUtc?: string;
+  stage2By?: string;
+  stage2ByName?: string;
+  stage2AtUtc?: string;
+  returnedBy?: string;
+  returnedByName?: string;
+  returnedComment?: string;
+  returnedAtUtc?: string;
+  rejectedBy?: string;
+  rejectedByName?: string;
+  rejectedReason?: string;
+  rejectedAtUtc?: string;
+  lockedForPayroll: boolean;
+  corrections: DailyApprovalCorrection[];
+  updatedAtUtc: string;
+}
+
+export type FieldActivityCategory = 'Field visit' | 'Government office' | 'Client site' | 'Other';
+export const FIELD_ACTIVITY_CATEGORIES: FieldActivityCategory[] = [
+  'Field visit',
+  'Government office',
+  'Client site',
+  'Other',
+];
+export type FieldActivityStatus = 'Pending' | 'Approved' | 'Rejected';
+
+export interface FieldActivityRequest {
+  id: string;
+  companyId: string;
+  employeeId: string;
+  employeeName: string;
+  employeeCode?: string;
+  workSiteId: string;
+  workSiteName: string;
+  workDateLocal: string;
+  punchId?: string;
+  attendanceRecordId?: string;
+  punchType: PunchType;
+  category: FieldActivityCategory;
+  comment: string;
+  attachmentFileId?: string;
+  attachmentName?: string;
+  attachmentDataUrl?: string;
+  latitude?: number;
+  longitude?: number;
+  distanceMeters?: number | null;
+  status: FieldActivityStatus;
+  approverRole: 'ProjectManager' | 'ProjectAdmin' | 'HR';
+  reviewedBy?: string;
+  reviewedByName?: string;
+  reviewComment?: string;
+  reviewedAtUtc?: string;
+  createdAtUtc: string;
+}
+
+export interface WorkflowNotification {
+  id: string;
+  companyId: string;
+  recipientUserId: string;
+  title: string;
+  message: string;
+  category: 'field_activity' | 'approval' | 'photo';
+  relatedId?: string;
+  createdAtUtc: string;
+  readAtUtc?: string;
+}
+
+function parseIpv4Int(rawIp: string): number | null {
+  let clean = rawIp.trim();
+  if (clean.startsWith('::ffff:')) {
+    clean = clean.slice(7);
+  }
+  if (clean === '::1') clean = '127.0.0.1';
+  const parts = clean.split('.');
+  if (parts.length !== 4) return null;
+  let num = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const oct = Number(part);
+    if (oct < 0 || oct > 255) return null;
+    num = (num << 8) | oct;
+  }
+  return num >>> 0;
+}
+
+export function isValidCidrOrIp(cidr: string): boolean {
+  const clean = cidr.trim();
+  if (!clean) return false;
+  const [ipPart, prefixPart] = clean.split('/');
+  if (parseIpv4Int(ipPart) === null) return false;
+  if (prefixPart === undefined) return true;
+  if (!/^\d{1,2}$/.test(prefixPart)) return false;
+  const prefix = Number(prefixPart);
+  return prefix >= 0 && prefix <= 32;
+}
+
+export function isIpInCidr(ip: string, cidr: string): boolean {
+  const ipNum = parseIpv4Int(ip);
+  if (ipNum === null) return false;
+  const [netPart, prefixPart] = cidr.trim().split('/');
+  const netNum = parseIpv4Int(netPart);
+  if (netNum === null) return false;
+  const prefix = prefixPart === undefined ? 32 : Number(prefixPart);
+  if (!Number.isFinite(prefix) || prefix < 0 || prefix > 32) return false;
+  const mask = prefix === 0 ? 0 : (~0 << (32 - prefix)) >>> 0;
+  return (ipNum & mask) === (netNum & mask);
+}
+
+export function isIpAllowedInCidrs(clientIp: string, cidrs?: string[]): boolean {
+  if (!cidrs || cidrs.length === 0) return false;
+  return cidrs.some((cidr) => isIpInCidr(clientIp, cidr));
+}
+
 export function getLocalMinutesOfDay(utcIso: string, timeZone: string): { dateStr: string; minutes: number } {
   const date = new Date(utcIso);
   const dateParts = new Intl.DateTimeFormat('en-CA', {
@@ -154,6 +310,7 @@ export function evaluateDailyAttendance(params: {
   schedule: ResolvedEmployeeSchedule;
   punches: RawPunchEvent[];
   onLeave: boolean;
+  fieldActivities?: FieldActivityRequest[];
   nowUtc?: string;
 }): {
   status: DailyAttendanceStatus;
@@ -166,7 +323,7 @@ export function evaluateDailyAttendance(params: {
   lastCheckOutUtc: string | null;
   needsReview: boolean;
 } {
-  const { schedule, punches, onLeave } = params;
+  const { schedule, punches, onLeave, fieldActivities } = params;
   const sorted = [...punches].sort((a, b) => a.serverTimeUtc.localeCompare(b.serverTimeUtc));
 
   if (onLeave) {
@@ -244,7 +401,24 @@ export function evaluateDailyAttendance(params: {
     }
   }
 
-  const needsReview = sorted.some((p) => p.needsReview || p.autoClosed || p.riskFlags.length > 0);
+  const hasApprovedFieldActivity = Boolean(
+    fieldActivities?.some((fa) => fa.status === 'Approved'),
+  );
+  const hasRejectedFieldActivity = Boolean(
+    fieldActivities?.some((fa) => fa.status === 'Rejected'),
+  );
+  const hasUnresolvedRisk = sorted.some((p) => {
+    if (p.autoClosed) return true;
+    if (p.riskFlags.length === 0 && !p.needsReview) return false;
+    const onlyZoneFlags = p.riskFlags.every(
+      (f) => f === 'outside_zone' || f === 'outside_geofence' || f === 'remote_no_biometric' || f === 'field_activity',
+    );
+    if (onlyZoneFlags && hasApprovedFieldActivity && !hasRejectedFieldActivity) {
+      return false;
+    }
+    return true;
+  });
+  const needsReview = hasRejectedFieldActivity || hasUnresolvedRisk;
 
   if (!firstCheckIn || !lastCheckOut) {
     return {
@@ -328,6 +502,9 @@ export class AttendanceEngineStore {
   private readonly summaries = new Map<string, DailyAttendanceSummary>();
   readonly leaves: LeaveRecord[] = [];
   readonly monthLocks = new Map<string, MonthLock>();
+  readonly dailyApprovals = new Map<string, DailyApprovalRecord>();
+  readonly fieldActivities = new Map<string, FieldActivityRequest>();
+  readonly notifications: WorkflowNotification[] = [];
 
   private summaryKey(companyId: string, employeeId: string, workDateLocal: string): string {
     return `${companyId}:${employeeId}:${workDateLocal}`;
@@ -439,10 +616,17 @@ export class AttendanceEngineStore {
         l.startDate <= params.workDateLocal &&
         l.endDate >= params.workDateLocal,
     );
+    const fieldActs = Array.from(this.fieldActivities.values()).filter(
+      (fa) =>
+        fa.companyId === params.companyId &&
+        fa.employeeId === params.employeeId &&
+        fa.workDateLocal === params.workDateLocal,
+    );
     const evalRes = evaluateDailyAttendance({
       schedule: params.schedule,
       punches,
       onLeave,
+      fieldActivities: fieldActs,
     });
     const k = this.summaryKey(params.companyId, params.employeeId, params.workDateLocal);
     const prev = this.summaries.get(k);
@@ -500,5 +684,303 @@ export class AttendanceEngineStore {
       }
     }
     return openCheckIns;
+  }
+
+  upsertDailyApproval(input: {
+    companyId: string;
+    employeeId: string;
+    employeeName: string;
+    employeeCode?: string;
+    workSiteId: string;
+    workSiteName: string;
+    workDateLocal: string;
+    attendanceRecordId?: string;
+    stagesRequired: 1 | 2;
+    exceptionFlags?: ApprovalExceptionCode[];
+    workedMinutes?: number;
+    source?: PunchSourceType;
+  }): DailyApprovalRecord {
+    const key = this.summaryKey(input.companyId, input.employeeId, input.workDateLocal);
+    const prev = this.dailyApprovals.get(key);
+    const mergedFlags = Array.from(new Set([...(prev?.exceptionFlags ?? []), ...(input.exceptionFlags ?? [])]));
+    const nowIso = new Date().toISOString();
+    const record: DailyApprovalRecord = {
+      id: prev?.id ?? uuidv7(),
+      companyId: input.companyId,
+      employeeId: input.employeeId,
+      employeeName: input.employeeName,
+      employeeCode: input.employeeCode ?? prev?.employeeCode,
+      workSiteId: input.workSiteId,
+      workSiteName: input.workSiteName,
+      workDateLocal: input.workDateLocal,
+      attendanceRecordId: input.attendanceRecordId ?? prev?.attendanceRecordId,
+      state: prev?.state ?? 'Pending',
+      stagesRequired: input.stagesRequired,
+      exceptionFlags: mergedFlags,
+      hasException: mergedFlags.length > 0,
+      workedMinutes: input.workedMinutes ?? prev?.workedMinutes ?? 0,
+      source: input.source ?? prev?.source,
+      stage1By: prev?.stage1By,
+      stage1ByName: prev?.stage1ByName,
+      stage1AtUtc: prev?.stage1AtUtc,
+      stage2By: prev?.stage2By,
+      stage2ByName: prev?.stage2ByName,
+      stage2AtUtc: prev?.stage2AtUtc,
+      returnedBy: prev?.returnedBy,
+      returnedByName: prev?.returnedByName,
+      returnedComment: prev?.returnedComment,
+      returnedAtUtc: prev?.returnedAtUtc,
+      rejectedBy: prev?.rejectedBy,
+      rejectedByName: prev?.rejectedByName,
+      rejectedReason: prev?.rejectedReason,
+      rejectedAtUtc: prev?.rejectedAtUtc,
+      lockedForPayroll: prev?.lockedForPayroll ?? false,
+      corrections: prev?.corrections ?? [],
+      updatedAtUtc: nowIso,
+    };
+    this.dailyApprovals.set(key, record);
+    return record;
+  }
+
+  listDailyApprovals(params: {
+    companyId: string;
+    allowedProjectIds?: Set<string> | null;
+    workSiteId?: string;
+    dateFrom?: string;
+    dateTo?: string;
+    state?: DailyApprovalState;
+  }): DailyApprovalRecord[] {
+    return Array.from(this.dailyApprovals.values())
+      .filter((item) => {
+        if (item.companyId !== params.companyId) return false;
+        if (params.allowedProjectIds && !params.allowedProjectIds.has(item.workSiteId)) return false;
+        if (params.workSiteId && item.workSiteId !== params.workSiteId) return false;
+        if (params.dateFrom && item.workDateLocal < params.dateFrom) return false;
+        if (params.dateTo && item.workDateLocal > params.dateTo) return false;
+        if (params.state && item.state !== params.state) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        // Exceptions appear FIRST in Stage 1 review queue
+        if (a.hasException !== b.hasException) return a.hasException ? -1 : 1;
+        if (a.workDateLocal !== b.workDateLocal) return b.workDateLocal.localeCompare(a.workDateLocal);
+        return a.employeeName.localeCompare(b.employeeName);
+      });
+  }
+
+  approveStage1(params: {
+    companyId: string;
+    id: string;
+    actorUserId: string;
+    actorName: string;
+    stagesRequired: 1 | 2;
+  }): { ok: true; record: DailyApprovalRecord } | { ok: false; code: string; error: string } {
+    const rec = Array.from(this.dailyApprovals.values()).find(
+      (r) => r.companyId === params.companyId && r.id === params.id,
+    );
+    if (!rec) return { ok: false, code: 'NOT_FOUND', error: 'Daily approval record not found' };
+    if (rec.lockedForPayroll) {
+      return { ok: false, code: 'LOCKED_FOR_PAYROLL', error: 'Day is locked for payroll; use reasoned correction' };
+    }
+    const nowIso = new Date().toISOString();
+    rec.stage1By = params.actorUserId;
+    rec.stage1ByName = params.actorName;
+    rec.stage1AtUtc = nowIso;
+    rec.returnedBy = undefined;
+    rec.returnedByName = undefined;
+    rec.returnedComment = undefined;
+    rec.returnedAtUtc = undefined;
+    if (params.stagesRequired === 1) {
+      rec.state = 'Approved by Project Manager';
+      rec.stage2By = params.actorUserId;
+      rec.stage2ByName = params.actorName;
+      rec.stage2AtUtc = nowIso;
+      rec.lockedForPayroll = true;
+    } else {
+      rec.state = 'Approved by Project Admin';
+    }
+    rec.updatedAtUtc = nowIso;
+    return { ok: true, record: rec };
+  }
+
+  approveStage2(params: {
+    companyId: string;
+    ids: string[];
+    actorUserId: string;
+    actorName: string;
+  }): { updated: DailyApprovalRecord[]; skipped: Array<{ id: string; reason: string }> } {
+    const updated: DailyApprovalRecord[] = [];
+    const skipped: Array<{ id: string; reason: string }> = [];
+    const nowIso = new Date().toISOString();
+    for (const id of params.ids) {
+      const rec = Array.from(this.dailyApprovals.values()).find(
+        (r) => r.companyId === params.companyId && r.id === id,
+      );
+      if (!rec) {
+        skipped.push({ id, reason: 'Not found' });
+        continue;
+      }
+      if (rec.lockedForPayroll) {
+        skipped.push({ id, reason: 'Already locked for payroll' });
+        continue;
+      }
+      if (rec.stagesRequired === 2 && rec.state !== 'Approved by Project Admin') {
+        skipped.push({ id, reason: `Stage 1 Project Admin approval required first (current state: ${rec.state})` });
+        continue;
+      }
+      rec.state = 'Approved by Project Manager';
+      rec.stage2By = params.actorUserId;
+      rec.stage2ByName = params.actorName;
+      rec.stage2AtUtc = nowIso;
+      rec.lockedForPayroll = true;
+      rec.updatedAtUtc = nowIso;
+      updated.push(rec);
+    }
+    return { updated, skipped };
+  }
+
+  returnToProjectAdmin(params: {
+    companyId: string;
+    id: string;
+    actorUserId: string;
+    actorName: string;
+    comment: string;
+  }): { ok: true; record: DailyApprovalRecord } | { ok: false; code: string; error: string } {
+    const rec = Array.from(this.dailyApprovals.values()).find(
+      (r) => r.companyId === params.companyId && r.id === params.id,
+    );
+    if (!rec) return { ok: false, code: 'NOT_FOUND', error: 'Daily approval record not found' };
+    if (rec.lockedForPayroll) {
+      return { ok: false, code: 'LOCKED_FOR_PAYROLL', error: 'Day is locked for payroll; use reasoned correction' };
+    }
+    const nowIso = new Date().toISOString();
+    rec.state = 'Returned';
+    rec.returnedBy = params.actorUserId;
+    rec.returnedByName = params.actorName;
+    rec.returnedComment = params.comment.trim();
+    rec.returnedAtUtc = nowIso;
+    rec.updatedAtUtc = nowIso;
+    return { ok: true, record: rec };
+  }
+
+  rejectDailyApproval(params: {
+    companyId: string;
+    id: string;
+    actorUserId: string;
+    actorName: string;
+    reason: string;
+  }): { ok: true; record: DailyApprovalRecord } | { ok: false; code: string; error: string } {
+    const rec = Array.from(this.dailyApprovals.values()).find(
+      (r) => r.companyId === params.companyId && r.id === params.id,
+    );
+    if (!rec) return { ok: false, code: 'NOT_FOUND', error: 'Daily approval record not found' };
+    if (rec.lockedForPayroll) {
+      return { ok: false, code: 'LOCKED_FOR_PAYROLL', error: 'Day is locked for payroll; use reasoned correction' };
+    }
+    const nowIso = new Date().toISOString();
+    rec.state = 'Rejected';
+    rec.rejectedBy = params.actorUserId;
+    rec.rejectedByName = params.actorName;
+    rec.rejectedReason = params.reason.trim();
+    rec.rejectedAtUtc = nowIso;
+    rec.updatedAtUtc = nowIso;
+    return { ok: true, record: rec };
+  }
+
+  correctLockedApproval(params: {
+    companyId: string;
+    id: string;
+    actorUserId: string;
+    actorName: string;
+    actorRole: string;
+    nextState: DailyApprovalState;
+    reason: string;
+  }): { ok: true; record: DailyApprovalRecord } | { ok: false; code: string; error: string } {
+    const rec = Array.from(this.dailyApprovals.values()).find(
+      (r) => r.companyId === params.companyId && r.id === params.id,
+    );
+    if (!rec) return { ok: false, code: 'NOT_FOUND', error: 'Daily approval record not found' };
+    const cleanReason = params.reason.trim();
+    if (cleanReason.length < 5) {
+      return { ok: false, code: 'REASON_REQUIRED', error: 'A detailed correction reason (at least 5 characters) is required' };
+    }
+    const nowIso = new Date().toISOString();
+    const prev = rec.state;
+    rec.corrections.push({
+      id: uuidv7(),
+      correctedBy: params.actorUserId,
+      correctedByName: params.actorName,
+      correctedByRole: params.actorRole,
+      correctedAtUtc: nowIso,
+      previousState: prev,
+      nextState: params.nextState,
+      reason: cleanReason,
+    });
+    rec.state = params.nextState;
+    rec.lockedForPayroll = params.nextState === 'Approved by Project Manager';
+    rec.updatedAtUtc = nowIso;
+    return { ok: true, record: rec };
+  }
+
+  createFieldActivity(input: Omit<FieldActivityRequest, 'id' | 'status' | 'createdAtUtc'>): FieldActivityRequest {
+    const rec: FieldActivityRequest = {
+      ...input,
+      id: uuidv7(),
+      status: 'Pending',
+      createdAtUtc: new Date().toISOString(),
+    };
+    this.fieldActivities.set(rec.id, rec);
+    return rec;
+  }
+
+  listFieldActivities(params: {
+    companyId: string;
+    allowedProjectIds?: Set<string> | null;
+    employeeId?: string;
+    status?: FieldActivityStatus;
+  }): FieldActivityRequest[] {
+    return Array.from(this.fieldActivities.values())
+      .filter((fa) => {
+        if (fa.companyId !== params.companyId) return false;
+        if (params.allowedProjectIds && !params.allowedProjectIds.has(fa.workSiteId)) return false;
+        if (params.employeeId && fa.employeeId !== params.employeeId) return false;
+        if (params.status && fa.status !== params.status) return false;
+        return true;
+      })
+      .sort((a, b) => b.createdAtUtc.localeCompare(a.createdAtUtc));
+  }
+
+  reviewFieldActivity(params: {
+    companyId: string;
+    id: string;
+    decision: 'Approved' | 'Rejected';
+    actorUserId: string;
+    actorName: string;
+    comment?: string;
+  }): { ok: true; record: FieldActivityRequest } | { ok: false; code: string; error: string } {
+    const rec = this.fieldActivities.get(params.id);
+    if (!rec || rec.companyId !== params.companyId) {
+      return { ok: false, code: 'NOT_FOUND', error: 'Field activity request not found' };
+    }
+    rec.status = params.decision;
+    rec.reviewedBy = params.actorUserId;
+    rec.reviewedByName = params.actorName;
+    rec.reviewComment = params.comment?.trim() || undefined;
+    rec.reviewedAtUtc = new Date().toISOString();
+    return { ok: true, record: rec };
+  }
+
+  pushNotification(n: Omit<WorkflowNotification, 'id' | 'createdAtUtc'>): WorkflowNotification {
+    const entry: WorkflowNotification = {
+      ...n,
+      id: uuidv7(),
+      createdAtUtc: new Date().toISOString(),
+    };
+    this.notifications.unshift(entry);
+    return entry;
+  }
+
+  listNotifications(companyId: string, userId: string): WorkflowNotification[] {
+    return this.notifications.filter((n) => n.companyId === companyId && n.recipientUserId === userId);
   }
 }

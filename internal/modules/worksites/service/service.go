@@ -27,15 +27,17 @@ func NewService(repo repository.WorkSiteRepository, unit uow.UnitOfWork, bus eve
 }
 
 type CreateInput struct {
-	Name             string
-	SiteType         domain.SiteType
-	Timezone         string
-	Latitude         float64
-	Longitude        float64
-	RadiusMeters     int
-	VerificationMode domain.VerificationMode
-	ShiftStartLocal  string
-	ShiftEndLocal    string
+	Name                string
+	SiteType            domain.SiteType
+	Timezone            string
+	Latitude            float64
+	Longitude           float64
+	RadiusMeters        int
+	VerificationMode    domain.VerificationMode
+	WebPunchPolicy      domain.WebPunchPolicy
+	AllowedNetworkCIDRs []string
+	ShiftStartLocal     string
+	ShiftEndLocal       string
 }
 
 func (s *Service) Create(ctx context.Context, in CreateInput) (domain.WorkSite, error) {
@@ -66,20 +68,26 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (domain.WorkSite, 
 	if endLocal == "" {
 		endLocal = "17:00"
 	}
+	webPolicy := in.WebPunchPolicy
+	if webPolicy != domain.WebPunchAllow && webPolicy != domain.WebPunchAllowNetworkOnly && webPolicy != domain.WebPunchRequireMobileApp {
+		webPolicy = domain.WebPunchAllow
+	}
 	ws := domain.WorkSite{
-		ID:               id.MustNewV7(),
-		CompanyID:        cid,
-		Name:             name,
-		SiteType:         in.SiteType,
-		Timezone:         tz,
-		Latitude:         in.Latitude,
-		Longitude:        in.Longitude,
-		RadiusMeters:     radius,
-		VerificationMode: in.VerificationMode,
-		ShiftStartLocal:  startLocal,
-		ShiftEndLocal:    endLocal,
-		Active:           true,
-		CreatedAtUTC:     time.Now().UTC(),
+		ID:                  id.MustNewV7(),
+		CompanyID:           cid,
+		Name:                name,
+		SiteType:            in.SiteType,
+		Timezone:            tz,
+		Latitude:            in.Latitude,
+		Longitude:           in.Longitude,
+		RadiusMeters:        radius,
+		VerificationMode:    in.VerificationMode,
+		WebPunchPolicy:      webPolicy,
+		AllowedNetworkCIDRs: append([]string(nil), in.AllowedNetworkCIDRs...),
+		ShiftStartLocal:     startLocal,
+		ShiftEndLocal:       endLocal,
+		Active:              true,
+		CreatedAtUTC:        time.Now().UTC(),
 	}
 	err = s.uow.Do(ctx, func(txCtx context.Context) error {
 		if err := s.repo.Create(txCtx, ws); err != nil {
@@ -102,11 +110,35 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (domain.WorkSite, 
 }
 
 func (s *Service) GetByID(ctx context.Context, id string) (domain.WorkSite, error) {
-	return s.repo.GetByID(ctx, id)
+	ws, err := s.repo.GetByID(ctx, id)
+	if err != nil {
+		return domain.WorkSite{}, err
+	}
+	if actor, ok := security.PrincipalFromContext(ctx); ok {
+		if allowed := security.AllowedProjectMap(actor); allowed != nil && !allowed[ws.ID] {
+			return domain.WorkSite{}, domain.ErrWorkSiteNotFound
+		}
+	}
+	return ws, nil
 }
 
 func (s *Service) List(ctx context.Context) ([]domain.WorkSite, error) {
-	return s.repo.List(ctx)
+	items, err := s.repo.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if actor, ok := security.PrincipalFromContext(ctx); ok {
+		if allowed := security.AllowedProjectMap(actor); allowed != nil {
+			filtered := make([]domain.WorkSite, 0, len(items))
+			for _, it := range items {
+				if allowed[it.ID] {
+					filtered = append(filtered, it)
+				}
+			}
+			return filtered, nil
+		}
+	}
+	return items, nil
 }
 
 func (s *Service) UpsertByName(ctx context.Context, in CreateInput) (domain.WorkSite, error) {

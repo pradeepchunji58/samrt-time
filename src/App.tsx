@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { api, clearAuthMemory, isDirectWorkspace, setActiveCompanyHeader, tryRestoreSession } from './api/client';
 import { ForcePasswordChangeModal } from './components/ForcePasswordChangeModal';
 import { Layout } from './components/Layout';
+import { PhotoPipelineModal } from './components/PhotoPipelineModal';
 import { RouteGuard } from './components/RouteGuard';
 import { SessionDevicesModal } from './components/SessionDevicesModal';
 import type { Lang } from './i18n/translations';
@@ -16,6 +17,7 @@ import { InvitationsOnboardingPage } from './pages/InvitationsOnboardingPage';
 import { MonitoringPage } from './pages/MonitoringPage';
 import { SchedulingPage } from './pages/SchedulingPage';
 import { SetupOrLoginPage } from './pages/SetupOrLoginPage';
+import { SystemUpdatesPage } from './pages/SystemUpdatesPage';
 import { WorkSitesPage } from './pages/WorkSitesPage';
 import type {
   AttendanceRecord,
@@ -25,11 +27,20 @@ import type {
   MenuEntry,
   ModuleDescriptor,
   Principal,
+  ThemeMode,
   WorkSite,
 } from './types/api';
+import {
+  applyThemeMode,
+  getStoredThemeMode,
+  isValidThemeMode,
+  setStoredThemeMode,
+  subscribeSystemTheme,
+} from './utils/theme';
 
 export default function App() {
   const [lang, setLang] = useState<Lang>('en');
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => getStoredThemeMode());
   const [booting, setBooting] = useState(true);
   const [needsBootstrap, setNeedsBootstrap] = useState(false);
   const [user, setUser] = useState<Principal | null>(null);
@@ -46,11 +57,36 @@ export default function App() {
   const [auditNextCursor, setAuditNextCursor] = useState<string | undefined>(undefined);
   const [loadingData, setLoadingData] = useState(false);
   const [securityOpen, setSecurityOpen] = useState(false);
+  const [photoModalTarget, setPhotoModalTarget] = useState<{
+    userId: string | 'me';
+    name: string;
+    currentPhotoUrl?: string | null;
+  } | null>(null);
 
   useEffect(() => {
     document.documentElement.lang = lang;
     document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
   }, [lang]);
+
+  useEffect(() => {
+    applyThemeMode(themeMode);
+    if (themeMode !== 'system') return;
+    return subscribeSystemTheme(() => {
+      applyThemeMode('system');
+    });
+  }, [themeMode]);
+
+  const handleChangeTheme = useCallback(
+    (nextMode: ThemeMode) => {
+      setThemeMode(nextMode);
+      setStoredThemeMode(nextMode);
+      applyThemeMode(nextMode);
+      if (user && !isDirectWorkspace()) {
+        void api.updatePreferences(nextMode).catch(() => undefined);
+      }
+    },
+    [user],
+  );
 
   const loadWorkspaceData = useCallback(async (companyIdOverride?: string) => {
     setLoadingData(true);
@@ -58,6 +94,11 @@ export default function App() {
       setActiveCompanyHeader(companyIdOverride || null);
       const [meRes, modRes, compRes] = await Promise.all([api.me(), api.modules(), api.companies()]);
       setUser(meRes.user);
+      if (isValidThemeMode(meRes.user.themePreference)) {
+        setThemeMode(meRes.user.themePreference);
+        setStoredThemeMode(meRes.user.themePreference);
+        applyThemeMode(meRes.user.themePreference);
+      }
       setMenu(meRes.menu);
       setModules(modRes.items);
       setCompanies(compRes.items);
@@ -89,7 +130,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    async function restoreOrDirect() {
+    async function restoreSession() {
       const ok = await tryRestoreSession();
       if (ok) {
         try {
@@ -99,11 +140,6 @@ export default function App() {
           clearAuthMemory();
         }
       }
-      const directUser = await api.enterDirectWorkspace('SuperAdmin').catch(() => null);
-      if (directUser) {
-        setActiveCompanyHeader(directUser.companyId);
-        await loadWorkspaceData(directUser.companyId);
-      }
     }
 
     async function init() {
@@ -112,13 +148,13 @@ export default function App() {
         if (status) {
           setNeedsBootstrap(status.needsSetup);
           if (!status.needsSetup) {
-            await restoreOrDirect();
+            await restoreSession();
           }
         } else {
           const fallback = await api.bootstrapStatus();
           setNeedsBootstrap(fallback.needsBootstrap);
           if (!fallback.needsBootstrap) {
-            await restoreOrDirect();
+            await restoreSession();
           }
         }
       } catch {
@@ -185,11 +221,20 @@ export default function App() {
     setActiveCompanyHeader(null);
     setUser(null);
     setSecurityOpen(false);
+    setPhotoModalTarget(null);
     setActivePath('/');
   }
 
+  const activeCompany = companies.find((c) => c.id === activeCompanyId) || companies[0];
+
+  useEffect(() => {
+    if (user && activeCompany) {
+      document.title = activeCompany.appName || 'Workspace';
+    }
+  }, [user, activeCompany]);
+
   if (booting) {
-    return <div style={{ padding: 32, color: 'var(--color-text-muted)' }}>Loading Smart Attendance...</div>;
+    return <div style={{ padding: 32, color: 'var(--color-text-muted)' }}>Loading Workspace...</div>;
   }
 
   if (!user) {
@@ -197,20 +242,21 @@ export default function App() {
       <SetupOrLoginPage
         lang={lang}
         onToggleLang={() => setLang((l) => (l === 'en' ? 'ar' : 'en'))}
+        themeMode={themeMode}
+        onChangeTheme={handleChangeTheme}
         needsBootstrap={needsBootstrap}
         onAuthenticated={handleAuthenticated}
-        onEnterDirectWorkspace={() => handleEnterDirectWorkspace('SuperAdmin')}
       />
     );
   }
-
-  const activeCompany = companies.find((c) => c.id === activeCompanyId) || companies[0];
 
   return (
     <>
       <Layout
         lang={lang}
         onToggleLang={() => setLang((l) => (l === 'en' ? 'ar' : 'en'))}
+        themeMode={themeMode}
+        onChangeTheme={handleChangeTheme}
         user={user}
         menu={menu}
         activePath={activePath}
@@ -221,6 +267,13 @@ export default function App() {
         directMode={isDirectWorkspace()}
         onSwitchDirectRole={(role) => void handleEnterDirectWorkspace(role)}
         onOpenSecurity={() => setSecurityOpen(true)}
+        onOpenPhoto={() =>
+          setPhotoModalTarget({
+            userId: 'me',
+            name: user.fullName,
+            currentPhotoUrl: user.processedPhotoUrl,
+          })
+        }
         onLogout={handleLogout}
       >
         {activePath === '/' && (
@@ -252,6 +305,7 @@ export default function App() {
               lang={lang}
               user={user}
               company={activeCompany}
+              workSites={workSites}
               records={attendance}
               loading={loadingData}
               onRefresh={() => loadWorkspaceData(activeCompanyId)}
@@ -327,6 +381,14 @@ export default function App() {
             />
           </RouteGuard>
         )}
+        {activePath === '/system/updates' && (
+          <SystemUpdatesPage
+            lang={lang}
+            user={user}
+            companies={companies}
+            onRefreshWorkspace={() => loadWorkspaceData(activeCompanyId)}
+          />
+        )}
       </Layout>
 
       <ForcePasswordChangeModal
@@ -340,6 +402,16 @@ export default function App() {
         lang={lang}
         open={securityOpen}
         onClose={() => setSecurityOpen(false)}
+      />
+
+      <PhotoPipelineModal
+        open={Boolean(photoModalTarget)}
+        targetUserId={photoModalTarget?.userId || 'me'}
+        targetName={photoModalTarget?.name || user.fullName}
+        currentPhotoUrl={photoModalTarget?.currentPhotoUrl}
+        canHrManage={['SuperAdmin', 'CompanyAdmin', 'HR'].includes(user.role)}
+        onClose={() => setPhotoModalTarget(null)}
+        onCompleted={() => void loadWorkspaceData(activeCompanyId)}
       />
     </>
   );

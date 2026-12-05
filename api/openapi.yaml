@@ -17,12 +17,13 @@ tags:
   - name: Employees
   - name: Attendance
   - name: Audit
+  - name: Mobile
 components:
   securitySchemes:
     BearerAuth:
       type: http
       scheme: bearer
-      bearerFormat: JWT
+      bearerFormat: Opaque SHA-256 Session Token (No JWT, Google, or SSO)
     CsrfHeader:
       type: apiKey
       in: header
@@ -252,7 +253,7 @@ components:
           format: email
         role:
           type: string
-          enum: [SuperAdmin, CompanyAdmin, HR, Manager, Employee]
+          enum: [SuperAdmin, CompanyAdmin, HR, ProjectAdmin, ProjectManager, Manager, Employee]
         department:
           type: string
         workSiteId:
@@ -350,6 +351,56 @@ components:
         occurredAtUtc:
           type: string
           format: date-time
+    MobileConfig:
+      type: object
+      required: [companyName, logoUrl, supportedLanguages, minimumAppVersion]
+      properties:
+        companyId: { type: string }
+        companyCode: { type: string, example: DEMO }
+        companyName: { type: string }
+        companyNameAr: { type: string }
+        appName: { type: string }
+        workSiteLabel: { type: string }
+        logoUrl: { type: string }
+        supportedLanguages:
+          type: array
+          items: { type: string, enum: [en, ar] }
+        minimumAppVersion: { type: string, example: "1.0.0" }
+        defaultLanguage: { type: string, enum: [en, ar] }
+        allowEmployeeId: { type: boolean }
+        allowEmail: { type: boolean }
+    MobileLoginRequest:
+      type: object
+      required: [employeeId, password]
+      properties:
+        companyCode: { type: string, description: Optional when server URL identifies the tenant }
+        employeeId: { type: string, description: Employee code or email }
+        password: { type: string, format: password }
+        deviceId: { type: string }
+        deviceLabel: { type: string }
+        platform: { type: string, enum: [ios, android, unknown] }
+        appVersion: { type: string }
+    MobilePrecheckRequest:
+      type: object
+      required: [latitude, longitude]
+      properties:
+        latitude: { type: number, format: double }
+        longitude: { type: number, format: double }
+        accuracy: { type: number, format: double }
+        workSiteId: { type: string }
+    MobilePunchRequest:
+      type: object
+      required: [type, latitude, longitude, idempotencyKey]
+      properties:
+        type: { type: string, enum: [check-in, check-out] }
+        latitude: { type: number, format: double }
+        longitude: { type: number, format: double }
+        accuracy: { type: number, format: double }
+        deviceTime: { type: string, format: date-time }
+        deviceId: { type: string }
+        mockedLocation: { type: boolean }
+        idempotencyKey: { type: string }
+        reason: { type: string }
 paths:
   /health:
     get:
@@ -799,3 +850,706 @@ paths:
                     type: string
                   hasMore:
                     type: boolean
+  /employees/{employeeId}/sessions:
+    get:
+      tags: [Employees, Mobile]
+      summary: HR/Admin inspect active and revoked web & mobile device sessions for an employee
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: employeeId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Employee device sessions
+  /employees/{employeeId}/sessions/{sessionId}:
+    delete:
+      tags: [Employees, Mobile]
+      summary: HR/Admin revoke an employee mobile or web device session
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      parameters:
+        - name: employeeId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: sessionId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Device session revoked
+  /employees/profile-reviews:
+    get:
+      tags: [Employees, Mobile]
+      summary: List employee mobile profile submissions awaiting HR review
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Pending and historical mobile profile submissions
+  /employees/profile-reviews/files/{fileId}:
+    get:
+      tags: [Employees, Mobile]
+      summary: Stream employee mobile profile photo or ID document for authorized HR/Admin reviewers
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: fileId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Private file bytes
+        "403":
+          description: HR or Admin role required
+  /employees/profile-reviews/{userId}:
+    post:
+      tags: [Employees, Mobile]
+      summary: HR approve, request changes, or reject a mobile profile update
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Updated profile review status
+  /mobile/config:
+    get:
+      tags: [Mobile]
+      summary: Public company branding & minimum mobile app version for server URL verification
+      parameters:
+        - name: companyCode
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Company mobile configuration
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MobileConfig"
+        "404":
+          description: Unknown company code or tenant
+  /mobile/auth/login:
+    post:
+      tags: [Mobile]
+      summary: Authenticate with web portal credentials; returns opaque SHA-256 hashed 90-day sliding device session token (no JWT/SSO)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MobileLoginRequest"
+      responses:
+        "200":
+          description: Opaque device session issued (check mustChangePassword flag)
+        "401":
+          description: Invalid credentials
+        "429":
+          description: Composite rate limit or account lockout triggered
+  /mobile/auth/logout:
+    post:
+      tags: [Mobile]
+      summary: Revoke only the current mobile device session
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Device session revoked
+  /mobile/auth/change-password:
+    post:
+      tags: [Mobile]
+      summary: Change temporary or current password respecting company signInPolicy
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Password updated and forced password-change lock cleared
+  /mobile/me:
+    get:
+      tags: [Mobile]
+      summary: Employee identity summary (photoUrl, English/Arabic name, designation, department, site, employeeId, languagePreference)
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Employee mobile profile summary
+        "403":
+          description: Temporary password change required (PASSWORD_CHANGE_REQUIRED)
+  /mobile/me/language:
+    put:
+      tags: [Mobile]
+      summary: Update employee preferred language (en or ar)
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Language updated
+  /mobile/home:
+    get:
+      tags: [Mobile]
+      summary: Today's date, assigned shift, scheduled in/out, status, actual punches, and zone status
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Mobile home screen snapshot
+  /mobile/calendar:
+    get:
+      tags: [Mobile]
+      summary: Monthly attendance calendar with daily status, firstIn/lastOut, workedMinutes, and totals
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: month
+          in: query
+          schema: { type: string, example: "2026-12" }
+      responses:
+        "200":
+          description: Monthly attendance breakdown and totals
+  /mobile/zones:
+    get:
+      tags: [Mobile]
+      summary: Employee's assigned work site and geofence zones for today (circle/polygon, entryRule, accuracy limit)
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Assigned work site and active geofence zones
+  /mobile/punch/precheck:
+    post:
+      tags: [Mobile]
+      summary: Check inside/outside, distance to nearest zone edge, accuracy, and punch eligibility without saving
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MobilePrecheckRequest"
+      responses:
+        "200":
+          description: Precheck decision without side effects
+  /mobile/punch:
+    post:
+      tags: [Mobile]
+      summary: Server-authoritative mobile punch with geofence evaluation, risk flags, audit logging (including rejections), rules engine, and live headcount sync
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MobilePunchRequest"
+      responses:
+        "200":
+          description: Idempotent replay of already recorded punch
+        "201":
+          description: Punch accepted or flagged with updated dayRecord
+        "403":
+          description: Punch rejected by geofence or accuracy policy (logged in audit trail)
+        "422":
+          description: Outside require_reason_and_approval zone without reason (status reason-required)
+  /mobile/notifications:
+    get:
+      tags: [Mobile]
+      summary: List employee mobile notifications and unread count
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Notification list
+  /mobile/notifications/read:
+    post:
+      tags: [Mobile]
+      summary: Mark specific or all mobile notifications as read
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Updated unread count
+  /mobile/notifications/push-token:
+    post:
+      tags: [Mobile]
+      summary: Register or refresh device push notification token for current mobile session
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Push token registered
+  /mobile/profile:
+    get:
+      tags: [Mobile]
+      summary: Get editable employee profile, required fields/docs schema, uploaded documents, submissionStatus, and hrComments
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Employee mobile onboarding/profile state
+    put:
+      tags: [Mobile]
+      summary: Save draft or submit mobile profile updates into HR approval workflow
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Updated profile state
+  /mobile/profile/documents:
+    post:
+      tags: [Mobile]
+      summary: Upload private profile photo or required ID document (JPEG/PNG/WEBP/PDF, max 5 MB)
+      security:
+        - BearerAuth: []
+      responses:
+        "201":
+          description: Private document stored
+        "413":
+          description: File exceeds 5 MB limit
+        "415":
+          description: Unsupported file type
+  /mobile/files/{fileId}:
+    get:
+      tags: [Mobile]
+      summary: Stream private mobile profile photo or document (tenant- and owner/HR-scoped)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: fileId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Private file bytes
+  /employees/photos/config:
+    get:
+      tags: [Employees]
+      summary: Standard portrait pipeline config (600x750 on #FFFFFF, chinCropRatio + rationale, requireHrApproval, consentLine)
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Photo pipeline configuration
+  /employees/photo-reviews:
+    get:
+      tags: [Employees]
+      summary: List employee portraits pending HR approval or marked photo needs review
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Photo review queue
+  /employees/me/photo:
+    post:
+      tags: [Employees]
+      summary: Upload/preview standard 600x750 white-background employee portrait (max 2 MB, quality checks, rembg/sharp matte segmentation)
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Processed portrait or preview result (or photo needs review placeholder on segmentation failure)
+        "422":
+          description: Quality check failed with plain-language reasons
+  /employees/{userId}/photo:
+    post:
+      tags: [Employees]
+      summary: HR/Admin replace or employee update standard 600x750 portrait
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Processed portrait result
+  /employees/{userId}/photo/reprocess:
+    post:
+      tags: [Employees]
+      summary: Reprocess existing private original photo with updated adjustments or chinCropRatio
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Reprocessed portrait result
+  /employees/{userId}/photo/approve:
+    post:
+      tags: [Employees]
+      summary: Optional HR approval or rejection for a pending processed portrait
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Photo review decision applied
+  /employees/export:
+    get:
+      tags: [Employees]
+      summary: Export project-scoped employee directory CSV
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: CSV export scoped to assigned projects
+  /attendance/overview:
+    get:
+      tags: [Attendance]
+      summary: Project-scoped Attendance Overview KPI tiles, webPunchPolicy eligibility, and newest-first recent punch cards (never captures web geolocation)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: workSiteId
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Attendance overview metrics and recent punch cards
+  /attendance/daily/approvals:
+    get:
+      tags: [Attendance]
+      summary: Project-scoped 1/2-stage daily attendance approvals (exceptions sorted first, optional CSV export)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: workSiteId
+          in: query
+          schema: { type: string }
+        - name: period
+          in: query
+          schema: { type: string, enum: [daily, weekly, monthly] }
+        - name: state
+          in: query
+          schema: { type: string }
+        - name: format
+          in: query
+          schema: { type: string, enum: [json, csv] }
+      responses:
+        "200":
+          description: Scoped daily approval items
+  /attendance/daily/approve-stage1:
+    post:
+      tags: [Attendance]
+      summary: Stage 1 Project Admin approval (or final approval in 1-stage workflow)
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Stage 1 records approved
+  /attendance/daily/bulk-approve:
+    post:
+      tags: [Attendance]
+      summary: Bulk approve clean records / selected days or bulk reject with reason
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Bulk approval summary
+  /attendance/daily/approve-stage2:
+    post:
+      tags: [Attendance]
+      summary: Stage 2 Project Manager daily/weekly/monthly final approval (locks records for payroll)
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Stage 2 finalized and payroll-locked records
+  /attendance/daily/return:
+    post:
+      tags: [Attendance]
+      summary: Project Manager return record to Project Admin with comment
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Returned approval record
+  /attendance/daily/reject:
+    post:
+      tags: [Attendance]
+      summary: Reject daily approval record with reason and notify employee
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Rejected approval record
+  /attendance/daily/correct:
+    post:
+      tags: [Attendance]
+      summary: Apply reasoned audit correction to a payroll-locked daily approval record
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Corrected approval record with audit history
+  /attendance/field-activities:
+    get:
+      tags: [Attendance]
+      summary: List outside-zone field activity approval requests (Field visit, Government office, Client site, Other)
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Scoped field activity requests
+  /attendance/field-activities/{id}/review:
+    post:
+      tags: [Attendance]
+      summary: Approve (on duty outside location) or Reject outside-zone field activity request; recalculates attendance engine and notifies employee
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Field activity review applied
+  /mobile/profile/photo:
+    post:
+      tags: [Mobile]
+      summary: Upload/preview standard 600x750 portrait photo from Flutter app with crop/rotate/brightness adjustments and consent
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Standard portrait result or preview
+        "422":
+          description: Quality checks failed with plain messages
+  /mobile/profile/photo/reprocess:
+    post:
+      tags: [Mobile]
+      summary: Reprocess employee's existing original private photo from mobile app
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Reprocessed standard portrait result
+  /system/verify-password:
+    post:
+      tags: [SystemUpdates]
+      summary: Confirm fresh SuperAdmin password before sensitive update, migration, restore, or rollback actions
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      responses:
+        "200":
+          description: Short-lived reauth token issued
+        "403":
+          description: Restricted to SuperAdmin or incorrect password
+  /system/version:
+    get:
+      tags: [SystemUpdates]
+      summary: Code version, DB schema version, pending migrations, feature flags catalog, and deployment state (SuperAdmin only)
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: System version and migration overview
+        "403":
+          description: Non-SuperAdmin access denied (SUPERADMIN_ONLY)
+  /system/feature-flags/{companyId}:
+    put:
+      tags: [SystemUpdates]
+      summary: Switch per-company feature flags on or off (SuperAdmin only)
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      parameters:
+        - name: companyId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Updated company feature flags
+  /system/migrations:
+    get:
+      tags: [SystemUpdates]
+      summary: List applied and pending migrations with checksums and logs
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Migration registry status
+  /system/migrations/dry-run:
+    post:
+      tags: [SystemUpdates]
+      summary: Run dry-run preview over pending migrations without modifying records
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      responses:
+        "200":
+          description: Dry-run affected record counts and summaries
+  /system/migrations/run:
+    post:
+      tags: [SystemUpdates]
+      summary: Execute pending up migrations under distributed lock after automatic pre-migration backup (requires reauth token)
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      responses:
+        "200":
+          description: Applied migrations summary
+  /system/backups:
+    get:
+      tags: [SystemUpdates]
+      summary: List encrypted backups
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Stored backup metadata list
+    post:
+      tags: [SystemUpdates]
+      summary: Create manual AES-256-GCM encrypted backup (full DB or single company)
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      responses:
+        "201":
+          description: Encrypted backup created
+  /system/backups/{backupId}/download:
+    get:
+      tags: [SystemUpdates]
+      summary: Download encrypted backup archive with SHA-256 header
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: backupId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Encrypted backup file stream
+  /system/backups/{backupId}/verify:
+    post:
+      tags: [SystemUpdates]
+      summary: Decrypt and verify backup SHA-256 checksums, uploaded file integrity, and schema compatibility
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      parameters:
+        - name: backupId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Verification report
+  /system/backups/{backupId}/restore:
+    post:
+      tags: [SystemUpdates]
+      summary: Restore backup (defaults to dryRun=true; actual restore requires X-Reauth-Token and refuses newer schemaVersion)
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      parameters:
+        - name: backupId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Restore dry-run or execution report
+  /system/updates/upload:
+    post:
+      tags: [SystemUpdates]
+      summary: Upload signed manifest, appBundle, and migrationPack; verify Ed25519 signature and return PreflightReport
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      responses:
+        "201":
+          description: Release verified and staged with preflight report
+        "400":
+          description: Signature or hash verification failed
+  /system/updates/apply:
+    post:
+      tags: [SystemUpdates]
+      summary: Execute 7-step release wizard (requires X-Reauth-Token)
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      responses:
+        "200":
+          description: 7-step update job result
+  /system/updates/jobs/{jobId}:
+    get:
+      tags: [SystemUpdates]
+      summary: Inspect status and logs of a 7-step apply update job
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Apply job progress and logs
+  /system/updates/rollback:
+    post:
+      tags: [SystemUpdates]
+      summary: Execute schema down-migrations and optional snapshot restore (requires X-Reauth-Token)
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      responses:
+        "200":
+          description: Rollback summary with explicit data-loss window explanation
+  /system/updates/history:
+    get:
+      tags: [SystemUpdates]
+      summary: List update, migration, restore, and rollback audit history
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Update history list
+  /system/updates/history/export:
+    get:
+      tags: [SystemUpdates]
+      summary: Export update history as RFC-4180 CSV or PDF
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: format
+          in: query
+          schema: { type: string, enum: [csv, pdf], default: csv }
+      responses:
+        "200":
+          description: CSV or PDF export download
+  /system/deploy/status:
+    get:
+      tags: [SystemUpdates]
+      summary: Inspect persistent_disk vs stateless_container deployment mode and staged slots
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Deployment state and instructions
+
+

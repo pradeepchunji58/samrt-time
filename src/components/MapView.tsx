@@ -75,20 +75,60 @@ export interface MapViewProps {
   onDeleteZone?: (zoneId: string) => void;
   onMyLocation?: (coords: { lat: number; lng: number; accuracyMeters: number }) => void;
   onSearchSelect?: (result: GeocodeResultDTO) => void;
+  disableGeolocation?: boolean;
 }
 
 const DEFAULT_CENTER: LatLng = { lat: 24.7136, lng: 46.6753 };
 
-function toneHex(tone?: MapMarker['tone']): string {
+interface MapThemePalette {
+  primary: string;
+  success: string;
+  warning: string;
+  warningFill: string;
+  danger: string;
+  selectedStroke: string;
+  zoneFill: string;
+  surface: string;
+  pinRing: string;
+  pinLabelBg: string;
+  pinLabelText: string;
+  pinLabelBorder: string;
+  pinShadow: string;
+}
+
+function readToken(name: string): string {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return '';
+  return window.getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+}
+
+function getMapThemePalette(): MapThemePalette {
+  return {
+    primary: readToken('--color-primary'),
+    success: readToken('--color-success'),
+    warning: readToken('--color-warning'),
+    warningFill: readToken('--color-warning-fill'),
+    danger: readToken('--color-danger'),
+    selectedStroke: readToken('--color-map-selected-stroke'),
+    zoneFill: readToken('--color-map-zone-fill'),
+    surface: readToken('--color-surface'),
+    pinRing: readToken('--color-pin-ring'),
+    pinLabelBg: readToken('--color-pin-label-bg'),
+    pinLabelText: readToken('--color-pin-label-text'),
+    pinLabelBorder: readToken('--color-pin-label-border'),
+    pinShadow: readToken('--color-pin-shadow'),
+  };
+}
+
+function toneColor(palette: MapThemePalette, tone?: MapMarker['tone']): string {
   switch (tone) {
     case 'success':
-      return '#15803d';
+      return palette.success;
     case 'warning':
-      return '#b45309';
+      return palette.warning;
     case 'danger':
-      return '#b91c1c';
+      return palette.danger;
     default:
-      return '#1d4ed8';
+      return palette.primary;
   }
 }
 
@@ -101,30 +141,30 @@ function escapeHtml(text: string): string {
     .replace(/'/g, '&#39;');
 }
 
-function createPinIcon(label: string, color: string): L.DivIcon {
+function createPinIcon(label: string, color: string, palette: MapThemePalette): L.DivIcon {
   const safeLabel = escapeHtml(label);
   return L.divIcon({
     className: 'sa-map-pin-icon',
     iconSize: [24, 24],
     iconAnchor: [12, 12],
     html: `<div style="position:relative;width:24px;height:24px;display:flex;align-items:center;justify-content:center;">
-      <span style="width:14px;height:14px;border-radius:9999px;background:${color};border:2.5px solid #ffffff;box-shadow:0 1px 4px rgba(15,23,42,0.45);display:block;"></span>
+      <span style="width:14px;height:14px;border-radius:9999px;background:${color};border:2.5px solid ${palette.pinRing};box-shadow:0 1px 4px ${palette.pinShadow};display:block;"></span>
       ${
         safeLabel
-          ? `<span style="position:absolute;left:22px;top:2px;white-space:nowrap;background:rgba(255,255,255,0.95);color:#0f172a;font-size:11px;font-weight:600;padding:1px 5px;border-radius:4px;border:1px solid #cbd5e1;box-shadow:0 1px 2px rgba(15,23,42,0.12);pointer-events:none;">${safeLabel}</span>`
+          ? `<span style="position:absolute;left:22px;top:2px;white-space:nowrap;background:${palette.pinLabelBg};color:${palette.pinLabelText};font-size:11px;font-weight:600;padding:1px 5px;border-radius:4px;border:1px solid ${palette.pinLabelBorder};box-shadow:0 1px 2px ${palette.pinShadow};pointer-events:none;">${safeLabel}</span>`
           : ''
       }
     </div>`,
   });
 }
 
-function createHandleIcon(color: string, label?: string): L.DivIcon {
+function createHandleIcon(color: string, palette: MapThemePalette, label?: string): L.DivIcon {
   const safe = label ? escapeHtml(label) : '';
   return L.divIcon({
     className: 'sa-map-handle-icon',
     iconSize: [20, 20],
     iconAnchor: [10, 10],
-    html: `<div style="width:20px;height:20px;border-radius:9999px;background:#ffffff;border:3px solid ${color};box-shadow:0 1px 4px rgba(15,23,42,0.4);display:flex;align-items:center;justify-content:center;font-size:9px;font-weight:700;color:${color};cursor:grab;">${safe}</div>`,
+    html: `<div style="width:20px;height:20px;border-radius:9999px;background:${palette.surface};border:3px solid ${color};box-shadow:0 1px 4px ${palette.pinShadow};display:flex;align-items:center;justify-content:center;font-size:9px;font-weight:700;color:${color};cursor:grab;">${safe}</div>`,
   });
 }
 
@@ -174,6 +214,7 @@ export function MapView({
   onDeleteZone,
   onMyLocation,
   onSearchSelect,
+  disableGeolocation = false,
 }: MapViewProps) {
   const shellRef = useRef<HTMLDivElement | null>(null);
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
@@ -187,6 +228,7 @@ export function MapView({
 
   const [zoomLevel, setZoomLevel] = useState(defaultZoom);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [themeTick, setThemeTick] = useState(0);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [searching, setSearching] = useState(false);
@@ -198,6 +240,20 @@ export function MapView({
   const [locating, setLocating] = useState(false);
   const [locationError, setLocationError] = useState<string | null>(null);
   const [myLocation, setMyLocation] = useState<{ lat: number; lng: number; accuracyMeters: number } | null>(null);
+
+  useEffect(() => {
+    if (typeof MutationObserver === 'undefined' || typeof document === 'undefined') return;
+    const obs = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        if (m.attributeName === 'data-theme') {
+          setThemeTick((t) => t + 1);
+          break;
+        }
+      }
+    });
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    return () => obs.disconnect();
+  }, []);
 
   const editableRef = useRef(editable);
   const draftZoneRef = useRef(draftZone);
@@ -457,6 +513,7 @@ export function MapView({
     const layer = zonesLayerRef.current;
     if (!layer) return;
     layer.clearLayers();
+    const palette = getMapThemePalette();
 
     for (const z of zones) {
       // Skip rendering the static saved version of the zone currently being live-edited as draft
@@ -464,8 +521,8 @@ export function MapView({
         continue;
       }
       const isSelected = selectedZoneId === z.id;
-      const stroke = isSelected ? '#0f172a' : '#1d4ed8';
-      const fill = isSelected ? '#1d4ed8' : '#2563eb';
+      const stroke = isSelected ? palette.selectedStroke : palette.primary;
+      const fill = isSelected ? palette.primary : palette.zoneFill;
       const styleOptions: L.PathOptions = {
         color: stroke,
         weight: isSelected ? 3 : 2,
@@ -498,16 +555,17 @@ export function MapView({
       }
       shapeLayer.addTo(layer);
     }
-  }, [zones, editable, selectedZoneId, draftZone?.id]);
+  }, [zones, editable, selectedZoneId, draftZone?.id, themeTick]);
 
   // Render site / employee / point markers
   useEffect(() => {
     const layer = markersLayerRef.current;
     if (!layer) return;
     layer.clearLayers();
+    const palette = getMapThemePalette();
 
     for (const m of markers) {
-      const color = toneHex(m.tone);
+      const color = toneColor(palette, m.tone);
       if (m.accuracyMeters && m.accuracyMeters > 0) {
         L.circle([m.lat, m.lng], {
           radius: m.accuracyMeters,
@@ -521,11 +579,11 @@ export function MapView({
       }
 
       L.marker([m.lat, m.lng], {
-        icon: createPinIcon(m.label, color),
+        icon: createPinIcon(m.label, color, palette),
         interactive: false,
       }).addTo(layer);
     }
-  }, [markers]);
+  }, [markers, themeTick]);
 
   // Render active editable draft zone (draggable circle center OR draggable polygon vertices + centroid move handle)
   useEffect(() => {
@@ -533,21 +591,22 @@ export function MapView({
     if (!layer) return;
     layer.clearLayers();
     if (!editable || !draftZone) return;
+    const palette = getMapThemePalette();
 
     if (draftZone.shape === 'circle') {
       const circle = L.circle([draftZone.centerLat, draftZone.centerLng], {
         radius: Math.max(20, draftZone.radiusMeters || 250),
-        color: '#b45309',
+        color: palette.warning,
         weight: 2.5,
         dashArray: '6 4',
-        fillColor: '#f59e0b',
+        fillColor: palette.warningFill,
         fillOpacity: 0.18,
       }).addTo(layer);
       circle.bindTooltip('Drag center pin or click map to move circle', { sticky: true });
 
       const centerMarker = L.marker([draftZone.centerLat, draftZone.centerLng], {
         draggable: true,
-        icon: createHandleIcon('#b45309', '+'),
+        icon: createHandleIcon(palette.warning, palette, '+'),
         title: 'Drag to move circle zone center',
       }).addTo(layer);
 
@@ -591,10 +650,10 @@ export function MapView({
         L.polygon(
           pts.map((v) => [v.lat, v.lng] as [number, number]),
           {
-            color: '#b45309',
+            color: palette.warning,
             weight: 2.5,
             dashArray: '6 4',
-            fillColor: '#f59e0b',
+            fillColor: palette.warningFill,
             fillOpacity: 0.18,
           },
         ).addTo(layer);
@@ -604,7 +663,7 @@ export function MapView({
         if (centroid) {
           const moveMarker = L.marker([centroid.lat, centroid.lng], {
             draggable: true,
-            icon: createHandleIcon('#0f172a', 'M'),
+            icon: createHandleIcon(palette.selectedStroke, palette, 'M'),
             title: 'Drag to move entire polygon',
           }).addTo(layer);
 
@@ -629,7 +688,7 @@ export function MapView({
         L.polyline(
           pts.map((v) => [v.lat, v.lng] as [number, number]),
           {
-            color: '#b45309',
+            color: palette.warning,
             weight: 2.5,
             dashArray: '6 4',
           },
@@ -639,7 +698,7 @@ export function MapView({
       pts.forEach((v, idx) => {
         const vm = L.marker([v.lat, v.lng], {
           draggable: true,
-          icon: createHandleIcon('#b45309', String(idx + 1)),
+          icon: createHandleIcon(palette.warning, palette, String(idx + 1)),
           title: `Vertex ${idx + 1} (drag to move)`,
         }).addTo(layer);
 
@@ -658,7 +717,7 @@ export function MapView({
         });
       });
     }
-  }, [editable, draftZone]);
+  }, [editable, draftZone, themeTick]);
 
   // Render search marker
   useEffect(() => {
@@ -666,10 +725,11 @@ export function MapView({
     if (!layer) return;
     layer.clearLayers();
     if (!activeSearchPin) return;
+    const palette = getMapThemePalette();
     L.marker([activeSearchPin.lat, activeSearchPin.lng], {
-      icon: createPinIcon(activeSearchPin.displayName.split(',')[0] || 'Search Result', '#0f172a'),
+      icon: createPinIcon(activeSearchPin.displayName.split(',')[0] || 'Search Result', palette.selectedStroke, palette),
     }).addTo(layer);
-  }, [activeSearchPin]);
+  }, [activeSearchPin, themeTick]);
 
   // Render "My Location" marker + accuracy ring
   useEffect(() => {
@@ -677,22 +737,23 @@ export function MapView({
     if (!layer) return;
     layer.clearLayers();
     if (!myLocation) return;
+    const palette = getMapThemePalette();
 
     L.circle([myLocation.lat, myLocation.lng], {
       radius: Math.max(10, myLocation.accuracyMeters),
-      color: '#15803d',
+      color: palette.success,
       weight: 1.5,
       dashArray: '4 4',
-      fillColor: '#15803d',
+      fillColor: palette.success,
       fillOpacity: 0.12,
       interactive: false,
     }).addTo(layer);
 
     L.marker([myLocation.lat, myLocation.lng], {
-      icon: createPinIcon(`My Location (±${myLocation.accuracyMeters}m)`, '#15803d'),
+      icon: createPinIcon(`My Location (±${myLocation.accuracyMeters}m)`, palette.success, palette),
       interactive: false,
     }).addTo(layer);
-  }, [myLocation]);
+  }, [myLocation, themeTick]);
 
   function handleZoomIn() {
     mapRef.current?.zoomIn();
@@ -738,6 +799,7 @@ export function MapView({
   }
 
   function handleMyLocation() {
+    if (disableGeolocation) return;
     setLocationError(null);
     if (!navigator.geolocation) {
       setLocationError('Geolocation is not supported in this browser.');
@@ -839,17 +901,19 @@ export function MapView({
             <Scan size={15} aria-hidden="true" />
             <span className={styles.btnLabelDesktop}>Fit</span>
           </button>
-          <button
-            type="button"
-            className={styles.toolBtn}
-            onClick={handleMyLocation}
-            disabled={locating}
-            aria-label="My location"
-            title="Center on my location"
-          >
-            <LocateFixed size={15} aria-hidden="true" />
-            <span className={styles.btnLabelDesktop}>{locating ? 'Locating...' : 'Me'}</span>
-          </button>
+          {!disableGeolocation && (
+            <button
+              type="button"
+              className={styles.toolBtn}
+              onClick={handleMyLocation}
+              disabled={locating}
+              aria-label="My location"
+              title="Center on my location"
+            >
+              <LocateFixed size={15} aria-hidden="true" />
+              <span className={styles.btnLabelDesktop}>{locating ? 'Locating...' : 'Me'}</span>
+            </button>
+          )}
           <button
             type="button"
             className={styles.toolBtn}

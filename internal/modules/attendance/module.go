@@ -33,6 +33,8 @@ func (m *Module) Permissions() []module.Permission {
 		{Code: "attendance:read", Description: "View attendance logs and daily rules timeline"},
 		{Code: "attendance:checkin", Description: "Check in, check out, and record break punches"},
 		{Code: "attendance:review", Description: "Approve/reject exceptions and recalculate daily summaries"},
+		{Code: "attendance:approve_stage1", Description: "Stage 1 Project Admin daily attendance approval and bulk approval"},
+		{Code: "attendance:approve_stage2", Description: "Stage 2 Project Manager period finalization, returns, and locked-day corrections"},
 		{Code: "attendance:lock", Description: "Lock or unlock payroll months"},
 	}
 }

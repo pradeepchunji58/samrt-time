@@ -2,6 +2,7 @@ package domain
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -23,18 +24,24 @@ type ScheduleExpectation struct {
 }
 
 type EngineInput struct {
-	EmployeeID   string
-	EmployeeName string
-	Date         string // YYYY-MM-DD
-	Timezone     string
-	Schedule     ScheduleExpectation
-	OnLeave      bool
-	Punches      []RawPunchEvent
-	DayFinished  bool // true if evaluating past day or end-of-shift
-	ExistingHist []CalculationHistoryEntry
-	Reason       string
-	ActorUserID  string
-	NowUTC       time.Time
+	EmployeeID          string
+	EmployeeName        string
+	WorkSiteID          string
+	WorkSiteName        string
+	Date                string // YYYY-MM-DD
+	Timezone            string
+	Schedule            ScheduleExpectation
+	OnLeave             bool
+	Punches             []RawPunchEvent
+	DayFinished         bool // true if evaluating past day or end-of-shift
+	ExistingHist        []CalculationHistoryEntry
+	ExistingState       DailyApprovalState
+	LockedForPayroll    bool
+	FieldActivityID     string
+	FieldActivityStatus FieldActivityStatus
+	Reason              string
+	ActorUserID         string
+	NowUTC              time.Time
 }
 
 func parseHHMMMin(hhmm string) (int, bool) {
@@ -49,19 +56,29 @@ func parseHHMMMin(hhmm string) (int, bool) {
 	return h*60 + m, true
 }
 
-// EvaluateDailyAttendance deterministically computes daily attendance status and minutes from immutable raw punches.
+// EvaluateDailyAttendance deterministically computes daily attendance status and minutes from immutable raw punches and field activity decisions.
 func EvaluateDailyAttendance(in EngineInput) DailySummary {
 	loc, err := time.LoadLocation(in.Timezone)
 	if err != nil {
 		loc = time.UTC
 	}
+	approvalState := in.ExistingState
+	if approvalState == "" {
+		approvalState = ApprovalStatePending
+	}
 	summary := DailySummary{
-		ID:           in.EmployeeID + ":" + in.Date,
-		EmployeeID:   in.EmployeeID,
-		EmployeeName: in.EmployeeName,
-		Date:         in.Date,
-		Timezone:     loc.String(),
-		UpdatedAtUTC: in.NowUTC,
+		ID:                  in.EmployeeID + ":" + in.Date,
+		EmployeeID:          in.EmployeeID,
+		EmployeeName:        in.EmployeeName,
+		WorkSiteID:          in.WorkSiteID,
+		WorkSiteName:        in.WorkSiteName,
+		Date:                in.Date,
+		Timezone:            loc.String(),
+		ApprovalState:       approvalState,
+		LockedForPayroll:    in.LockedForPayroll,
+		FieldActivityID:     in.FieldActivityID,
+		FieldActivityStatus: in.FieldActivityStatus,
+		UpdatedAtUTC:        in.NowUTC,
 	}
 
 	punches := make([]RawPunchEvent, len(in.Punches))
@@ -77,7 +94,20 @@ func EvaluateDailyAttendance(in EngineInput) DailySummary {
 
 	var currentIn *time.Time
 	workedRawMins := 0
+	var exFlags []string
 	for _, p := range punches {
+		for _, rf := range p.RiskFlags {
+			if rf != "" && !slices.Contains(exFlags, rf) {
+				exFlags = append(exFlags, rf)
+			}
+		}
+		if p.GeofenceInside != nil && !*p.GeofenceInside && !slices.Contains(exFlags, "outside_zone") {
+			exFlags = append(exFlags, "outside_zone")
+		}
+		if p.AccuracyMeters > 150 && !slices.Contains(exFlags, "low_accuracy") {
+			exFlags = append(exFlags, "low_accuracy")
+		}
+
 		ts := p.ServerTimeUTC
 		switch p.Action {
 		case ActionCheckIn:
@@ -115,6 +145,10 @@ func EvaluateDailyAttendance(in EngineInput) DailySummary {
 		}
 	}
 
+	if in.FieldActivityID != "" && !slices.Contains(exFlags, "field_activity") {
+		exFlags = append(exFlags, "field_activity")
+	}
+
 	workedMins := workedRawMins - breakMins
 	if workedMins < 0 {
 		workedMins = 0
@@ -132,7 +166,10 @@ func EvaluateDailyAttendance(in EngineInput) DailySummary {
 		summary.OvertimeMinutes = workedMins - otThreshold
 	}
 
-	if in.OnLeave && firstIn == nil {
+	if in.FieldActivityStatus == FieldStatusRejected {
+		summary.Status = DailyUnapproved
+		summary.NeedsReview = true
+	} else if in.OnLeave && firstIn == nil {
 		summary.Status = DailyOnLeave
 	} else if in.Schedule.IsHoliday && firstIn == nil {
 		summary.Status = DailyHoliday
@@ -149,8 +186,13 @@ func EvaluateDailyAttendance(in EngineInput) DailySummary {
 	} else if currentIn != nil {
 		summary.Status = DailyMissingPunch
 		summary.NeedsReview = true
+		if !slices.Contains(exFlags, "missing_punch") {
+			exFlags = append(exFlags, "missing_punch")
+		}
+	} else if in.FieldActivityStatus == FieldStatusApproved {
+		// Field activity approved means employee is on duty at an outside location.
+		summary.Status = DailyOnDutyField
 	} else {
-		// Evaluate lateness, early leave, half-day against local schedule window
 		dayMidnight, _ := time.ParseInLocation("2006-01-02", in.Date, loc)
 		var lateMins, earlyMins int
 		if sMin, ok := parseHHMMMin(in.Schedule.StartLocal); ok {
@@ -191,6 +233,11 @@ func EvaluateDailyAttendance(in EngineInput) DailySummary {
 			summary.Status = DailyPresent
 		}
 	}
+
+	if in.FieldActivityStatus == FieldStatusPending || len(exFlags) > 0 {
+		summary.NeedsReview = true
+	}
+	summary.ExceptionFlags = exFlags
 
 	hist := make([]CalculationHistoryEntry, len(in.ExistingHist))
 	copy(hist, in.ExistingHist)

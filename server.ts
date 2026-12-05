@@ -14,13 +14,18 @@ import {
   verifyPassword,
 } from './server/crypto.ts';
 import { createAppContext, seedModuleSampleData, type AppContext } from './server/app-context.ts';
-import { getVisibleTeamUserIds } from './server/modules/identity.ts';
+import { GENERIC_LOGIN_ERROR, getAllowedProjectIds, getVisibleTeamUserIds } from './server/modules/identity.ts';
+import { PHOTO_CONSENT_LINE } from './server/modules/photo-pipeline.ts';
 import {
   createModulesRouter,
   type RequestWithAuth,
 } from './server/routes/modules-router.ts';
+import { createMobileRouter } from './server/routes/mobile-router.ts';
 import { createCompanyRouter } from './server/routes/company-router.ts';
 import { createWorkSiteRouter } from './server/routes/worksite-router.ts';
+import { createSystemRouter } from './server/routes/system-router.ts';
+import { evaluateStartupGate } from './server/modules/migrations.ts';
+import { getCodeVersion } from './server/version.ts';
 import { MongoStore } from './server/mongo-store.ts';
 import { MysqlStore } from './server/mysql-store.ts';
 import {
@@ -31,18 +36,27 @@ import {
   SetupTokenManager,
   type DbAdapterKind,
 } from './server/server-config.ts';
+import { StaticTenantResolver } from './server/tenant-resolver.ts';
 import {
   ALL_DEFAULT_MODULES,
+  DEFAULT_APP_NAME,
+  DEFAULT_WORK_SITE_LABEL,
   defaultCompanyPolicies,
+  DEMO_COMPANY_CODE,
   ensureDefaultAdminSeed,
+  isValidCompanyCode,
   MemoryStore,
+  normalizeCompanyCode,
   REGISTERED_MODULES,
+  resetDemoCompany,
   rolePermissions,
+  sanitizeCompanyForClient,
   seedBootstrapFromEnv,
   seedInitialCompaniesAndData,
   type Company,
   type DataStore,
   type Role,
+  type ThemePreference,
   type WizardDraftPayload,
 } from './server/store.ts';
 
@@ -62,6 +76,31 @@ const cipher = new FieldCipher(DATA_ENC_KEY, SEARCH_HASH_KEY);
 const serverCfg = new ServerConfigStore(process.env.SERVER_CONFIG_FILE || '.smart-attendance.config.enc.json', cipher);
 const setupTokenMgr = new SetupTokenManager(process.env.SETUP_TOKEN);
 const rateBuckets = new Map<string, { tokens: number; updatedAt: number }>();
+const loginCompositeBuckets = new Map<string, { count: number; windowStartMs: number }>();
+
+function checkCompositeLoginLimit(ip: string, companyCode: string, identifier: string, nowMs = Date.now()): boolean {
+  const windowMs = 5 * 60 * 1000;
+  const normCode = normalizeCompanyCode(companyCode) || '_';
+  const normId = (identifier || '').trim().toLowerCase() || '_';
+  const rules: Array<[string, number]> = [
+    [`ip:${ip}`, 30],
+    [`code:${normCode}`, 40],
+    [`cid:${normCode}|${normId}`, 12],
+    [`triple:${ip}|${normCode}|${normId}`, 10],
+  ];
+  for (const [key, maxCount] of rules) {
+    const rec = loginCompositeBuckets.get(key);
+    if (!rec || nowMs - rec.windowStartMs > windowMs) {
+      loginCompositeBuckets.set(key, { count: 1, windowStartMs: nowMs });
+    } else {
+      rec.count += 1;
+      if (rec.count > maxCount) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
 
 interface StoreRef {
   current: DataStore;
@@ -198,6 +237,15 @@ function verifyCsrf(req: express.Request, res: express.Response, next: express.N
     return;
   }
   const cookies = parseCookies(req);
+  if (
+    (req.path === '/mobile' || req.path.startsWith('/mobile/')) &&
+    (req.path === '/mobile/auth/login' ||
+      String(req.headers.authorization || '').trim().toLowerCase().startsWith('bearer ') ||
+      !cookies[SESSION_COOKIE])
+  ) {
+    next();
+    return;
+  }
   if (DIRECT_WORKSPACE_ENABLED && !cookies[SESSION_COOKIE] && req.headers['x-direct-workspace'] === '1') {
     next();
     return;
@@ -225,10 +273,14 @@ async function resolveDirectWorkspaceUser(store: DataStore, requestedRole?: stri
   const roleKey = (requestedRole || 'SuperAdmin').trim();
   const candidates =
     roleKey === 'Employee'
-      ? ['EMP-001', 'tariq.qahtani@example.sa', 'ADMIN']
+      ? ['EMP-001', 'sara@demo.sa', 'ADMIN']
       : roleKey === 'Manager'
-        ? ['MGR-001', 'noura.harbi@example.sa', 'ADMIN']
-        : ['ADMIN', 'admin@smartattendance.local'];
+        ? ['MGR-001', 'faisal.mgr@demo.sa', 'ADMIN']
+        : roleKey === 'ProjectAdmin'
+          ? ['PJM-001', 'nadia.proj@demo.sa', 'ADMIN']
+          : roleKey === 'ProjectManager'
+            ? ['PMG-001', 'tarek.pm@demo.sa', 'ADMIN']
+            : ['SYSADMIN', 'superadmin@workspace.local', 'ADMIN', 'admin@demo.sa'];
   for (const key of candidates) {
     const user = key.includes('@')
       ? await store.findUserByEmail(key)
@@ -245,7 +297,9 @@ function createSessionMiddleware(
 ): express.RequestHandler {
   return asyncHandler(async (req: RequestWithAuth, res, next) => {
     const resolveFallbackCompanyId = async (): Promise<string | null> => {
-      const preferred = await storeRef.current.findCompanyBySlug('arabian-desert-ops');
+      const preferred =
+        (await storeRef.current.findCompanyByCode(DEMO_COMPANY_CODE)) ??
+        (await storeRef.current.findCompanyBySlug('demo'));
       if (preferred) return preferred.id;
       const all = await storeRef.current.listCompanies();
       return all[0]?.id ?? null;
@@ -285,6 +339,7 @@ function createSessionMiddleware(
             email: directUser.email,
             fullName: directUser.fullName,
             role: directUser.role,
+            assignedProjectIds: directUser.assignedProjectIds,
             permissions: rolePermissions(directUser.role),
             mustChangePassword: false,
           };
@@ -388,6 +443,7 @@ function createSessionMiddleware(
       email: sess.email,
       fullName: sess.fullName,
       role: sess.role,
+      assignedProjectIds: sess.assignedProjectIds,
       permissions: sess.permissions,
       mustChangePassword: sess.mustChangePassword,
     };
@@ -438,8 +494,10 @@ function issueWorkspaceSession(
     fullName: string;
     passwordHash: string;
     role: Role;
+    assignedProjectIds?: string[];
     active: boolean;
     mustChangePassword?: boolean;
+    themePreference?: ThemePreference;
     createdAtUtc: string;
   },
   companyIdleMinutes?: number,
@@ -459,8 +517,10 @@ function issueWorkspaceSession(
       email: user.email,
       fullName: user.fullName,
       role: user.role,
+      assignedProjectIds: session.assignedProjectIds,
       permissions: session.permissions,
       mustChangePassword: session.mustChangePassword,
+      themePreference: session.themePreference,
     },
   };
 }
@@ -537,8 +597,11 @@ function defaultWizardDraft(): WizardDraftPayload {
       email: '',
     },
     company: {
-      name: 'Arabian Desert Operations',
-      slug: 'arabian-desert-ops',
+      name: 'Demo',
+      slug: 'demo',
+      code: DEMO_COMPANY_CODE,
+      appName: DEFAULT_APP_NAME,
+      workSiteLabel: DEFAULT_WORK_SITE_LABEL,
       defaultTimezone: process.env.DEFAULT_TIMEZONE || 'Asia/Riyadh',
       defaultLanguage: 'en',
       weekendDays: ['FRI', 'SAT'],
@@ -614,6 +677,18 @@ function sanitizeDraftSecrets(raw: Partial<WizardDraftPayload>): WizardDraftPayl
     company: {
       name: typeof raw.company?.name === 'string' && raw.company.name.trim() ? raw.company.name.trim() : base.company.name,
       slug: slugifyName(raw.company?.name || base.company.name, raw.company?.slug),
+      code:
+        typeof raw.company?.code === 'string' && raw.company.code.trim()
+          ? normalizeCompanyCode(raw.company.code)
+          : undefined,
+      appName:
+        typeof raw.company?.appName === 'string' && raw.company.appName.trim()
+          ? raw.company.appName.trim()
+          : DEFAULT_APP_NAME,
+      workSiteLabel:
+        typeof raw.company?.workSiteLabel === 'string' && raw.company.workSiteLabel.trim()
+          ? raw.company.workSiteLabel.trim()
+          : DEFAULT_WORK_SITE_LABEL,
       logoDataUrl: sanitizeLogoDataUrl(raw.company?.logoDataUrl),
       defaultTimezone:
         typeof raw.company?.defaultTimezone === 'string' && raw.company.defaultTimezone.trim()
@@ -813,11 +888,18 @@ async function applyCompanyAndSites(store: DataStore, draft: WizardDraftPayload)
   }
   const nowIso = new Date().toISOString();
   const existing = await store.findCompanyBySlug(draft.company.slug);
+  const requestedCode = draft.company.code ? normalizeCompanyCode(draft.company.code) : undefined;
+  if (requestedCode && !isValidCompanyCode(requestedCode, draft.company.slug === 'demo' ? DEMO_COMPANY_CODE : undefined)) {
+    throw new Error('Company code must be 4 to 5 uppercase letters (A-Z)');
+  }
   let company: Company;
   if (existing) {
     company = {
       ...existing,
       name: draft.company.name,
+      ...(requestedCode ? { code: requestedCode } : {}),
+      appName: draft.company.appName || existing.appName || DEFAULT_APP_NAME,
+      workSiteLabel: draft.company.workSiteLabel || existing.workSiteLabel || DEFAULT_WORK_SITE_LABEL,
       logoDataUrl: draft.company.logoDataUrl ?? existing.logoDataUrl,
       defaultTimezone: draft.company.defaultTimezone,
       defaultLanguage: draft.company.defaultLanguage,
@@ -836,6 +918,10 @@ async function applyCompanyAndSites(store: DataStore, draft: WizardDraftPayload)
       id: uuidv7(),
       name: draft.company.name,
       slug: draft.company.slug,
+      ...(requestedCode ? { code: requestedCode } : {}),
+      appName: draft.company.appName || DEFAULT_APP_NAME,
+      workSiteLabel: draft.company.workSiteLabel || DEFAULT_WORK_SITE_LABEL,
+      isDemo: draft.company.slug === 'demo' && requestedCode === DEMO_COMPANY_CODE,
       logoDataUrl: draft.company.logoDataUrl,
       defaultTimezone: draft.company.defaultTimezone,
       defaultLanguage: draft.company.defaultLanguage,
@@ -930,7 +1016,35 @@ async function startServer() {
   }
 
   const ctx = createAppContext(() => storeRef.current, cipher);
+  const tenantResolver = new StaticTenantResolver(() => storeRef.current, cipher);
   await seedModuleSampleData(ctx);
+
+  // U1 Startup Gate: verify code version vs DB schema version (never silently run non-baseline schema migrations in prod)
+  const codeVersion = getCodeVersion();
+  const startupGate = await evaluateStartupGate({
+    store: storeRef.current,
+    runner: ctx.migrations,
+    codeVersion,
+    isProduction: IS_PROD,
+    strictGate: process.env.STRICT_SCHEMA_GATE === 'true',
+    autoBaselineInNonProd: !IS_PROD && process.env.STRICT_SCHEMA_GATE !== 'true',
+  });
+  if (startupGate.status === 'refuse_start') {
+    console.error(`[STARTUP GATE REFUSED] ${startupGate.message}`);
+    process.exit(1);
+  }
+  if (startupGate.status === 'maintenance') {
+    console.warn(`[STARTUP GATE MAINTENANCE] ${startupGate.message}`);
+  }
+
+  let lastResetUtcDay = new Date().toISOString().slice(0, 10);
+  setInterval(() => {
+    const todayUtc = new Date().toISOString().slice(0, 10);
+    if (todayUtc !== lastResetUtcDay) {
+      lastResetUtcDay = todayUtc;
+      resetDemoCompany(storeRef.current, cipher).catch(() => undefined);
+    }
+  }, 60_000).unref();
 
   const initialUserCount = await storeRef.current.countUsers();
   if (SETUP_WIZARD_ENABLED && initialUserCount === 0 && !serverCfg.isLocked()) {
@@ -948,16 +1062,68 @@ async function startServer() {
   const optionalSessionMiddleware = createSessionMiddleware(storeRef, ctx, 'any');
   const app = express();
   app.set('trust proxy', true);
-  app.use(express.json({ limit: '10mb' }));
+  app.use(express.json({ limit: '25mb' }));
   app.use((req, res, next) => {
     const reqId = String(req.headers['x-request-id'] || '') || uuidv7();
     res.setHeader('X-Request-ID', reqId);
     next();
   });
+
+  // Dynamic maintenance mode middleware (when schema older than code or update active)
+  app.use(
+    asyncHandler(async (req, res, next) => {
+      const gate = await evaluateStartupGate({
+        store: storeRef.current,
+        runner: ctx.migrations,
+        codeVersion: ctx.updates.getActiveCodeVersion(),
+        isProduction: IS_PROD,
+        strictGate: process.env.STRICT_SCHEMA_GATE === 'true',
+        autoBaselineInNonProd: false,
+      });
+      if (gate.status !== 'maintenance') {
+        next();
+        return;
+      }
+      const p = req.path;
+      const alwaysAllowed =
+        p === '/api/v1/health' ||
+        p.startsWith('/api/v1/system') ||
+        p.startsWith('/api/v1/auth/') ||
+        p.startsWith('/assets/') ||
+        p.startsWith('/@vite') ||
+        p.startsWith('/src/') ||
+        p === '/system/updates';
+      if (alwaysAllowed) {
+        next();
+        return;
+      }
+      if (p.startsWith('/api/')) {
+        res.status(503).json({
+          error: gate.message,
+          code: 'MAINTENANCE_MODE',
+          schemaVersion: gate.dbSchemaVersion,
+          codeVersion: gate.codeVersion,
+        });
+        return;
+      }
+      res
+        .status(503)
+        .type('html')
+        .send(
+          `<!doctype html><html><head><meta charset="utf-8"><title>System Maintenance</title></head><body style="font-family:system-ui,sans-serif;max-width:600px;margin:64px auto;padding:24px;"><h1>Scheduled Database Update in Progress</h1><p>${gate.message}</p><p><a href="/system/updates">SuperAdmin System Updates Console</a></p></body></html>`,
+        );
+    }),
+  );
+
   app.use('/api/v1', rateLimit, verifyCsrf);
 
   app.get('/api/v1/health', (_req, res) => {
-    res.json({ status: 'ok', adapter: storeRef.current.adapterName, requestId: res.getHeader('X-Request-ID') });
+    res.json({
+      status: 'ok',
+      version: ctx.updates.getActiveCodeVersion(),
+      adapter: storeRef.current.adapterName,
+      requestId: res.getHeader('X-Request-ID'),
+    });
   });
 
   app.get(
@@ -1364,12 +1530,14 @@ async function startServer() {
       }
       const nowIso = new Date().toISOString();
       const companyId = uuidv7();
-      const cName = typeof companyName === 'string' && companyName.trim() ? companyName.trim() : 'Arabian Desert Operations';
+      const cName = typeof companyName === 'string' && companyName.trim() ? companyName.trim() : 'Demo';
       const cSlug = slugifyName(cName);
       await storeRef.current.createCompany({
         id: companyId,
         name: cName,
         slug: cSlug,
+        appName: DEFAULT_APP_NAME,
+        workSiteLabel: DEFAULT_WORK_SITE_LABEL,
         defaultTimezone: process.env.DEFAULT_TIMEZONE || 'Asia/Riyadh',
         ...defaultCompanyPolicies(),
         weekendDays: ['FRI', 'SAT'],
@@ -1458,16 +1626,48 @@ async function startServer() {
             : typeof email === 'string'
               ? email.trim()
               : '';
+      const rawCompanyCode = typeof companyCode === 'string' ? companyCode.trim() : '';
+      const meta = getClientMeta(req);
+      if (!checkCompositeLoginLimit(meta.ipAddress, rawCompanyCode, loginKey)) {
+        res.status(429).json({ error: 'Too many login attempts, retry shortly', code: 'RATE_LIMITED' });
+        return;
+      }
+
+      const resolvedCompany = rawCompanyCode
+        ? await tenantResolver.resolveByCodeOrSlug(rawCompanyCode).catch(() => null)
+        : null;
+
       const result = await ctx.authProvider.authenticate({
-        companyCode: typeof companyCode === 'string' ? companyCode : undefined,
+        companyCode: rawCompanyCode,
         identifier: loginKey,
         password: typeof password === 'string' ? password : '',
       });
       if (!result.ok || !result.user) {
+        const auditCompanyId = resolvedCompany?.id ?? 'unknown';
+        await storeRef.current
+          .appendAudit({
+            companyId: auditCompanyId,
+            actorUserId: 'anonymous',
+            actorRole: 'Anonymous',
+            action: 'auth.login_failed',
+            targetType: 'session',
+            targetId: normalizeCompanyCode(rawCompanyCode) || 'unknown',
+            summary: `Failed sign-in attempt (${result.code || 'INVALID_CREDENTIALS'})`,
+            after: {
+              companyCode: normalizeCompanyCode(rawCompanyCode),
+              identifier: loginKey,
+              reason: result.code || 'INVALID_CREDENTIALS',
+            },
+          })
+          .catch(() => undefined);
+
         const status = result.code === 'LOCKED' ? 423 : result.code === 'POLICY_DENIED' ? 403 : 401;
         res.status(status).json({
-          error: result.error || 'Invalid credentials',
-          code: result.code || 'INVALID_CREDENTIALS',
+          error:
+            status === 401
+              ? GENERIC_LOGIN_ERROR
+              : result.error || GENERIC_LOGIN_ERROR,
+          code: status === 401 ? 'INVALID_CREDENTIALS' : result.code || 'INVALID_CREDENTIALS',
           retryAfterSeconds: result.retryAfterSeconds,
         });
         return;
@@ -1509,12 +1709,36 @@ async function startServer() {
     authMiddleware,
     asyncHandler(async (req, res) => {
       const p = req.principal!;
-      const company = await storeRef.current.getCompanyById(p.activeCompanyId);
+      const [company, userRecord, allEmployees] = await Promise.all([
+        storeRef.current.getCompanyById(p.activeCompanyId),
+        storeRef.current.getUserById(p.userId),
+        storeRef.current.listEmployees(p.activeCompanyId, '', ''),
+      ]);
+      const emp = allEmployees.find((e) => e.userId === p.userId);
+      const photoStatus = emp?.photoStatus ?? 'none';
+      const processedPhotoUrl =
+        photoStatus === 'needs_review'
+          ? '/api/v1/employees/photos/placeholder'
+          : emp?.processedPhotoFileId
+            ? `/api/v1/employees/photos/${encodeURIComponent(emp.processedPhotoFileId)}`
+            : emp?.photoFileId
+              ? `/api/v1/employees/photos/${encodeURIComponent(emp.photoFileId)}`
+              : null;
+
       const enabled = new Set(company?.enabledModules ?? []);
+      const flags = company?.featureFlags ?? {};
       const menu = REGISTERED_MODULES
-        .filter((m) => enabled.has(m.id))
+        .filter((m) => (m.id === 'system' ? p.role === 'SuperAdmin' : enabled.has(m.id)))
         .flatMap((m) => m.menuEntries)
-        .filter((entry) => p.permissions.includes('*') || p.permissions.includes(entry.permission))
+        .filter((entry) => {
+          if (entry.permission === 'system:updates') {
+            return p.role === 'SuperAdmin';
+          }
+          if (entry.id === 'scheduling' && flags.scheduling === false) {
+            return false;
+          }
+          return p.permissions.includes('*') || p.permissions.includes(entry.permission);
+        })
         .sort((a, b) => a.order - b.order);
 
       res.json({
@@ -1524,11 +1748,47 @@ async function startServer() {
           email: p.email,
           fullName: p.fullName,
           role: p.role,
+          assignedProjectIds: p.assignedProjectIds ?? emp?.assignedProjectIds ?? userRecord?.assignedProjectIds,
           permissions: p.permissions,
           mustChangePassword: p.mustChangePassword,
+          themePreference: userRecord?.themePreference ?? 'system',
+          processedPhotoUrl,
+          photoStatus,
+          photoConsentLine: company?.photoSettings?.consentLine || PHOTO_CONSENT_LINE,
+          featureFlags: flags,
         },
+        featureFlags: flags,
         menu,
       });
+    }),
+  );
+
+  app.put(
+    '/api/v1/auth/preferences',
+    authMiddleware,
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const rawTheme = String(req.body?.themePreference || '').trim().toLowerCase();
+      if (rawTheme !== 'light' && rawTheme !== 'dark' && rawTheme !== 'system') {
+        res.status(400).json({ error: 'themePreference must be light, dark, or system', code: 'INVALID_THEME' });
+        return;
+      }
+      const themePreference = rawTheme as ThemePreference;
+      await storeRef.current.updateUserThemePreference(p.userId, themePreference);
+      ctx.sessions.setThemePreference(p.userId, themePreference);
+      await storeRef.current
+        .appendAudit({
+          companyId: p.activeCompanyId,
+          actorUserId: p.userId,
+          actorRole: p.role,
+          action: 'auth.preferences_updated',
+          targetType: 'user',
+          targetId: p.userId,
+          summary: `Updated theme preference to ${themePreference}`,
+          after: { themePreference },
+        })
+        .catch(() => undefined);
+      res.json({ themePreference });
     }),
   );
 
@@ -1679,7 +1939,7 @@ async function startServer() {
       const companies = await storeRef.current.listCompanies();
       const matchedCompany =
         (prevActiveCompany?.slug ? companies.find((c) => c.slug === prevActiveCompany.slug) : undefined) ||
-        companies.find((c) => c.slug === 'arabian-desert-ops') ||
+        companies.find((c) => c.isDemo || c.slug === 'demo') ||
         companies[0];
       const nextActiveCompanyId = matchedCompany?.id || '';
       const validCompanyIds = new Set(companies.map((c) => c.id));
@@ -1738,11 +1998,12 @@ async function startServer() {
     asyncHandler(async (req, res) => {
       const p = req.principal!;
       if (p.role === 'SuperAdmin') {
-        res.json({ items: await storeRef.current.listCompanies() });
+        const list = await storeRef.current.listCompanies();
+        res.json({ items: list.map(sanitizeCompanyForClient) });
         return;
       }
       const c = await storeRef.current.getCompanyById(p.companyId);
-      res.json({ items: c ? [c] : [] });
+      res.json({ items: c ? [sanitizeCompanyForClient(c)] : [] });
     }),
   );
 
@@ -1751,7 +2012,7 @@ async function startServer() {
     authMiddleware,
     requirePermission('*'),
     asyncHandler(async (req, res) => {
-      const { name, slug, defaultTimezone, weekendDays, retentionDays } = req.body ?? {};
+      const { name, slug, code, appName, workSiteLabel, defaultTimezone, weekendDays, retentionDays } = req.body ?? {};
       if (typeof name !== 'string' || !name.trim() || typeof slug !== 'string' || !slug.trim()) {
         res.status(400).json({ error: 'Company name and slug are required', code: 'INVALID_COMPANY' });
         return;
@@ -1760,6 +2021,22 @@ async function startServer() {
       if (await storeRef.current.findCompanyBySlug(cleanSlug)) {
         res.status(409).json({ error: 'Company slug already exists', code: 'DUPLICATE_SLUG' });
         return;
+      }
+      let cleanCode: string | undefined;
+      if (code !== undefined && String(code).trim()) {
+        cleanCode = normalizeCompanyCode(String(code));
+        if (!isValidCompanyCode(cleanCode)) {
+          res.status(400).json({ error: 'Company code must be 4 to 5 uppercase letters (A-Z)', code: 'INVALID_COMPANY_CODE' });
+          return;
+        }
+        if (cleanCode === DEMO_COMPANY_CODE) {
+          res.status(409).json({ error: 'Company code DEMO is reserved for the demo company', code: 'RESERVED_COMPANY_CODE' });
+          return;
+        }
+        if (await storeRef.current.findCompanyByCode(cleanCode)) {
+          res.status(409).json({ error: `Company code ${cleanCode} already exists`, code: 'DUPLICATE_COMPANY_CODE' });
+          return;
+        }
       }
       const tz = typeof defaultTimezone === 'string' && defaultTimezone.trim() ? defaultTimezone.trim() : 'Asia/Riyadh';
       try {
@@ -1773,6 +2050,11 @@ async function startServer() {
         id: uuidv7(),
         name: name.trim(),
         slug: cleanSlug,
+        ...(cleanCode ? { code: cleanCode } : {}),
+        appName: typeof appName === 'string' && appName.trim() ? appName.trim() : DEFAULT_APP_NAME,
+        workSiteLabel:
+          typeof workSiteLabel === 'string' && workSiteLabel.trim() ? workSiteLabel.trim() : DEFAULT_WORK_SITE_LABEL,
+        isDemo: false,
         defaultTimezone: tz,
         ...defaultCompanyPolicies(),
         weekendDays: Array.isArray(weekendDays) && weekendDays.length ? weekendDays.map(String) : ['FRI', 'SAT'],
@@ -1792,7 +2074,7 @@ async function startServer() {
         targetId: company.id,
         summary: `Created tenant company ${company.name}`,
       });
-      res.status(201).json(company);
+      res.status(201).json(sanitizeCompanyForClient(company));
     }),
   );
 
@@ -1945,35 +2227,70 @@ async function startServer() {
     asyncHandler(async (req, res) => {
       const p = req.principal!;
       const cid = p.activeCompanyId;
-      const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+      const rawQuery = typeof req.query.q === 'string' ? req.query.q : typeof req.query.search === 'string' ? req.query.search : '';
+      const q = rawQuery.trim();
+      const workSiteFilter = typeof req.query.workSiteId === 'string' && req.query.workSiteId.trim() ? req.query.workSiteId.trim() : '';
       const searchHash = q ? cipher.searchHash(q) : '';
       const allInCompany = await storeRef.current.listEmployees(cid, '', '');
       const visibleSet = getVisibleTeamUserIds(p, allInCompany);
-      const rows = (await storeRef.current.listEmployees(cid, q, searchHash)).filter(
-        (e) => !visibleSet || visibleSet.has(e.userId),
-      );
-      const items = rows.map((e) => ({
-        id: e.id,
-        companyId: e.companyId,
-        userId: e.userId,
-        employeeCode: e.employeeCode,
-        fullName: e.fullName,
-        fullNameAr: e.fullNameAr,
-        email: e.email,
-        role: e.role,
-        department: e.department,
-        workSiteId: e.workSiteId,
-        managerId: e.managerId,
-        joiningDate: e.joiningDate,
-        shiftId: e.shiftId,
-        geofenceZoneId: e.geofenceZoneId,
-        nationalIdMasked: e.nationalIdMasked,
-        mobileMasked: e.mobileMasked,
-        consentRecordedAtUtc: e.consentRecordedAtUtc,
-        consentVersion: e.consentVersion,
-        retentionUntilUtc: e.retentionUntilUtc,
-        active: e.active,
-      }));
+      const allowedProjects = getAllowedProjectIds(p, allInCompany);
+      if (workSiteFilter && allowedProjects && !allowedProjects.has(workSiteFilter)) {
+        res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
+      const rows = (await storeRef.current.listEmployees(cid, q, searchHash)).filter((e) => {
+        if (visibleSet && !visibleSet.has(e.userId)) return false;
+        if (allowedProjects) {
+          const inAllowed =
+            allowedProjects.has(e.workSiteId) ||
+            (Array.isArray(e.assignedProjectIds) && e.assignedProjectIds.some((pid) => allowedProjects.has(pid)));
+          if (!inAllowed && e.userId !== p.userId) return false;
+        }
+        if (workSiteFilter && e.workSiteId !== workSiteFilter) return false;
+        return true;
+      });
+      const items = rows.map((e) => {
+        const photoStatus = e.photoStatus ?? 'none';
+        const processedPhotoUrl =
+          photoStatus === 'needs_review'
+            ? '/api/v1/employees/photos/placeholder'
+            : e.processedPhotoFileId
+              ? `/api/v1/employees/photos/${encodeURIComponent(e.processedPhotoFileId)}`
+              : e.photoFileId
+                ? `/api/v1/employees/photos/${encodeURIComponent(e.photoFileId)}`
+                : null;
+        return {
+          id: e.id,
+          companyId: e.companyId,
+          userId: e.userId,
+          employeeCode: e.employeeCode,
+          fullName: e.fullName,
+          fullNameAr: e.fullNameAr,
+          email: e.email,
+          role: e.role,
+          assignedProjectIds: e.assignedProjectIds,
+          department: e.department,
+          workSiteId: e.workSiteId,
+          managerId: e.managerId,
+          joiningDate: e.joiningDate,
+          shiftId: e.shiftId,
+          geofenceZoneId: e.geofenceZoneId,
+          photoFileId: e.photoFileId,
+          processedPhotoFileId: e.processedPhotoFileId,
+          pendingPhotoFileId: e.pendingPhotoFileId,
+          processedPhotoUrl,
+          photoStatus,
+          photoReviewComment: e.photoReviewComment,
+          photoUpdatedAtUtc: e.photoUpdatedAtUtc,
+          photoChinCropRatio: e.photoChinCropRatio,
+          nationalIdMasked: e.nationalIdMasked,
+          mobileMasked: e.mobileMasked,
+          consentRecordedAtUtc: e.consentRecordedAtUtc,
+          consentVersion: e.consentVersion,
+          retentionUntilUtc: e.retentionUntilUtc,
+          active: e.active,
+        };
+      });
       res.json({ items });
     }),
   );
@@ -1985,7 +2302,7 @@ async function startServer() {
     requirePermission('employees:write'),
     asyncHandler(async (req, res) => {
       const cid = req.principal!.activeCompanyId;
-      const { fullName, email, employeeCode, role, department, workSiteId, nationalId, mobile, consentAccepted, consentVersion, password } = req.body ?? {};
+      const { fullName, email, employeeCode, role, assignedProjectIds, department, workSiteId, nationalId, mobile, consentAccepted, consentVersion, password } = req.body ?? {};
       if (!consentAccepted || typeof fullName !== 'string' || !fullName.trim() || typeof nationalId !== 'string' || !nationalId.trim() || typeof mobile !== 'string' || !mobile.trim() || typeof email !== 'string' || !email.includes('@')) {
         res.status(400).json({ error: 'Full name, email, national ID, mobile, and consent confirmation are required', code: 'INVALID_EMPLOYEE' });
         return;
@@ -2000,8 +2317,16 @@ async function startServer() {
       const now = new Date();
       const nowIso = now.toISOString();
       const retentionUntilUtc = new Date(now.getTime() + (company?.retentionDays || 365) * 86400_000).toISOString();
-      const assignedRole: Role = (['CompanyAdmin', 'HR', 'Manager', 'Employee'].includes(role) ? role : 'Employee') as Role;
+      const assignedRole: Role = (
+        ['CompanyAdmin', 'ProjectAdmin', 'ProjectManager', 'HR', 'Manager', 'Employee'].includes(role) ? role : 'Employee'
+      ) as Role;
       const cleanCode = typeof employeeCode === 'string' && employeeCode.trim() ? employeeCode.trim().toUpperCase() : undefined;
+      const primarySiteId = typeof workSiteId === 'string' ? workSiteId : '';
+      const cleanAssignedProjects = Array.isArray(assignedProjectIds)
+        ? Array.from(new Set(assignedProjectIds.map(String).filter(Boolean)))
+        : (assignedRole === 'ProjectAdmin' || assignedRole === 'ProjectManager') && primarySiteId
+          ? [primarySiteId]
+          : undefined;
 
       const userId = uuidv7();
       if (typeof password === 'string' && password.length > 0) {
@@ -2019,6 +2344,7 @@ async function startServer() {
           fullName: fullName.trim(),
           passwordHash: hashPassword(password),
           role: assignedRole,
+          ...(cleanAssignedProjects ? { assignedProjectIds: cleanAssignedProjects } : {}),
           active: true,
           createdAtUtc: nowIso,
         });
@@ -2032,8 +2358,9 @@ async function startServer() {
         fullName: fullName.trim(),
         email: cleanEmail,
         role: assignedRole,
+        ...(cleanAssignedProjects ? { assignedProjectIds: cleanAssignedProjects } : {}),
         department: typeof department === 'string' && department.trim() ? department.trim() : 'Operations',
-        workSiteId: typeof workSiteId === 'string' ? workSiteId : '',
+        workSiteId: primarySiteId,
         nationalIdEncrypted: cipher.encrypt(nationalId),
         nationalIdHash: nidHash,
         nationalIdMasked: cipher.maskTail(nationalId, 4),
@@ -2044,6 +2371,7 @@ async function startServer() {
         consentVersion: typeof consentVersion === 'string' && consentVersion ? consentVersion : 'v1.0',
         retentionUntilUtc,
         active: true,
+        photoStatus: 'none' as const,
         createdAtUtc: nowIso,
       };
       await storeRef.current.createEmployee(emp);
@@ -2064,8 +2392,11 @@ async function startServer() {
         fullName: emp.fullName,
         email: emp.email,
         role: emp.role,
+        assignedProjectIds: emp.assignedProjectIds,
         department: emp.department,
         workSiteId: emp.workSiteId,
+        photoStatus: emp.photoStatus,
+        processedPhotoUrl: null,
         nationalIdMasked: emp.nationalIdMasked,
         mobileMasked: emp.mobileMasked,
         consentRecordedAtUtc: emp.consentRecordedAtUtc,
@@ -2084,10 +2415,41 @@ async function startServer() {
     asyncHandler(async (req, res) => {
       const p = req.principal!;
       const cid = p.activeCompanyId;
+      const workSiteFilter = typeof req.query.workSiteId === 'string' && req.query.workSiteId.trim() ? req.query.workSiteId.trim() : '';
       const employees = await storeRef.current.listEmployees(cid, '', '');
       const visibleSet = getVisibleTeamUserIds(p, employees);
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      if (workSiteFilter && allowedProjects && !allowedProjects.has(workSiteFilter)) {
+        res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
+      const empByUserId = new Map(employees.map((e) => [e.userId, e]));
       const all = await storeRef.current.listAttendance(cid, p.role === 'Employee' ? p.userId : undefined);
-      const items = visibleSet ? all.filter((rec) => visibleSet.has(rec.employeeId)) : all;
+      const items = all
+        .filter((rec) => {
+          if (visibleSet && !visibleSet.has(rec.employeeId)) return false;
+          if (allowedProjects && !allowedProjects.has(rec.workSiteId)) return false;
+          if (workSiteFilter && rec.workSiteId !== workSiteFilter) return false;
+          return true;
+        })
+        .map((rec) => {
+          const emp = empByUserId.get(rec.employeeId);
+          const photoStatus = emp?.photoStatus ?? 'none';
+          const processedPhotoUrl =
+            photoStatus === 'needs_review'
+              ? '/api/v1/employees/photos/placeholder'
+              : emp?.processedPhotoFileId
+                ? `/api/v1/employees/photos/${encodeURIComponent(emp.processedPhotoFileId)}`
+                : emp?.photoFileId
+                  ? `/api/v1/employees/photos/${encodeURIComponent(emp.photoFileId)}`
+                  : null;
+          return {
+            ...rec,
+            source: rec.source ?? (rec.mode === 'remote_no_biometric' ? 'mobile' : 'web'),
+            photoStatus,
+            processedPhotoUrl,
+          };
+        });
       res.json({ items });
     }),
   );
@@ -2247,9 +2609,17 @@ async function startServer() {
       const p = req.principal!;
       const cid = p.activeCompanyId;
       const recordId = String(req.params.recordId || '');
-      const rec = await storeRef.current.getAttendanceById(cid, recordId);
+      const [rec, employees] = await Promise.all([
+        storeRef.current.getAttendanceById(cid, recordId),
+        storeRef.current.listEmployees(cid, '', ''),
+      ]);
       if (!rec) {
         res.status(404).json({ error: 'Attendance record not found', code: 'NOT_FOUND' });
+        return;
+      }
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      if (allowedProjects && !allowedProjects.has(rec.workSiteId)) {
+        res.status(403).json({ error: 'Cannot review attendance outside your assigned project(s)', code: 'PROJECT_FORBIDDEN' });
         return;
       }
       const prevApproval = rec.approvalStatus;
@@ -2337,6 +2707,23 @@ async function startServer() {
         summary: 'Hello module ping recorded',
       });
       res.status(201).json(item);
+    }),
+  );
+
+  app.use(
+    '/api/v1/mobile',
+    createMobileRouter(ctx, {
+      asyncHandler,
+      checkCompositeLoginLimit,
+      getClientMeta,
+    }),
+  );
+
+  app.use(
+    '/api/v1/system',
+    createSystemRouter(ctx, {
+      authMiddleware,
+      asyncHandler,
     }),
   );
 

@@ -217,3 +217,75 @@ func TestAdapterSwitchByConfigOnly(t *testing.T) {
 		t.Fatalf("expected error on unknown DB_ADAPTER")
 	}
 }
+
+func TestDemoAndTDCTenantIsolationAndBranding(t *testing.T) {
+	logger := security.NewRedactingLogger()
+	app, err := Build(context.Background(), Config{
+		DataEncryptionKey: []byte("test-encryption-key-32-bytes-min"),
+		SearchHashKey:     []byte("test-search-hash-key-32-bytes-min"),
+		FileStorageDir:    t.TempDir(),
+	}, logger)
+	if err != nil {
+		t.Fatalf("build seeded app failed: %v", err)
+	}
+
+	// Verify case-insensitive public branding lookup for DEMO & TDC
+	for _, tc := range []struct {
+		code   string
+		isDemo bool
+	}{
+		{"demo", true},
+		{"TDC", false},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/public/company-branding?companyCode="+tc.code, nil)
+		rec := httptest.NewRecorder()
+		app.Router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("branding %s failed: %d", tc.code, rec.Code)
+		}
+		var b struct {
+			IsDemo  bool   `json:"isDemo"`
+			AppName string `json:"appName"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &b)
+		if b.IsDemo != tc.isDemo || b.AppName != "Workspace" {
+			t.Fatalf("unexpected branding for %s: %+v", tc.code, b)
+		}
+	}
+
+	// Demo user cannot log into TDC (generic 401 error)
+	badLogin, _ := json.Marshal(map[string]string{
+		"companyCode": "TDC",
+		"identifier":  "EMP-001",
+		"password":    "DemoEmp@123",
+	})
+	reqBad := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(badLogin))
+	reqBad.Header.Set("Content-Type", "application/json")
+	recBad := httptest.NewRecorder()
+	app.Router.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when DEMO user tries TDC login, got %d", recBad.Code)
+	}
+
+	// TDC user logs into TDC (case-insensitive code) and cannot access DEMO worksites
+	tdcLogin, _ := json.Marshal(map[string]string{
+		"companyCode": "tdc",
+		"identifier":  "TDC-001",
+		"password":    "TdcEmp@123",
+	})
+	reqGood := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(tdcLogin))
+	reqGood.Header.Set("Content-Type", "application/json")
+	recGood := httptest.NewRecorder()
+	app.Router.ServeHTTP(recGood, reqGood)
+	if recGood.Code != http.StatusOK {
+		t.Fatalf("expected 200 on TDC login, got %d: %s", recGood.Code, recGood.Body.String())
+	}
+	sessCookie := extractCookie(recGood.Result(), security.SessionCookieName)
+	wsReq := httptest.NewRequest(http.MethodGet, "/api/v1/worksites", nil)
+	wsReq.AddCookie(sessCookie)
+	wsRec := httptest.NewRecorder()
+	app.Router.ServeHTTP(wsRec, wsReq)
+	if wsRec.Code != http.StatusOK || bytes.Contains(wsRec.Body.Bytes(), []byte("Riyadh Olaya HQ")) {
+		t.Fatalf("expected isolated TDC worksites without DEMO data, got %s", wsRec.Body.String())
+	}
+}

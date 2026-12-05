@@ -28,11 +28,16 @@ func cloneCompany(c domain.Company) domain.Company {
 func (r *CompanyRepo) Create(_ context.Context, c domain.Company) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	codeNorm := domain.NormalizeCompanyCode(c.Code)
 	for _, existing := range r.items {
 		if existing.Slug == c.Slug {
 			return domain.ErrDuplicateSlug
 		}
+		if codeNorm != "" && domain.NormalizeCompanyCode(existing.Code) == codeNorm {
+			return domain.ErrDuplicateCode
+		}
 	}
+	c.Code = codeNorm
 	r.items[c.ID] = cloneCompany(c)
 	return nil
 }
@@ -59,6 +64,21 @@ func (r *CompanyRepo) GetBySlug(_ context.Context, slug string) (domain.Company,
 	return domain.Company{}, domain.ErrCompanyNotFound
 }
 
+func (r *CompanyRepo) GetByCode(_ context.Context, code string) (domain.Company, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	target := domain.NormalizeCompanyCode(code)
+	if target == "" {
+		return domain.Company{}, domain.ErrCompanyNotFound
+	}
+	for _, c := range r.items {
+		if domain.NormalizeCompanyCode(c.Code) == target {
+			return cloneCompany(c), nil
+		}
+	}
+	return domain.Company{}, domain.ErrCompanyNotFound
+}
+
 func (r *CompanyRepo) List(_ context.Context) ([]domain.Company, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -75,6 +95,13 @@ func (r *CompanyRepo) Update(_ context.Context, c domain.Company) error {
 	if _, ok := r.items[c.ID]; !ok {
 		return domain.ErrCompanyNotFound
 	}
+	codeNorm := domain.NormalizeCompanyCode(c.Code)
+	for _, existing := range r.items {
+		if existing.ID != c.ID && codeNorm != "" && domain.NormalizeCompanyCode(existing.Code) == codeNorm {
+			return domain.ErrDuplicateCode
+		}
+	}
+	c.Code = codeNorm
 	r.items[c.ID] = cloneCompany(c)
 	return nil
 }

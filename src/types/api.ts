@@ -1,4 +1,72 @@
-export type Role = 'SuperAdmin' | 'CompanyAdmin' | 'HR' | 'Manager' | 'Employee';
+export type Role = 'SuperAdmin' | 'CompanyAdmin' | 'HR' | 'Manager' | 'ProjectAdmin' | 'ProjectManager' | 'Employee';
+
+export type ThemeMode = 'light' | 'dark' | 'system';
+
+export type PhotoStatus = 'none' | 'approved' | 'pending_hr' | 'needs_review' | 'rejected';
+
+export interface PhotoSettings {
+  chinCropRatio: number;
+  chinCropRationale?: string;
+  requireHrApproval: boolean;
+  consentLine?: string;
+}
+
+export interface AttendanceWorkflowConfig {
+  approvalStages: 1 | 2;
+  fieldActivityApprover: 'ProjectManager' | 'ProjectAdmin' | 'HR';
+}
+
+export interface PhotoAdjustments {
+  zoom?: number;
+  offsetX?: number;
+  offsetY?: number;
+  rotationDeg?: number;
+  brightness?: number;
+}
+
+export interface PhotoQualityCheckItem {
+  key: string;
+  label: string;
+  passed: boolean;
+  message: string;
+}
+
+export interface PhotoPipelineResponse {
+  previewOnly?: boolean;
+  status: string;
+  photoStatus?: PhotoStatus;
+  processedPhotoFileId?: string | null;
+  pendingPhotoFileId?: string | null;
+  processedPhotoUrl?: string | null;
+  pendingPhotoUrl?: string | null;
+  beforePreviewDataUrl?: string;
+  afterPreviewDataUrl?: string | null;
+  failureReason?: string;
+  message?: string;
+  checks?: PhotoQualityCheckItem[];
+  failures?: string[];
+  chinCropRatio?: number;
+  chinCropRationale?: string;
+  consentLine?: string;
+  processorName?: string;
+}
+
+export interface PhotoReviewItemDTO {
+  employeeId: string;
+  userId: string;
+  employeeCode?: string;
+  fullName: string;
+  department: string;
+  workSiteId: string;
+  photoStatus: PhotoStatus;
+  photoReviewComment: string | null;
+  photoUpdatedAtUtc: string | null;
+  photoChinCropRatio: number | null;
+  photoProcessorName: string | null;
+  processedPhotoUrl: string | null;
+  pendingPhotoUrl: string | null;
+  originalPhotoUrl: string | null;
+}
 
 export interface Principal {
   userId: string;
@@ -8,11 +76,22 @@ export interface Principal {
   role: Role;
   permissions: string[];
   mustChangePassword?: boolean;
+  themePreference?: ThemeMode;
+  assignedProjectIds?: string[];
+  processedPhotoUrl?: string | null;
+  photoStatus?: PhotoStatus;
+  photoConsentLine?: string;
+  featureFlags?: Record<string, boolean>;
 }
 
 export interface SessionDeviceDTO {
   id: string;
+  sessionKind?: 'web' | 'mobile';
   deviceLabel: string;
+  deviceId?: string;
+  platform?: string;
+  appVersion?: string;
+  hasPushToken?: boolean;
   ipAddress: string;
   createdAtUtc: string;
   lastSeenAtUtc: string;
@@ -20,6 +99,55 @@ export interface SessionDeviceDTO {
   absoluteExpiresAtUtc: string;
   current: boolean;
   revoked: boolean;
+}
+
+export interface MobileProfileDocumentDTO {
+  id: string;
+  kind: string;
+  fileId: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  uploadedAtUtc: string;
+  url: string;
+}
+
+export interface MobileProfileHRCommentDTO {
+  id: string;
+  authorUserId: string;
+  authorName: string;
+  decision: 'Submitted' | 'Approved' | 'ChangesRequested' | 'Rejected' | 'Comment';
+  comment: string;
+  createdAtUtc: string;
+}
+
+export interface MobileProfileReviewItemDTO {
+  companyId: string;
+  userId: string;
+  employeeId: string;
+  fullNameEn: string;
+  fullNameAr: string;
+  designation: string;
+  department: string;
+  dateOfBirth: string;
+  nationality: string;
+  gender: string;
+  address: string;
+  emergencyContactName: string;
+  emergencyContactPhone: string;
+  emergencyContactRelation: string;
+  customFields: Record<string, string>;
+  photoFileId?: string;
+  photoUrl: string | null;
+  idDocumentFileId?: string;
+  documents: MobileProfileDocumentDTO[];
+  submissionStatus: 'Draft' | 'Submitted' | 'ChangesRequested' | 'Approved' | 'Rejected';
+  hrComments: MobileProfileHRCommentDTO[];
+  latestHrComment?: string;
+  submittedAtUtc?: string;
+  reviewedBy?: string;
+  reviewedAtUtc?: string;
+  updatedAtUtc: string;
 }
 
 export interface MenuEntry {
@@ -87,6 +215,11 @@ export interface Company {
   name: string;
   nameAr?: string;
   slug: string;
+  code?: string;
+  appName?: string;
+  workSiteLabel?: string;
+  isDemo?: boolean;
+  dedicatedDbConfigured?: boolean;
   registrationNumber?: string;
   address?: string;
   contactEmail?: string;
@@ -106,6 +239,9 @@ export interface Company {
   signInPolicy: SignInPolicy;
   emailSettings: EmailSettings;
   onboardingConfig?: OnboardingConfig;
+  photoSettings?: PhotoSettings;
+  attendanceWorkflow?: AttendanceWorkflowConfig;
+  featureFlags?: Record<string, boolean>;
   createdAtUtc: string;
   updatedAtUtc: string;
 }
@@ -113,8 +249,13 @@ export interface Company {
 export interface PublicCompanyBrandingDTO {
   id: string;
   slug: string;
+  code?: string;
   name: string;
   nameAr?: string;
+  appName?: string;
+  workSiteLabel?: string;
+  isDemo?: boolean;
+  defaultLanguage?: 'en' | 'ar';
   registrationNumber?: string;
   logoUrl?: string;
   logoVersion: number;
@@ -165,6 +306,8 @@ export interface WorkSite {
   attendanceRecordCount?: number;
   assignedDepartments?: string[];
   canDelete?: boolean;
+  webPunchPolicy?: 'allow' | 'allow_network_only' | 'require_mobile_app';
+  allowedNetworkCidrs?: string[];
 }
 
 export interface WizardWorkSiteDraft {
@@ -234,6 +377,7 @@ export interface WizardDraftPayload {
   company: {
     name: string;
     slug: string;
+    code?: string;
     logoDataUrl?: string;
     defaultTimezone: string;
     defaultLanguage: 'en' | 'ar';
@@ -283,6 +427,10 @@ export interface EmployeeDTO {
   consentVersion: string;
   retentionUntilUtc: string;
   active: boolean;
+  assignedProjectIds?: string[];
+  processedPhotoUrl?: string | null;
+  photoStatus?: PhotoStatus;
+  photoReviewComment?: string;
 }
 
 export interface CheckedZoneSnapshot {
@@ -316,6 +464,14 @@ export interface AttendanceRecord {
   checkedZoneSnapshot?: CheckedZoneSnapshot | null;
   remoteNote: string;
   workedMinutes: number;
+  source?: string;
+  fieldActivityId?: string;
+  fieldActivityCategory?: string;
+  fieldActivityStatus?: 'pending' | 'approved' | 'rejected';
+  checkInLatitude?: number;
+  checkInLongitude?: number;
+  checkOutLatitude?: number;
+  checkOutLongitude?: number;
 }
 
 export interface AuditEntry {
@@ -667,3 +823,330 @@ export interface LiveDashboardSnapshotDTO {
   };
   employees: LiveEmployeeSnapshotDTO[];
 }
+
+export type DailyApprovalState =
+  | 'Pending'
+  | 'Approved by Project Admin'
+  | 'Approved by Project Manager'
+  | 'Rejected'
+  | 'Returned';
+
+export type ApprovalExceptionCode =
+  | 'outside_zone'
+  | 'field_activity'
+  | 'missing_punch'
+  | 'low_accuracy'
+  | 'flagged_risk';
+
+export interface DailyApprovalRecordDTO {
+  id: string;
+  companyId: string;
+  employeeId: string;
+  employeeName: string;
+  employeeCode?: string;
+  workSiteId: string;
+  workSiteName: string;
+  workDateLocal: string;
+  attendanceRecordId?: string;
+  state: DailyApprovalState;
+  stagesRequired: 1 | 2;
+  hasException: boolean;
+  exceptionFlags: ApprovalExceptionCode[];
+  workedMinutes: number;
+  source?: string;
+  stage1ByName?: string;
+  stage1AtUtc?: string;
+  stage2ByName?: string;
+  stage2AtUtc?: string;
+  returnedComment?: string;
+  rejectedReason?: string;
+  lockedForPayroll: boolean;
+  lockedAtUtc?: string;
+  processedPhotoUrl?: string | null;
+  photoStatus?: PhotoStatus;
+  corrections: Array<{
+    correctedByName: string;
+    actorRole: string;
+    previousState: DailyApprovalState;
+    nextState: DailyApprovalState;
+    reason: string;
+    correctedAtUtc: string;
+  }>;
+  updatedAtUtc: string;
+}
+
+export type FieldActivityCategory = 'Field visit' | 'Government office' | 'Client site' | 'Other';
+
+export interface FieldActivityRequestDTO {
+  id: string;
+  companyId: string;
+  employeeId: string;
+  employeeName: string;
+  employeeCode?: string;
+  workSiteId: string;
+  workSiteName: string;
+  workDateLocal: string;
+  attendanceRecordId?: string;
+  category: FieldActivityCategory;
+  comment: string;
+  attachmentUrl?: string;
+  attachmentName?: string;
+  status: 'Pending' | 'Approved' | 'Rejected';
+  reviewedByName?: string;
+  reviewedAtUtc?: string;
+  reviewComment?: string;
+  createdAtUtc: string;
+  processedPhotoUrl?: string | null;
+  photoStatus?: PhotoStatus;
+}
+
+export interface WorkflowNotificationDTO {
+  id: string;
+  companyId: string;
+  recipientUserId: string;
+  title: string;
+  message: string;
+  category: 'field_activity' | 'approval' | 'photo';
+  relatedId?: string;
+  read: boolean;
+  createdAtUtc: string;
+}
+
+export interface RecentPunchCardDTO {
+  id: string;
+  employeeId: string;
+  employeeName: string;
+  employeePhotoUrl: string | null;
+  photoStatus: PhotoStatus;
+  direction: 'in' | 'out';
+  punchType: string;
+  occurredAtUtc: string;
+  workSiteId: string;
+  workSiteName: string;
+  source: string;
+  status: string;
+  insideZone: boolean;
+}
+
+export interface AttendanceOverviewDTO {
+  tiles: {
+    todayCheckedIn: number;
+    todayCheckedOut: number;
+    todayTotal: number;
+    pendingRemoteReviews: number;
+    activeEmployees: number;
+    configuredSites: number;
+  };
+  punchSource: 'web';
+  selectedProjectId: string | null;
+  webPunchAllowed: boolean;
+  webPunchBlockedMessage: string | null;
+  webPunchAppLink: string;
+  projects: Array<{
+    id: string;
+    code?: string;
+    name: string;
+    nameAr?: string;
+    siteType: 'office' | 'remote_area';
+    timezone: string;
+    latitude: number;
+    longitude: number;
+    radiusMeters: number;
+    active: boolean;
+    webPunchPolicy: 'allow' | 'allow_network_only' | 'require_mobile_app';
+    allowedNetworkCidrs: string[];
+  }>;
+  zones: GeofenceZoneDTO[];
+  openAttendance: AttendanceRecord | null;
+  recentPunches: RecentPunchCardDTO[];
+}
+
+// --- U1-U4: Versioning, Migrations, Backups & System Updates ---
+export interface FeatureFlagDescriptorDTO {
+  key: string;
+  labelEn: string;
+  labelAr: string;
+  description: string;
+  introducedIn: string;
+  defaultEnabled: boolean;
+}
+
+export interface MigrationDryRunResultDTO {
+  affectedCount: number;
+  summary: string;
+  wouldChangeCollections: string[];
+  details: string[];
+}
+
+export interface SchemaMigrationRecordDTO {
+  id: string;
+  version: string;
+  name: string;
+  checksum: string;
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'rolled_back';
+  startedAtUtc: string;
+  finishedAtUtc?: string;
+  durationMs?: number;
+  executedBy: string;
+  log: string[];
+}
+
+export interface BackupMetadataDTO {
+  id: string;
+  fileName: string;
+  createdAtUtc: string;
+  createdBy: string;
+  reason: 'manual' | 'pre_migration' | 'pre_update' | 'cli' | 'scheduled';
+  appVersion: string;
+  schemaVersion: string;
+  adapter: string;
+  databaseName: string;
+  companyIdFilter?: string;
+  encryptedBytes: number;
+  archiveSha256: string;
+  collectionCounts: Record<string, number>;
+  uploadedFilesCount: number;
+  nativeDumpIncluded: boolean;
+  nativeDumpFile?: string;
+}
+
+export interface RestoreValidationReportDTO {
+  valid: boolean;
+  dryRun: boolean;
+  backupId?: string;
+  archiveAppVersion: string;
+  archiveSchemaVersion: string;
+  currentCodeVersion: string;
+  companyIdFilter?: string;
+  checksumVerified: boolean;
+  collectionCounts: Record<string, number>;
+  actualRecordCounts: Record<string, number>;
+  uploadedFilesCount: number;
+  restoredCollections?: Record<string, number>;
+  restoredFilesCount?: number;
+  errors: string[];
+  warnings: string[];
+}
+
+export interface DeploymentSlotStateDTO {
+  mode: 'persistent_disk' | 'stateless_container';
+  activeVersion: string;
+  previousVersion?: string;
+  stagedVersions: Array<{ version: string; releaseId: string; stagedAtUtc: string; bundleSha256: string }>;
+  containerInstructions: string[];
+}
+
+export interface SystemUpdateHistoryDTO {
+  id: string;
+  type: 'update' | 'rollback' | 'restore' | 'migration';
+  fromVersion: string;
+  toVersion: string;
+  status: 'completed' | 'failed' | 'rolled_back';
+  executedBy: string;
+  startedAtUtc: string;
+  finishedAtUtc?: string;
+  durationMs?: number;
+  preUpdateBackupId?: string;
+  dryRunAffectedCount?: number;
+  logs: string[];
+  notes?: string;
+}
+
+export interface SystemVersionStatusDTO {
+  codeVersion: string;
+  schemaVersion: string;
+  targetSchemaVersion: string;
+  maintenanceMode: boolean;
+  environment: string;
+  adapter: string;
+  databaseName: string;
+  lastUpdateAtUtc: string | null;
+  lastUpdate: SystemUpdateHistoryDTO | null;
+  pendingMigrations: Array<{
+    id: string;
+    version: string;
+    name: string;
+    description: string;
+    checksum: string;
+  }>;
+  appliedMigrations: SchemaMigrationRecordDTO[];
+  featureFlagCatalog: FeatureFlagDescriptorDTO[];
+  companyFeatureFlags: Array<{
+    companyId: string;
+    companyName: string;
+    companyCode?: string;
+    isDemo: boolean;
+    featureFlags: Record<string, boolean>;
+  }>;
+  backupsCount: number;
+  deployment: DeploymentSlotStateDTO;
+}
+
+export interface PreflightReportDTO {
+  compatible: boolean;
+  compatibilityReasons: string[];
+  currentCodeVersion: string;
+  currentSchemaVersion: string;
+  targetVersion: string;
+  targetSchemaVersion: string;
+  signatureVerified: boolean;
+  hashesVerified: boolean;
+  freeDiskBytes: number;
+  estimatedBackupBytes: number;
+  diskSpaceSufficient: boolean;
+  pendingMigrations: Array<{
+    id: string;
+    version: string;
+    name: string;
+    checksum: string;
+    dryRun: MigrationDryRunResultDTO;
+  }>;
+  totalAffectedRecords: number;
+  newFeatureFlags: FeatureFlagDescriptorDTO[];
+  estimatedDurationSeconds: number;
+  deployMode: 'persistent_disk' | 'stateless_container';
+}
+
+export interface ApplyWizardStepDTO {
+  stepNumber: number;
+  key: string;
+  title: string;
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'skipped';
+  percent: number;
+  message: string;
+}
+
+export interface ApplyUpdateJobDTO {
+  jobId: string;
+  releaseId: string;
+  fromVersion: string;
+  toVersion: string;
+  status: 'running' | 'completed' | 'failed' | 'rolled_back';
+  executedBy: string;
+  startedAtUtc: string;
+  finishedAtUtc?: string;
+  enableMaintenanceMode: boolean;
+  rolloutMode: 'none' | 'all_companies' | 'selected_companies' | 'demo_first';
+  selectedCompanyIds: string[];
+  preUpdateBackup?: BackupMetadataDTO;
+  steps: ApplyWizardStepDTO[];
+  logs: string[];
+  errorMessage?: string;
+}
+
+export interface UploadedReleaseResponseDTO {
+  releaseId: string;
+  verifiedAtUtc: string;
+  manifest: {
+    releaseId: string;
+    version: string;
+    minBaseVersion: string;
+    maxBaseVersion: string;
+    createdAtUtc: string;
+    releaseNotes: string;
+    newFeatureFlags: FeatureFlagDescriptorDTO[];
+  };
+  preflight: PreflightReportDTO;
+}
+
+

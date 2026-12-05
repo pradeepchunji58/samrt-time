@@ -8,6 +8,11 @@ import { AttendanceEngineStore } from './modules/attendance_engine.ts';
 import { GeofenceStore } from './modules/geofence.ts';
 import { GeocodeRateLimiter, NominatimGeocoder, type Geocoder } from './modules/geocoder.ts';
 import { MonitoringStore } from './modules/monitoring.ts';
+import { MobileStore } from './modules/mobile.ts';
+import { ResilientImageProcessor, type ImageProcessor } from './modules/photo-pipeline.ts';
+import { buildBuiltinMigrations, MigrationRunner, type MigrationDefinition } from './modules/migrations.ts';
+import { BackupManager, LocalBackupStorage } from './modules/backup.ts';
+import { UpdateManager } from './modules/updates.ts';
 
 export interface AppContext {
   getStore: () => DataStore;
@@ -24,9 +29,26 @@ export interface AppContext {
   geocoder: Geocoder;
   geocodeLimiter: GeocodeRateLimiter;
   monitoring: MonitoringStore;
+  mobile: MobileStore;
+  imageProcessor: ImageProcessor;
+  migrations: MigrationRunner;
+  backups: BackupManager;
+  updates: UpdateManager;
 }
 
-export function createAppContext(getStore: () => DataStore, cipher: FieldCipher): AppContext {
+export function createAppContext(
+  getStore: () => DataStore,
+  cipher: FieldCipher,
+  options?: {
+    geofenceFilePath?: string;
+    imageProcessor?: ImageProcessor;
+    backupDir?: string;
+    backupEncryptionKey?: string;
+    releasePublicKeyPem?: string;
+    stagingDir?: string;
+    extraMigrations?: MigrationDefinition[];
+  },
+): AppContext {
   const sessions = new ServerSessionStore(30 * 60 * 1000, 12 * 60 * 60 * 1000);
   const lockouts = new LockoutTracker(5, 15 * 60 * 1000);
   const authProvider = new PasswordAuthProvider(getStore, lockouts);
@@ -35,10 +57,40 @@ export function createAppContext(getStore: () => DataStore, cipher: FieldCipher)
   const fileStorage = new LocalFileStorage();
   const scheduling = new SchedulingStore();
   const attendanceEngine = new AttendanceEngineStore();
-  const geofence = new GeofenceStore('./data/geofence-zones.json');
+  const geofence = new GeofenceStore(options?.geofenceFilePath ?? './data/geofence-zones.json');
   const geocoder: Geocoder = new NominatimGeocoder();
   const geocodeLimiter = new GeocodeRateLimiter(20, 60_000);
   const monitoring = new MonitoringStore();
+  const mobile = new MobileStore();
+  const imageProcessor: ImageProcessor =
+    options?.imageProcessor ?? new ResilientImageProcessor({ rembgUrl: process.env.REMBG_URL });
+
+  const storeProxy = new Proxy({} as DataStore, {
+    get(_target, prop) {
+      const real = getStore() as unknown as Record<PropertyKey, unknown>;
+      const val = real[prop];
+      return typeof val === 'function' ? val.bind(real) : val;
+    },
+  });
+
+  const migrations = new MigrationRunner(storeProxy, [
+    ...buildBuiltinMigrations(),
+    ...(options?.extraMigrations ?? []),
+  ]);
+  const backupStorage = new LocalBackupStorage(options?.backupDir ?? process.env.BACKUP_DIR);
+  const backups = new BackupManager({
+    getStore,
+    storage: backupStorage,
+    fileStorage,
+    encryptionKey: options?.backupEncryptionKey ?? process.env.BACKUP_ENCRYPTION_KEY,
+  });
+  const updates = new UpdateManager({
+    getStore,
+    runner: migrations,
+    backupManager: backups,
+    publicKeyPem: options?.releasePublicKeyPem,
+    stagingDir: options?.stagingDir,
+  });
 
   return {
     getStore,
@@ -55,6 +107,11 @@ export function createAppContext(getStore: () => DataStore, cipher: FieldCipher)
     geocoder,
     geocodeLimiter,
     monitoring,
+    mobile,
+    imageProcessor,
+    migrations,
+    backups,
+    updates,
   };
 }
 
@@ -115,8 +172,8 @@ export async function seedModuleSampleData(ctx: AppContext): Promise<void> {
       }
     }
 
-    // Seed sample invitation on primary company if empty
-    if (ctx.invitations.listByCompany(company.id).length === 0 && company.slug === 'arabian-desert-ops') {
+    // Seed sample invitation on primary demo company if empty
+    if (ctx.invitations.listByCompany(company.id).length === 0 && (company.isDemo || company.slug === 'demo')) {
       ctx.invitations.create({
         companyId: company.id,
         email: 'layla.harthi@example.sa',

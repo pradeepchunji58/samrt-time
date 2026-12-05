@@ -1,4 +1,4 @@
-.PHONY: up down logs build test test-go test-web lint ci
+.PHONY: up down logs build test test-go test-web lint ci migrate-status migrate-dry-run migrate-up backup restore verify-backup schema-diff release
 
 up:
 	docker compose up --build -d
@@ -28,3 +28,28 @@ lint:
 
 ci:
 	./scripts/ci.sh
+
+migrate-status:
+	npx tsx server/cli/migrate.ts status
+
+migrate-dry-run:
+	npx tsx server/cli/migrate.ts dry-run
+
+migrate-up:
+	npx tsx server/cli/migrate.ts up
+
+backup:
+	npx tsx server/cli/backup-cli.ts backup
+
+verify-backup:
+	npx tsx server/cli/backup-cli.ts verify "$(BACKUP)"
+
+restore:
+	npx tsx server/cli/backup-cli.ts restore "$(BACKUP)" --dry-run
+
+schema-diff:
+	npx tsx scripts/schema-diff.ts --from "$(FROM)" --to "$(TO)" --version "$(VERSION)"
+
+release:
+	npx tsx scripts/release.ts --version "$(VERSION)"
+

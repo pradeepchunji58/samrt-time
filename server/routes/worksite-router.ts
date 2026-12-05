@@ -2,6 +2,8 @@ import express from 'express';
 import { uuidv7 } from '../crypto.ts';
 import type { AppContext } from '../app-context.ts';
 import type { GeofenceZone, LatLng, OutsideZonePolicy, ZoneShape } from '../modules/geofence.ts';
+import { getAllowedProjectIds } from '../modules/identity.ts';
+import { isValidCidrOrIp } from '../modules/attendance_engine.ts';
 import type { DataStore, EmployeeRecord, WorkSite } from '../store.ts';
 import type { RequestWithAuth } from './modules-router.ts';
 
@@ -67,6 +69,8 @@ function sanitizeWorkSiteAudit(site: WorkSite, zones: GeofenceZone[]) {
     weekendDaysOverride: site.weekendDaysOverride ?? [],
     managerName: site.managerName ?? null,
     contactPhone: site.contactPhone ?? null,
+    webPunchPolicy: site.webPunchPolicy ?? 'allow',
+    allowedNetworkCidrs: site.allowedNetworkCidrs ?? [],
     active: site.active,
     zones: zones.map((z) => ({
       name: z.name,
@@ -77,6 +81,63 @@ function sanitizeWorkSiteAudit(site: WorkSite, zones: GeofenceZone[]) {
       maxAccuracyMeters: z.maxAccuracyMeters,
     })),
   };
+}
+
+function parseWebPunchConfig(
+  b: Record<string, unknown>,
+  existing?: WorkSite,
+): { webPunchPolicy: 'allow' | 'allow_network_only' | 'require_mobile_app'; allowedNetworkCidrs: string[] } {
+  let webPunchPolicy: 'allow' | 'allow_network_only' | 'require_mobile_app' = existing?.webPunchPolicy ?? 'allow';
+  if (b.webPunchPolicy !== undefined) {
+    const raw = String(b.webPunchPolicy);
+    if (raw !== 'allow' && raw !== 'allow_network_only' && raw !== 'require_mobile_app') {
+      throw new WorkSiteValidationError(
+        'webPunchPolicy must be allow, allow_network_only, or require_mobile_app',
+        400,
+        'INVALID_WEB_PUNCH_POLICY',
+      );
+    }
+    webPunchPolicy = raw;
+  }
+
+  let allowedNetworkCidrs: string[] = existing?.allowedNetworkCidrs ? [...existing.allowedNetworkCidrs] : [];
+  if (b.allowedNetworkCidrs !== undefined) {
+    const rawList = Array.isArray(b.allowedNetworkCidrs)
+      ? b.allowedNetworkCidrs.map((v) => String(v).trim()).filter(Boolean)
+      : typeof b.allowedNetworkCidrs === 'string'
+        ? b.allowedNetworkCidrs
+            .split(/[\n,;]+/)
+            .map((v) => v.trim())
+            .filter(Boolean)
+        : null;
+    if (!rawList) {
+      throw new WorkSiteValidationError(
+        'allowedNetworkCidrs must be an array or comma-separated list of IP/CIDR entries',
+        400,
+        'INVALID_NETWORK_CIDR',
+      );
+    }
+    for (const cidr of rawList) {
+      if (!isValidCidrOrIp(cidr)) {
+        throw new WorkSiteValidationError(
+          `Invalid IP or CIDR range: "${cidr}"`,
+          400,
+          'INVALID_NETWORK_CIDR',
+        );
+      }
+    }
+    allowedNetworkCidrs = Array.from(new Set(rawList));
+  }
+
+  if (webPunchPolicy === 'allow_network_only' && allowedNetworkCidrs.length === 0) {
+    throw new WorkSiteValidationError(
+      'At least one allowed IP or CIDR range is required when web punch policy is allow_network_only',
+      400,
+      'NETWORK_CIDR_REQUIRED',
+    );
+  }
+
+  return { webPunchPolicy, allowedNetworkCidrs };
 }
 
 interface ParsedZoneInput {
@@ -232,14 +293,25 @@ export function createWorkSiteRouter(deps: WorkSiteRouterDeps): express.Router {
     requireModule('worksites'),
     requirePermission('worksites:read'),
     asyncHandler(async (req, res) => {
-      const cid = req.principal!.activeCompanyId;
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
       const store = resolveStore();
       const [sites, employees, attendance] = await Promise.all([
         store.listWorkSites(cid),
         store.listEmployees(cid, '', ''),
         store.listAttendance(cid),
       ]);
-      const items = await Promise.all(sites.map((site) => enrichWorkSite(store, cid, site, employees, attendance)));
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      const visibleSites = allowedProjects ? sites.filter((s) => allowedProjects.has(s.id)) : sites;
+      const visibleEmployees = allowedProjects
+        ? employees.filter((e) => allowedProjects.has(e.workSiteId))
+        : employees;
+      const visibleAttendance = allowedProjects
+        ? attendance.filter((a) => allowedProjects.has(a.workSiteId))
+        : attendance;
+      const items = await Promise.all(
+        visibleSites.map((site) => enrichWorkSite(store, cid, site, visibleEmployees, visibleAttendance)),
+      );
       res.json({ items });
     }),
   );
@@ -250,14 +322,24 @@ export function createWorkSiteRouter(deps: WorkSiteRouterDeps): express.Router {
     requireModule('worksites'),
     requirePermission('worksites:read'),
     asyncHandler(async (req, res) => {
-      const cid = req.principal!.activeCompanyId;
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const id = String(req.params.id || '');
       const store = resolveStore();
-      const site = await store.getWorkSiteById(cid, String(req.params.id || ''));
+      const [site, employees] = await Promise.all([
+        store.getWorkSiteById(cid, id),
+        store.listEmployees(cid, '', ''),
+      ]);
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      if (allowedProjects && !allowedProjects.has(id)) {
+        res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
       if (!site) {
         res.status(404).json({ error: 'Work site not found', code: 'NOT_FOUND' });
         return;
       }
-      res.json(await enrichWorkSite(store, cid, site));
+      res.json(await enrichWorkSite(store, cid, site, employees));
     }),
   );
 
@@ -398,6 +480,17 @@ export function createWorkSiteRouter(deps: WorkSiteRouterDeps): express.Router {
         throw err;
       }
 
+      let webConfig: { webPunchPolicy: 'allow' | 'allow_network_only' | 'require_mobile_app'; allowedNetworkCidrs: string[] };
+      try {
+        webConfig = parseWebPunchConfig(b);
+      } catch (err) {
+        if (err instanceof WorkSiteValidationError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code });
+          return;
+        }
+        throw err;
+      }
+
       const primaryZone = parsedZones[0];
       const nowIso = new Date().toISOString();
       const ws: WorkSite = {
@@ -418,6 +511,8 @@ export function createWorkSiteRouter(deps: WorkSiteRouterDeps): express.Router {
           : primaryZone.outsidePolicy === 'require_reason_and_approval'
             ? 'remote_reason'
             : 'geofence') as WorkSite['verificationMode'],
+        webPunchPolicy: webConfig.webPunchPolicy,
+        allowedNetworkCidrs: webConfig.allowedNetworkCidrs,
         ...(typeof b.defaultShiftId === 'string' && b.defaultShiftId.trim() ? { defaultShiftId: b.defaultShiftId.trim() } : {}),
         shiftStartLocal,
         shiftEndLocal,
@@ -454,7 +549,15 @@ export function createWorkSiteRouter(deps: WorkSiteRouterDeps): express.Router {
     const cid = p.activeCompanyId;
     const id = String(req.params.id || '');
     const store = resolveStore();
-    const existing = await store.getWorkSiteById(cid, id);
+    const [existing, preEmployees] = await Promise.all([
+      store.getWorkSiteById(cid, id),
+      store.listEmployees(cid, '', ''),
+    ]);
+    const allowedProjects = getAllowedProjectIds(p, preEmployees);
+    if (allowedProjects && !allowedProjects.has(id)) {
+      res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
+      return;
+    }
     if (!existing) {
       res.status(404).json({ error: 'Work site not found', code: 'NOT_FOUND' });
       return;
@@ -649,6 +752,17 @@ export function createWorkSiteRouter(deps: WorkSiteRouterDeps): express.Router {
       nextRadius = Math.round(rad);
     }
 
+    let webConfig: { webPunchPolicy: 'allow' | 'allow_network_only' | 'require_mobile_app'; allowedNetworkCidrs: string[] };
+    try {
+      webConfig = parseWebPunchConfig(b, existing);
+    } catch (err) {
+      if (err instanceof WorkSiteValidationError) {
+        res.status(err.statusCode).json({ error: err.message, code: err.code });
+        return;
+      }
+      throw err;
+    }
+
     const nextActive = typeof b.active === 'boolean' ? b.active : existing.active;
     const updated: WorkSite = {
       ...existing,
@@ -665,6 +779,8 @@ export function createWorkSiteRouter(deps: WorkSiteRouterDeps): express.Router {
       verificationMode: (['geofence', 'remote_reason', 'supervisor_approval'].includes(String(b.verificationMode))
         ? String(b.verificationMode)
         : existing.verificationMode) as WorkSite['verificationMode'],
+      webPunchPolicy: webConfig.webPunchPolicy,
+      allowedNetworkCidrs: webConfig.allowedNetworkCidrs,
       defaultShiftId:
         b.defaultShiftId !== undefined
           ? typeof b.defaultShiftId === 'string' && b.defaultShiftId.trim()
@@ -730,8 +846,17 @@ export function createWorkSiteRouter(deps: WorkSiteRouterDeps): express.Router {
     asyncHandler(async (req, res) => {
       const p = req.principal!;
       const cid = p.activeCompanyId;
+      const id = String(req.params.id || '');
       const store = resolveStore();
-      const existing = await store.getWorkSiteById(cid, String(req.params.id || ''));
+      const [existing, preEmployees] = await Promise.all([
+        store.getWorkSiteById(cid, id),
+        store.listEmployees(cid, '', ''),
+      ]);
+      const allowedProjects = getAllowedProjectIds(p, preEmployees);
+      if (allowedProjects && !allowedProjects.has(id)) {
+        res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
       if (!existing) {
         res.status(404).json({ error: 'Work site not found', code: 'NOT_FOUND' });
         return;
@@ -762,8 +887,17 @@ export function createWorkSiteRouter(deps: WorkSiteRouterDeps): express.Router {
     asyncHandler(async (req, res) => {
       const p = req.principal!;
       const cid = p.activeCompanyId;
+      const id = String(req.params.id || '');
       const store = resolveStore();
-      const existing = await store.getWorkSiteById(cid, String(req.params.id || ''));
+      const [existing, preEmployees] = await Promise.all([
+        store.getWorkSiteById(cid, id),
+        store.listEmployees(cid, '', ''),
+      ]);
+      const allowedProjects = getAllowedProjectIds(p, preEmployees);
+      if (allowedProjects && !allowedProjects.has(id)) {
+        res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
       if (!existing) {
         res.status(404).json({ error: 'Work site not found', code: 'NOT_FOUND' });
         return;
@@ -796,7 +930,15 @@ export function createWorkSiteRouter(deps: WorkSiteRouterDeps): express.Router {
       const cid = p.activeCompanyId;
       const id = String(req.params.id || '');
       const store = resolveStore();
-      const existing = await store.getWorkSiteById(cid, id);
+      const [existing, preEmployees] = await Promise.all([
+        store.getWorkSiteById(cid, id),
+        store.listEmployees(cid, '', ''),
+      ]);
+      const allowedProjects = getAllowedProjectIds(p, preEmployees);
+      if (allowedProjects && !allowedProjects.has(id)) {
+        res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
       if (!existing) {
         res.status(404).json({ error: 'Work site not found', code: 'NOT_FOUND' });
         return;

@@ -1,0 +1,823 @@
+import crypto from 'node:crypto';
+import type {
+  DataStore,
+  SchemaMigrationRecord,
+  SystemSchemaState,
+} from '../store.ts';
+import { BASELINE_SCHEMA_VERSION, compareSemver, isValidSemver } from '../version.ts';
+
+export interface MigrationDryRunResult {
+  affectedCount: number;
+  summary: string;
+  details: string[];
+  sampleIds: string[];
+}
+
+export interface MigrationBatchContext {
+  store: DataStore;
+  batchSize: number;
+  cursorState?: string;
+}
+
+export interface MigrationStepResult {
+  processedCount: number;
+  totalCount: number;
+  cursorState?: string;
+  done: boolean;
+  log: string[];
+}
+
+export interface MigrationDefinition {
+  id: string;
+  version: string;
+  name: string;
+  description: string;
+  batchSize?: number;
+  sourceDigestSeed?: string;
+  dryRun: (ctx: { store: DataStore }) => Promise<MigrationDryRunResult>;
+  up: (ctx: MigrationBatchContext) => Promise<MigrationStepResult>;
+  down: (ctx: MigrationBatchContext) => Promise<MigrationStepResult>;
+}
+
+export interface MigrationProgressEvent {
+  migrationId: string;
+  version: string;
+  phase: 'starting' | 'batch' | 'completed' | 'rolled_back' | 'failed';
+  processedCount: number;
+  totalCount: number;
+  percent: number;
+  message: string;
+}
+
+export interface StartupGateEvaluation {
+  status: 'ready' | 'maintenance' | 'refuse_start';
+  codeVersion: string;
+  dbSchemaVersion: string | null;
+  targetSchemaVersion: string;
+  pendingCount: number;
+  reason?: string;
+  message: string;
+}
+
+export function computeMigrationChecksum(def: Pick<MigrationDefinition, 'id' | 'version' | 'name' | 'sourceDigestSeed' | 'up' | 'down'>): string {
+  const h = crypto.createHash('sha256');
+  h.update(`${def.id}|${def.version}|${def.name}|`);
+  if (def.sourceDigestSeed) {
+    h.update(def.sourceDigestSeed);
+  } else {
+    h.update(def.up.toString());
+    h.update('|');
+    h.update(def.down.toString());
+  }
+  return h.digest('hex');
+}
+
+export function validateMigrationDefinitions(defs: MigrationDefinition[]): void {
+  const seenIds = new Set<string>();
+  for (const d of defs) {
+    if (!d.id || !/^\d{4}_[a-z0-9_]+$/.test(d.id)) {
+      throw new Error(`Migration id "${d.id}" must follow NNNN_snake_case convention`);
+    }
+    if (!isValidSemver(d.version)) {
+      throw new Error(`Migration ${d.id} has invalid semantic version "${d.version}"`);
+    }
+    if (seenIds.has(d.id)) {
+      throw new Error(`Duplicate migration id "${d.id}"`);
+    }
+    seenIds.add(d.id);
+    if (typeof d.up !== 'function' || typeof d.down !== 'function') {
+      throw new Error(`Migration ${d.id} must define both up and down steps`);
+    }
+    const upLen = d.up.toString().replace(/\s+/g, '').length;
+    const downLen = d.down.toString().replace(/\s+/g, '').length;
+    if (upLen < 12 || downLen < 12) {
+      throw new Error(`Migration ${d.id} has empty up or down implementation`);
+    }
+  }
+}
+
+/**
+ * 0001_baseline_1_0_0:
+ * Records an existing live database or newly seeded database at schema version 1.0.0
+ * strictly via detect-and-index (zero record mutation, zero rename, zero drops).
+ */
+export const BASELINE_MIGRATION_1_0_0: MigrationDefinition = {
+  id: '0001_baseline_1_0_0',
+  version: BASELINE_SCHEMA_VERSION,
+  name: 'baseline_existing_live_schema',
+  description: 'Detects existing collections/tables without modifying or dropping data and records baseline schema version 1.0.0',
+  batchSize: 500,
+  sourceDigestSeed: 'baseline-v1.0.0-detect-and-index-only',
+  async dryRun({ store }) {
+    const counts = await store.countCollections();
+    const totalRecords = Object.values(counts).reduce((sum, n) => sum + n, 0);
+    return {
+      affectedCount: 0,
+      summary: `Baseline 1.0.0 will record existing schema (${totalRecords} existing records preserved untouched).`,
+      details: Object.entries(counts).map(([col, count]) => `${col}: ${count} existing records verified`),
+      sampleIds: [],
+    };
+  },
+  async up({ store }) {
+    const counts = await store.countCollections();
+    const total = Object.values(counts).reduce((sum, n) => sum + n, 0);
+    const logs = [
+      `Detected adapter=${store.adapterName} database=${store.databaseName}`,
+      ...Object.entries(counts).map(([col, c]) => `Verified collection ${col}: ${c} records (untouched)`),
+      `Recorded baseline schema ${BASELINE_SCHEMA_VERSION} without modifying live data`,
+    ];
+    return {
+      processedCount: total,
+      totalCount: total,
+      done: true,
+      log: logs,
+    };
+  },
+  async down({ store }) {
+    const counts = await store.countCollections();
+    const total = Object.values(counts).reduce((sum, n) => sum + n, 0);
+    return {
+      processedCount: total,
+      totalCount: total,
+      done: true,
+      log: ['Reverted baseline schema version marker 1.0.0 without touching live collections'],
+    };
+  },
+};
+
+export function buildBuiltinMigrations(): MigrationDefinition[] {
+  return [BASELINE_MIGRATION_1_0_0];
+}
+
+/**
+ * Helper factory creating an expand-then-contract additive field migration
+ * with batched execution, crash-safe cursorState resume, dry-run preview, and clean down step.
+ */
+export function createAdditiveFieldMigration(params: {
+  id: string;
+  version: string;
+  name: string;
+  description: string;
+  collection: 'companies' | 'employees' | 'worksites' | 'attendance';
+  fieldName: string;
+  defaultValue: unknown;
+  batchSize?: number;
+}): MigrationDefinition {
+  const bSize = Math.max(1, params.batchSize ?? 100);
+  const seed = `additive:${params.id}:${params.version}:${params.collection}:${params.fieldName}:${JSON.stringify(params.defaultValue)}`;
+  return {
+    id: params.id,
+    version: params.version,
+    name: params.name,
+    description: params.description,
+    batchSize: bSize,
+    sourceDigestSeed: seed,
+    async dryRun({ store }) {
+      const snapshot = await store.exportAllCollections();
+      const rows = snapshot[params.collection] ?? [];
+      const toChange = rows.filter((r) => r[params.fieldName] === undefined);
+      return {
+        affectedCount: toChange.length,
+        summary: `Would add optional field "${params.fieldName}" to ${toChange.length} of ${rows.length} "${params.collection}" records.`,
+        details: [
+          `Collection: ${params.collection}`,
+          `Total records scanned: ${rows.length}`,
+          `Records missing "${params.fieldName}": ${toChange.length}`,
+          `Default value: ${JSON.stringify(params.defaultValue)}`,
+        ],
+        sampleIds: toChange.slice(0, 5).map((r) => String(r.id || r._id || '')),
+      };
+    },
+    async up({ store, batchSize, cursorState }) {
+      const snapshot = await store.exportAllCollections();
+      const rows = snapshot[params.collection] ?? [];
+      const ordered = [...rows].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
+      const startIndex = cursorState ? Math.max(0, Number.parseInt(cursorState, 10) || 0) : 0;
+      const effBatch = Math.max(1, batchSize || bSize);
+      const slice = ordered.slice(startIndex, startIndex + effBatch);
+      const updatedRows: Record<string, unknown>[] = [];
+      for (const r of slice) {
+        if (r[params.fieldName] === undefined) {
+          updatedRows.push({ ...r, [params.fieldName]: params.defaultValue });
+        }
+      }
+      if (updatedRows.length > 0) {
+        await store.importCollectionRecords(params.collection, updatedRows, { mode: 'merge' });
+      }
+      const nextIdx = Math.min(ordered.length, startIndex + slice.length);
+      const done = nextIdx >= ordered.length;
+      return {
+        processedCount: nextIdx,
+        totalCount: ordered.length,
+        cursorState: done ? undefined : String(nextIdx),
+        done,
+        log: [
+          `Batch [${startIndex}..${nextIdx}] updated ${updatedRows.length} "${params.collection}" records (+${params.fieldName})`,
+        ],
+      };
+    },
+    async down({ store, batchSize, cursorState }) {
+      const snapshot = await store.exportAllCollections();
+      const rows = snapshot[params.collection] ?? [];
+      const ordered = [...rows].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
+      const startIndex = cursorState ? Math.max(0, Number.parseInt(cursorState, 10) || 0) : 0;
+      const effBatch = Math.max(1, batchSize || bSize);
+      const slice = ordered.slice(startIndex, startIndex + effBatch);
+      const revertedRows: Record<string, unknown>[] = [];
+      for (const r of slice) {
+        if (params.fieldName in r) {
+          const copy = { ...r };
+          delete copy[params.fieldName];
+          revertedRows.push(copy);
+        }
+      }
+      if (revertedRows.length > 0) {
+        await store.importCollectionRecords(params.collection, revertedRows, { mode: 'merge' });
+      }
+      const nextIdx = Math.min(ordered.length, startIndex + slice.length);
+      const done = nextIdx >= ordered.length;
+      return {
+        processedCount: nextIdx,
+        totalCount: ordered.length,
+        cursorState: done ? undefined : String(nextIdx),
+        done,
+        log: [
+          `Rollback batch [${startIndex}..${nextIdx}] removed "${params.fieldName}" from ${revertedRows.length} "${params.collection}" records`,
+        ],
+      };
+    },
+  };
+}
+
+export interface SerializedMigrationDef {
+  id: string;
+  version: string;
+  name: string;
+  description: string;
+  checksum: string;
+  kind: 'additive_field' | 'baseline' | 'noop_verified';
+  collection?: 'companies' | 'employees' | 'worksites' | 'attendance';
+  fieldName?: string;
+  defaultValue?: unknown;
+  batchSize?: number;
+}
+
+export function hydrateSerializedMigration(spec: SerializedMigrationDef): MigrationDefinition {
+  let def: MigrationDefinition;
+  if (spec.kind === 'baseline' || spec.id === BASELINE_MIGRATION_1_0_0.id) {
+    def = BASELINE_MIGRATION_1_0_0;
+  } else if (spec.kind === 'additive_field' && spec.collection && spec.fieldName) {
+    def = createAdditiveFieldMigration({
+      id: spec.id,
+      version: spec.version,
+      name: spec.name,
+      description: spec.description,
+      collection: spec.collection,
+      fieldName: spec.fieldName,
+      defaultValue: spec.defaultValue ?? null,
+      batchSize: spec.batchSize ?? 100,
+    });
+  } else {
+    def = {
+      id: spec.id,
+      version: spec.version,
+      name: spec.name,
+      description: spec.description,
+      sourceDigestSeed: `noop:${spec.id}:${spec.version}:${spec.name}`,
+      async dryRun() {
+        return { affectedCount: 0, summary: `${spec.name} (schema metadata only)`, details: [], sampleIds: [] };
+      },
+      async up() {
+        return { processedCount: 0, totalCount: 0, done: true, log: [`Applied ${spec.id}`] };
+      },
+      async down() {
+        return { processedCount: 0, totalCount: 0, done: true, log: [`Reverted ${spec.id}`] };
+      },
+    };
+  }
+  const actualChecksum = computeMigrationChecksum(def);
+  if (spec.checksum && spec.checksum !== actualChecksum) {
+    throw new Error(`Migration ${spec.id} checksum mismatch: expected ${spec.checksum}, got ${actualChecksum}`);
+  }
+  return def;
+}
+
+export class MigrationRunner {
+  private readonly store: DataStore;
+  private readonly registry: MigrationDefinition[];
+  private readonly lockId: string;
+
+  constructor(store: DataStore, migrations: MigrationDefinition[] = buildBuiltinMigrations(), lockId = 'schema_migrations_lock') {
+    validateMigrationDefinitions(migrations);
+    this.store = store;
+    this.registry = [...migrations].sort((a, b) => a.id.localeCompare(b.id));
+    this.lockId = lockId;
+  }
+
+  listDefinitions(): MigrationDefinition[] {
+    return [...this.registry];
+  }
+
+  getTargetSchemaVersion(): string {
+    if (this.registry.length === 0) return BASELINE_SCHEMA_VERSION;
+    let max = this.registry[0].version;
+    for (const m of this.registry) {
+      if (compareSemver(m.version, max) > 0) {
+        max = m.version;
+      }
+    }
+    return max;
+  }
+
+  registerDynamicMigrations(extra: MigrationDefinition[]): MigrationDefinition[] {
+    const merged = new Map<string, MigrationDefinition>();
+    for (const m of this.registry) merged.set(m.id, m);
+    for (const m of extra) {
+      const existing = merged.get(m.id);
+      if (existing && computeMigrationChecksum(existing) !== computeMigrationChecksum(m)) {
+        throw new Error(`Cannot overwrite existing migration ${m.id} with modified checksum`);
+      }
+      merged.set(m.id, m);
+    }
+    const ordered = Array.from(merged.values()).sort((a, b) => a.id.localeCompare(b.id));
+    validateMigrationDefinitions(ordered);
+    this.registry.length = 0;
+    this.registry.push(...ordered);
+    return ordered;
+  }
+
+  async verifyChecksums(): Promise<{ ok: boolean; mismatch?: string }> {
+    const applied = await this.store.listSchemaMigrations();
+    const byId = new Map(this.registry.map((m) => [m.id, m]));
+    for (const rec of applied) {
+      if (rec.status !== 'completed' && rec.status !== 'running') continue;
+      const def = byId.get(rec.id);
+      if (!def) continue;
+      const currentChecksum = computeMigrationChecksum(def);
+      if (rec.checksum !== currentChecksum) {
+        return {
+          ok: false,
+          mismatch: `Migration "${rec.id}" checksum mismatch (applied=${rec.checksum}, current=${currentChecksum}). Old migrations cannot be edited.`,
+        };
+      }
+    }
+    return { ok: true };
+  }
+
+  async getStatus(): Promise<{
+    dbSchemaVersion: string | null;
+    targetSchemaVersion: string;
+    state: SystemSchemaState | null;
+    applied: SchemaMigrationRecord[];
+    pending: Array<{ id: string; version: string; name: string; description: string; checksum: string; status: string }>;
+  }> {
+    const [state, applied] = await Promise.all([
+      this.store.getSystemSchemaState(),
+      this.store.listSchemaMigrations(),
+    ]);
+    const completedIds = new Set(applied.filter((a) => a.status === 'completed').map((a) => a.id));
+    const appliedMap = new Map(applied.map((a) => [a.id, a]));
+    const pending = this.registry
+      .filter((m) => !completedIds.has(m.id))
+      .map((m) => ({
+        id: m.id,
+        version: m.version,
+        name: m.name,
+        description: m.description,
+        checksum: computeMigrationChecksum(m),
+        status: appliedMap.get(m.id)?.status ?? 'pending',
+      }));
+    return {
+      dbSchemaVersion: state?.schemaVersion ?? null,
+      targetSchemaVersion: this.getTargetSchemaVersion(),
+      state,
+      applied,
+      pending,
+    };
+  }
+
+  async dryRunPending(extraMigrations: MigrationDefinition[] = []): Promise<Array<{
+    id: string;
+    version: string;
+    name: string;
+    checksum: string;
+    result: MigrationDryRunResult;
+  }>> {
+    if (extraMigrations.length > 0) {
+      this.registerDynamicMigrations(extraMigrations);
+    }
+    const check = await this.verifyChecksums();
+    if (!check.ok) {
+      throw new Error(check.mismatch);
+    }
+    const applied = await this.store.listSchemaMigrations();
+    const completedIds = new Set(applied.filter((a) => a.status === 'completed').map((a) => a.id));
+    const out: Array<{ id: string; version: string; name: string; checksum: string; result: MigrationDryRunResult }> = [];
+    for (const def of this.registry) {
+      if (completedIds.has(def.id)) continue;
+      const result = await def.dryRun({ store: this.store });
+      out.push({
+        id: def.id,
+        version: def.version,
+        name: def.name,
+        checksum: computeMigrationChecksum(def),
+        result,
+      });
+    }
+    return out;
+  }
+
+  async runUp(options: {
+    executedBy: string;
+    dryRun?: boolean;
+    batchSize?: number;
+    targetVersion?: string;
+    extraMigrations?: MigrationDefinition[];
+    ownerId?: string;
+    maxBatchesPerMigration?: number;
+    beforeMutate?: () => Promise<void>;
+    onProgress?: (ev: MigrationProgressEvent) => void;
+  }): Promise<{
+    dryRun: boolean;
+    appliedCount: number;
+    schemaVersion: string | null;
+    records: SchemaMigrationRecord[];
+    dryRunReports: Array<{ id: string; version: string; result: MigrationDryRunResult }>;
+  }> {
+    if (options.extraMigrations && options.extraMigrations.length > 0) {
+      this.registerDynamicMigrations(options.extraMigrations);
+    }
+    const checksumRes = await this.verifyChecksums();
+    if (!checksumRes.ok) {
+      throw new Error(checksumRes.mismatch);
+    }
+
+    if (options.dryRun) {
+      const reports = await this.dryRunPending();
+      const state = await this.store.getSystemSchemaState();
+      return {
+        dryRun: true,
+        appliedCount: 0,
+        schemaVersion: state?.schemaVersion ?? null,
+        records: await this.store.listSchemaMigrations(),
+        dryRunReports: reports.map((r) => ({ id: r.id, version: r.version, result: r.result })),
+      };
+    }
+
+    const owner = options.ownerId || `runner-${process.pid}-${crypto.randomUUID()}`;
+    const locked = await this.store.acquireMigrationLock(this.lockId, owner, 5 * 60_000);
+    if (!locked) {
+      const err = new Error('Another migration process currently holds the schema migration lock.') as Error & { code?: string };
+      err.code = 'MIGRATION_LOCKED';
+      throw err;
+    }
+
+    let appliedCount = 0;
+    try {
+      const existing = await this.store.listSchemaMigrations();
+      const existingMap = new Map(existing.map((r) => [r.id, r]));
+      const pendingDefs = this.registry.filter((def) => {
+        if (options.targetVersion && compareSemver(def.version, options.targetVersion) > 0) return false;
+        const prev = existingMap.get(def.id);
+        return !prev || prev.status !== 'completed';
+      });
+
+      if (pendingDefs.length > 0 && options.beforeMutate) {
+        await options.beforeMutate();
+      }
+
+      const existingState = await this.store.getSystemSchemaState();
+      let latestSchema = existingState?.schemaVersion ?? null;
+
+      for (const def of pendingDefs) {
+        const checksum = computeMigrationChecksum(def);
+        const prev = existingMap.get(def.id);
+        if (prev && prev.checksum !== checksum) {
+          throw new Error(`Migration ${def.id} checksum changed since partial run (old=${prev.checksum}, new=${checksum})`);
+        }
+        const startedMs = Date.now();
+        const startedAtUtc = prev?.startedAtUtc ?? new Date(startedMs).toISOString();
+        let cursorState = prev?.status === 'running' || prev?.status === 'failed' ? prev.cursorState : undefined;
+        const logLines: string[] = prev?.log ? [...prev.log] : [];
+        if (cursorState) {
+          logLines.push(`Resuming migration ${def.id} from saved checkpoint cursor=${cursorState}`);
+        } else {
+          logLines.push(`Starting migration ${def.id} (${def.version})`);
+        }
+
+        const runningRec: SchemaMigrationRecord = {
+          id: def.id,
+          version: def.version,
+          name: def.name,
+          checksum,
+          status: 'running',
+          startedAtUtc,
+          executedBy: options.executedBy,
+          log: [...logLines],
+          cursorState,
+          processedCount: prev?.processedCount ?? 0,
+          totalCount: prev?.totalCount ?? 0,
+        };
+        await this.store.upsertSchemaMigration(runningRec);
+
+        options.onProgress?.({
+          migrationId: def.id,
+          version: def.version,
+          phase: 'starting',
+          processedCount: runningRec.processedCount ?? 0,
+          totalCount: runningRec.totalCount ?? 0,
+          percent: 0,
+          message: `Starting ${def.id}`,
+        });
+
+        let batchCount = 0;
+        let done = false;
+        let lastProcessed = runningRec.processedCount ?? 0;
+        let lastTotal = runningRec.totalCount ?? 0;
+
+        try {
+          while (!done) {
+            if (options.maxBatchesPerMigration && batchCount >= options.maxBatchesPerMigration) {
+              throw new Error(`Simulated or configured interruption after ${batchCount} batch(es)`);
+            }
+            const stepRes = await def.up({
+              store: this.store,
+              batchSize: options.batchSize ?? def.batchSize ?? 100,
+              cursorState,
+            });
+            batchCount++;
+            cursorState = stepRes.cursorState;
+            lastProcessed = stepRes.processedCount;
+            lastTotal = stepRes.totalCount;
+            done = stepRes.done;
+            logLines.push(...stepRes.log);
+
+            await this.store.upsertSchemaMigration({
+              ...runningRec,
+              status: done ? 'completed' : 'running',
+              cursorState,
+              processedCount: lastProcessed,
+              totalCount: lastTotal,
+              log: [...logLines],
+              ...(done
+                ? {
+                    finishedAtUtc: new Date().toISOString(),
+                    durationMs: Math.max(1, Date.now() - startedMs),
+                  }
+                : {}),
+            });
+
+            const pct = lastTotal > 0 ? Math.min(100, Math.round((lastProcessed / lastTotal) * 100)) : done ? 100 : 0;
+            options.onProgress?.({
+              migrationId: def.id,
+              version: def.version,
+              phase: done ? 'completed' : 'batch',
+              processedCount: lastProcessed,
+              totalCount: lastTotal,
+              percent: pct,
+              message: stepRes.log[stepRes.log.length - 1] || `Processed ${lastProcessed}/${lastTotal}`,
+            });
+          }
+
+          if (!latestSchema || compareSemver(def.version, latestSchema) > 0) {
+            latestSchema = def.version;
+          }
+          await this.store.saveSystemSchemaState({
+            id: 'global',
+            schemaVersion: latestSchema,
+            codeVersionAtUpdate: existingState?.codeVersionAtUpdate || latestSchema,
+            lastUpdateAtUtc: new Date().toISOString(),
+            maintenanceMode: existingState?.maintenanceMode ?? false,
+          });
+          appliedCount++;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          logLines.push(`FAILED: ${msg}`);
+          await this.store.upsertSchemaMigration({
+            ...runningRec,
+            status: 'failed',
+            cursorState,
+            processedCount: lastProcessed,
+            totalCount: lastTotal,
+            finishedAtUtc: new Date().toISOString(),
+            durationMs: Math.max(1, Date.now() - startedMs),
+            log: [...logLines],
+          });
+          options.onProgress?.({
+            migrationId: def.id,
+            version: def.version,
+            phase: 'failed',
+            processedCount: lastProcessed,
+            totalCount: lastTotal,
+            percent: lastTotal > 0 ? Math.round((lastProcessed / lastTotal) * 100) : 0,
+            message: msg,
+          });
+          throw err;
+        }
+      }
+
+      return {
+        dryRun: false,
+        appliedCount,
+        schemaVersion: latestSchema,
+        records: await this.store.listSchemaMigrations(),
+        dryRunReports: [],
+      };
+    } finally {
+      await this.store.releaseMigrationLock(this.lockId, owner);
+    }
+  }
+
+  async runDown(options: {
+    targetVersion: string;
+    executedBy: string;
+    batchSize?: number;
+    ownerId?: string;
+    onProgress?: (ev: MigrationProgressEvent) => void;
+  }): Promise<{ rolledBackCount: number; schemaVersion: string; records: SchemaMigrationRecord[] }> {
+    if (!isValidSemver(options.targetVersion)) {
+      throw new Error(`Invalid rollback targetVersion "${options.targetVersion}"`);
+    }
+    const owner = options.ownerId || `rollback-${process.pid}-${crypto.randomUUID()}`;
+    const locked = await this.store.acquireMigrationLock(this.lockId, owner, 5 * 60_000);
+    if (!locked) {
+      const err = new Error('Another migration process currently holds the schema migration lock.') as Error & { code?: string };
+      err.code = 'MIGRATION_LOCKED';
+      throw err;
+    }
+
+    let rolledBackCount = 0;
+    try {
+      const applied = await this.store.listSchemaMigrations();
+      const appliedMap = new Map(applied.map((a) => [a.id, a]));
+      const toRollback = [...this.registry]
+        .reverse()
+        .filter((def) => {
+          const rec = appliedMap.get(def.id);
+          return rec && rec.status === 'completed' && compareSemver(def.version, options.targetVersion) > 0;
+        });
+
+      for (const def of toRollback) {
+        const startedMs = Date.now();
+        const prev = appliedMap.get(def.id)!;
+        const logLines = [...prev.log, `Rolling back ${def.id} (${def.version}) towards ${options.targetVersion}`];
+        let cursorState: string | undefined;
+        let done = false;
+        while (!done) {
+          const stepRes = await def.down({
+            store: this.store,
+            batchSize: options.batchSize ?? def.batchSize ?? 100,
+            cursorState,
+          });
+          cursorState = stepRes.cursorState;
+          done = stepRes.done;
+          logLines.push(...stepRes.log);
+        }
+        await this.store.upsertSchemaMigration({
+          ...prev,
+          status: 'rolled_back',
+          cursorState: undefined,
+          finishedAtUtc: new Date().toISOString(),
+          durationMs: Math.max(1, Date.now() - startedMs),
+          executedBy: options.executedBy,
+          log: logLines,
+        });
+        options.onProgress?.({
+          migrationId: def.id,
+          version: def.version,
+          phase: 'rolled_back',
+          processedCount: prev.totalCount ?? 0,
+          totalCount: prev.totalCount ?? 0,
+          percent: 100,
+          message: `Rolled back ${def.id}`,
+        });
+        rolledBackCount++;
+      }
+
+      const currentRecords = await this.store.listSchemaMigrations();
+      let remainingSchema = BASELINE_SCHEMA_VERSION;
+      const completedVers = currentRecords
+        .filter((r) => r.status === 'completed')
+        .map((r) => r.version)
+        .sort(compareSemver);
+      if (completedVers.length > 0) {
+        remainingSchema = completedVers[completedVers.length - 1];
+      } else {
+        remainingSchema = options.targetVersion;
+      }
+      const prevState = await this.store.getSystemSchemaState();
+      await this.store.saveSystemSchemaState({
+        id: 'global',
+        schemaVersion: remainingSchema,
+        codeVersionAtUpdate: prevState?.codeVersionAtUpdate || remainingSchema,
+        lastUpdateAtUtc: new Date().toISOString(),
+        maintenanceMode: prevState?.maintenanceMode ?? false,
+      });
+
+      return {
+        rolledBackCount,
+        schemaVersion: remainingSchema,
+        records: currentRecords,
+      };
+    } finally {
+      await this.store.releaseMigrationLock(this.lockId, owner);
+    }
+  }
+}
+
+export async function evaluateStartupGate(params: {
+  store: DataStore;
+  runner: MigrationRunner;
+  codeVersion: string;
+  isProduction: boolean;
+  strictGate?: boolean;
+  autoBaselineInNonProd?: boolean;
+}): Promise<StartupGateEvaluation> {
+  const checksumCheck = await params.runner.verifyChecksums();
+  if (!checksumCheck.ok) {
+    return {
+      status: 'refuse_start',
+      codeVersion: params.codeVersion,
+      dbSchemaVersion: (await params.store.getSystemSchemaState())?.schemaVersion ?? null,
+      targetSchemaVersion: params.runner.getTargetSchemaVersion(),
+      pendingCount: 0,
+      reason: 'MIGRATION_CHECKSUM_MISMATCH',
+      message: checksumCheck.mismatch || 'Applied migration checksum mismatch detected.',
+    };
+  }
+
+  let statusInfo = await params.runner.getStatus();
+  const targetSchemaVersion = statusInfo.targetSchemaVersion;
+  const autoBaseline = params.autoBaselineInNonProd ?? !params.isProduction;
+
+  // On clean/dev non-strict startup without any recorded schema version yet,
+  // detect existing/seeded 1.0.0 baseline without touching data if allowed.
+  if (!statusInfo.dbSchemaVersion && autoBaseline && !params.strictGate) {
+    await params.runner.runUp({
+      executedBy: 'system:baseline-detect',
+      targetVersion: BASELINE_SCHEMA_VERSION,
+    });
+    statusInfo = await params.runner.getStatus();
+  }
+
+  const dbSchemaVersion = statusInfo.dbSchemaVersion;
+
+  if (!dbSchemaVersion) {
+    return {
+      status: 'maintenance',
+      codeVersion: params.codeVersion,
+      dbSchemaVersion: null,
+      targetSchemaVersion,
+      pendingCount: statusInfo.pending.length,
+      reason: 'SCHEMA_NOT_INITIALIZED',
+      message:
+        'Database schema baseline has not been recorded yet. Server is in maintenance mode until migrations run from System Updates or CLI.',
+    };
+  }
+
+  if (compareSemver(dbSchemaVersion, params.codeVersion) > 0) {
+    return {
+      status: 'refuse_start',
+      codeVersion: params.codeVersion,
+      dbSchemaVersion,
+      targetSchemaVersion,
+      pendingCount: statusInfo.pending.length,
+      reason: 'SCHEMA_NEWER_THAN_CODE',
+      message: `Database schema version (${dbSchemaVersion}) is newer than running application code version (${params.codeVersion}). Refusing to start to protect data integrity.`,
+    };
+  }
+
+  const strict = Boolean(params.strictGate || params.isProduction);
+  if (compareSemver(dbSchemaVersion, targetSchemaVersion) < 0 && (strict || statusInfo.pending.length > 0)) {
+    return {
+      status: 'maintenance',
+      codeVersion: params.codeVersion,
+      dbSchemaVersion,
+      targetSchemaVersion,
+      pendingCount: statusInfo.pending.length,
+      reason: 'SCHEMA_OLDER_THAN_CODE',
+      message: `Database schema (${dbSchemaVersion}) is older than expected (${targetSchemaVersion}). Serving maintenance page until SuperAdmin runs pending migrations.`,
+    };
+  }
+
+  if (statusInfo.state?.maintenanceMode) {
+    return {
+      status: 'maintenance',
+      codeVersion: params.codeVersion,
+      dbSchemaVersion,
+      targetSchemaVersion,
+      pendingCount: statusInfo.pending.length,
+      reason: 'MAINTENANCE_MODE_ENABLED',
+      message: 'Maintenance mode is active while system update or restore completes.',
+    };
+  }
+
+  return {
+    status: 'ready',
+    codeVersion: params.codeVersion,
+    dbSchemaVersion,
+    targetSchemaVersion,
+    pendingCount: statusInfo.pending.length,
+    message: `Database schema (${dbSchemaVersion}) matches application code (${params.codeVersion}).`,
+  };
+}

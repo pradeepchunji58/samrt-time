@@ -67,6 +67,12 @@ type companyDoc struct {
 	ID                    string              `bson:"_id"`
 	Name                  string              `bson:"name"`
 	Slug                  string              `bson:"slug"`
+	Code                  string              `bson:"code,omitempty"`
+	AppName               string              `bson:"appName,omitempty"`
+	WorkSiteLabel         string              `bson:"workSiteLabel,omitempty"`
+	IsDemo                bool                `bson:"isDemo,omitempty"`
+	DedicatedDBConfigured bool                `bson:"dedicatedDbConfigured,omitempty"`
+	DedicatedDBConfigRef  string              `bson:"dedicatedDbConfigRef,omitempty"`
 	LogoDataURL           string              `bson:"logoDataUrl,omitempty"`
 	DefaultTimezone       string              `bson:"defaultTimezone"`
 	DefaultLanguage       string              `bson:"defaultLanguage"`
@@ -92,9 +98,9 @@ func NewCompanyRepo(db *mongo.Database) *CompanyRepo {
 }
 
 func (r *CompanyRepo) EnsureIndexes(ctx context.Context) error {
-	_, err := r.col.Indexes().CreateOne(ctx, mongo.IndexModel{
-		Keys:    bson.D{{Key: "slug", Value: 1}},
-		Options: options.Index().SetUnique(true),
+	_, err := r.col.Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{Keys: bson.D{{Key: "slug", Value: 1}}, Options: options.Index().SetUnique(true)},
+		{Keys: bson.D{{Key: "code", Value: 1}}, Options: options.Index().SetUnique(true).SetSparse(true)},
 	})
 	return err
 }
@@ -103,9 +109,13 @@ func (r *CompanyRepo) Create(ctx context.Context, c domain.Company) error {
 	if sess := uow.SessionFromContext(ctx); sess != nil {
 		ctx = sess
 	}
+	c.Code = domain.NormalizeCompanyCode(c.Code)
 	doc := toDoc(c)
 	_, err := r.col.InsertOne(ctx, doc)
 	if mongo.IsDuplicateKeyError(err) {
+		if strings.Contains(err.Error(), "code") {
+			return domain.ErrDuplicateCode
+		}
 		return domain.ErrDuplicateSlug
 	}
 	return err
@@ -126,6 +136,22 @@ func (r *CompanyRepo) GetByID(ctx context.Context, id string) (domain.Company, e
 func (r *CompanyRepo) GetBySlug(ctx context.Context, slug string) (domain.Company, error) {
 	var doc companyDoc
 	err := r.col.FindOne(ctx, bson.M{"slug": strings.ToLower(strings.TrimSpace(slug))}).Decode(&doc)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return domain.Company{}, domain.ErrCompanyNotFound
+	}
+	if err != nil {
+		return domain.Company{}, err
+	}
+	return toDomain(doc), nil
+}
+
+func (r *CompanyRepo) GetByCode(ctx context.Context, code string) (domain.Company, error) {
+	norm := domain.NormalizeCompanyCode(code)
+	if norm == "" {
+		return domain.Company{}, domain.ErrCompanyNotFound
+	}
+	var doc companyDoc
+	err := r.col.FindOne(ctx, bson.M{"code": norm}).Decode(&doc)
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		return domain.Company{}, domain.ErrCompanyNotFound
 	}
@@ -156,8 +182,12 @@ func (r *CompanyRepo) Update(ctx context.Context, c domain.Company) error {
 	if sess := uow.SessionFromContext(ctx); sess != nil {
 		ctx = sess
 	}
+	c.Code = domain.NormalizeCompanyCode(c.Code)
 	res, err := r.col.ReplaceOne(ctx, bson.M{"_id": c.ID}, toDoc(c))
 	if err != nil {
+		if mongo.IsDuplicateKeyError(err) {
+			return domain.ErrDuplicateCode
+		}
 		return err
 	}
 	if res.MatchedCount == 0 {
@@ -175,6 +205,12 @@ func toDoc(c domain.Company) companyDoc {
 		ID:                    c.ID,
 		Name:                  c.Name,
 		Slug:                  c.Slug,
+		Code:                  domain.NormalizeCompanyCode(c.Code),
+		AppName:               c.AppName,
+		WorkSiteLabel:         c.WorkSiteLabel,
+		IsDemo:                c.IsDemo,
+		DedicatedDBConfigured: c.DedicatedDBConfigured,
+		DedicatedDBConfigRef:  c.DedicatedDBConfigRef,
 		LogoDataURL:           c.LogoDataURL,
 		DefaultTimezone:       c.DefaultTimezone,
 		DefaultLanguage:       c.DefaultLanguage,
@@ -230,6 +266,14 @@ func toDomain(d companyDoc) domain.Company {
 	if lang == "" {
 		lang = "en"
 	}
+	appName := strings.TrimSpace(d.AppName)
+	if appName == "" {
+		appName = domain.DefaultAppName
+	}
+	wsLabel := strings.TrimSpace(d.WorkSiteLabel)
+	if wsLabel == "" {
+		wsLabel = domain.DefaultWorkSiteLabel
+	}
 	shift := domain.ShiftConfig{
 		StartLocal:   d.DefaultShift.StartLocal,
 		EndLocal:     d.DefaultShift.EndLocal,
@@ -278,6 +322,12 @@ func toDomain(d companyDoc) domain.Company {
 		ID:                    d.ID,
 		Name:                  d.Name,
 		Slug:                  d.Slug,
+		Code:                  d.Code,
+		AppName:               appName,
+		WorkSiteLabel:         wsLabel,
+		IsDemo:                d.IsDemo,
+		DedicatedDBConfigured: d.DedicatedDBConfigured,
+		DedicatedDBConfigRef:  d.DedicatedDBConfigRef,
 		LogoDataURL:           d.LogoDataURL,
 		DefaultTimezone:       d.DefaultTimezone,
 		DefaultLanguage:       lang,

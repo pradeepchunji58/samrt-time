@@ -53,9 +53,22 @@ func (rl *RateLimiter) Allow(key string) bool {
 	return true
 }
 
+func (rl *RateLimiter) AllowAll(keys ...string) bool {
+	for _, raw := range keys {
+		k := strings.TrimSpace(strings.ToLower(raw))
+		if k == "" {
+			continue
+		}
+		if !rl.Allow(k) {
+			return false
+		}
+	}
+	return true
+}
+
 func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		key := clientIP(r)
+		key := ClientIP(r)
 		if !rl.Allow(key) {
 			httpx.WriteError(w, http.StatusTooManyRequests, "RATE_LIMITED", "too many requests, please retry shortly")
 			return
@@ -64,7 +77,7 @@ func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 	})
 }
 
-func clientIP(r *http.Request) string {
+func ClientIP(r *http.Request) string {
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 		parts := strings.Split(xff, ",")
 		return strings.TrimSpace(parts[0])

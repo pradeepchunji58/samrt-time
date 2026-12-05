@@ -1,0 +1,49 @@
+.avatarFrame {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  aspect-ratio: 4 / 5;
+  background-color: var(--color-logo-bg);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  flex-shrink: 0;
+  color: var(--color-text-muted);
+}
+
+.sm {
+  width: 32px;
+}
+
+.md {
+  width: 44px;
+}
+
+.lg {
+  width: 72px;
+}
+
+.img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.placeholderSvg {
+  width: 72%;
+  height: 72%;
+  color: var(--color-text-muted);
+}
+
+.reviewDot {
+  position: absolute;
+  bottom: 2px;
+  right: 2px;
+  width: 9px;
+  height: 9px;
+  border-radius: 9999px;
+  background-color: var(--color-warning);
+  border: 1.5px solid var(--color-surface);
+}

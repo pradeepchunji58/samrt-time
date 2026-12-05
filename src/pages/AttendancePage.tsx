@@ -1,14 +1,25 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
+import { EmployeeAvatar } from '../components/EmployeeAvatar';
 import { ReportHeader } from '../components/ReportHeader';
 import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
-import { TextField } from '../components/ui/Input';
+import { SelectField, TextField } from '../components/ui/Input';
+import { Modal } from '../components/ui/Modal';
 import { StatusText } from '../components/ui/StatusText';
 import { Table, type Column } from '../components/ui/Table';
 import { Tabs } from '../components/ui/Tabs';
 import { translations, type Lang } from '../i18n/translations';
-import type { AttendanceRecord, Company, DailySummaryDTO, Principal } from '../types/api';
+import type {
+  AttendanceRecord,
+  Company,
+  DailyApprovalRecordDTO,
+  DailyApprovalState,
+  DailySummaryDTO,
+  FieldActivityRequestDTO,
+  Principal,
+  WorkSite,
+} from '../types/api';
 import { formatUtcInTimezone } from '../utils/format';
 import styles from './Pages.module.css';
 
@@ -16,17 +27,50 @@ interface Props {
   lang: Lang;
   user: Principal;
   company?: Company;
+  workSites?: WorkSite[];
   records: AttendanceRecord[];
   loading: boolean;
   onRefresh: () => void;
 }
 
-export function AttendancePage({ lang, user, company, records, loading, onRefresh }: Props) {
+const APPROVAL_STATES: DailyApprovalState[] = [
+  'Pending',
+  'Approved by Project Admin',
+  'Approved by Project Manager',
+  'Rejected',
+  'Returned',
+];
+
+export function AttendancePage({ lang, user, company, workSites = [], records, loading, onRefresh }: Props) {
   const t = translations[lang];
-  const [viewMode, setViewMode] = useState<'raw' | 'timeline'>('raw');
+  const [viewMode, setViewMode] = useState<'approvals' | 'field' | 'raw' | 'timeline'>('approvals');
   const [filter, setFilter] = useState<'all' | 'pending' | 'remote'>('all');
   const [busyId, setBusyId] = useState<string | null>(null);
 
+  // R7 Daily Approvals & Field Activity state
+  const [approvalProjectId, setApprovalProjectId] = useState<string>('');
+  const [approvalPeriod, setApprovalPeriod] = useState<'daily' | 'weekly' | 'monthly'>('daily');
+  const [approvalStateFilter, setApprovalStateFilter] = useState<DailyApprovalState | ''>('');
+  const [dailyApprovals, setDailyApprovals] = useState<DailyApprovalRecordDTO[]>([]);
+  const [stagesRequired, setStagesRequired] = useState<1 | 2>(company?.attendanceWorkflow?.approvalStages ?? 2);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [approvalsLoading, setApprovalsLoading] = useState(false);
+
+  const [fieldActivities, setFieldActivities] = useState<FieldActivityRequestDTO[]>([]);
+  const [fieldFilter, setFieldFilter] = useState<'all' | 'Pending' | 'Approved' | 'Rejected'>('all');
+  const [fieldLoading, setFieldLoading] = useState(false);
+
+  // Action modal for Return / Reject / Reasoned Correction / Field Review
+  const [actionModal, setActionModal] = useState<{
+    mode: 'return' | 'reject' | 'correct' | 'field_reject' | 'field_approve';
+    recordId: string;
+    label: string;
+    nextState?: DailyApprovalState;
+  } | null>(null);
+  const [actionText, setActionText] = useState('');
+  const [correctionState, setCorrectionState] = useState<DailyApprovalState>('Approved by Project Manager');
+
+  // Rules Timeline state
   const [yearMonth, setYearMonth] = useState(() => new Date().toISOString().slice(0, 7));
   const [summaries, setSummaries] = useState<DailySummaryDTO[]>([]);
   const [monthLocked, setMonthLocked] = useState(false);
@@ -36,6 +80,46 @@ export function AttendancePage({ lang, user, company, records, loading, onRefres
   const [error, setError] = useState<string | null>(null);
 
   const canReview = user.permissions.includes('*') || user.permissions.includes('attendance:review');
+  const canStage1 =
+    user.permissions.includes('*') ||
+    user.permissions.includes('attendance:approve_stage1') ||
+    user.permissions.includes('attendance:review');
+  const canStage2 =
+    user.permissions.includes('*') ||
+    user.permissions.includes('attendance:approve_stage2') ||
+    ['SuperAdmin', 'CompanyAdmin', 'HR'].includes(user.role);
+
+  const loadApprovals = useCallback(async () => {
+    setApprovalsLoading(true);
+    setError(null);
+    try {
+      const res = await api.dailyApprovals({
+        workSiteId: approvalProjectId || undefined,
+        period: approvalPeriod,
+        state: approvalStateFilter,
+      });
+      setDailyApprovals(res.items);
+      setStagesRequired(res.stagesRequired);
+      setSelectedIds([]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load daily approvals');
+    } finally {
+      setApprovalsLoading(false);
+    }
+  }, [approvalProjectId, approvalPeriod, approvalStateFilter]);
+
+  const loadFieldActivities = useCallback(async () => {
+    setFieldLoading(true);
+    setError(null);
+    try {
+      const res = await api.fieldActivities(fieldFilter === 'all' ? undefined : fieldFilter);
+      setFieldActivities(res.items);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load field activity requests');
+    } finally {
+      setFieldLoading(false);
+    }
+  }, [fieldFilter]);
 
   const loadTimeline = useCallback(async () => {
     setTimelineLoading(true);
@@ -56,16 +140,125 @@ export function AttendancePage({ lang, user, company, records, loading, onRefres
   }, [yearMonth]);
 
   useEffect(() => {
-    if (viewMode === 'timeline') {
-      void loadTimeline();
-    }
-  }, [viewMode, loadTimeline]);
+    if (viewMode === 'approvals') void loadApprovals();
+    else if (viewMode === 'field') void loadFieldActivities();
+    else if (viewMode === 'timeline') void loadTimeline();
+  }, [viewMode, loadApprovals, loadFieldActivities, loadTimeline]);
 
   const filtered = records.filter((r) => {
     if (filter === 'pending') return r.approvalStatus === 'pending_review';
     if (filter === 'remote') return r.mode === 'remote_no_biometric';
     return true;
   });
+
+  function toggleSelect(id: string) {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  }
+
+  async function handleStage1Approve(ids: string[]) {
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.approveStage1(ids);
+      setNotice(`Stage 1 approved ${res.updatedCount} record(s).`);
+      await loadApprovals();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Stage 1 approval failed');
+    }
+  }
+
+  async function handleBulkApproveClean() {
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.bulkApproveDaily({
+        approveClean: true,
+        workSiteId: approvalProjectId || undefined,
+      });
+      setNotice(`Bulk approved ${res.approvedCount} clean record(s).`);
+      await loadApprovals();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Bulk approve failed');
+    }
+  }
+
+  async function handleBulkApproveSelected() {
+    if (selectedIds.length === 0) return;
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.bulkApproveDaily({ ids: selectedIds });
+      setNotice(`Bulk approved ${res.approvedCount} selected record(s).`);
+      await loadApprovals();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Bulk approve failed');
+    }
+  }
+
+  async function handleStage2Approve(ids?: string[]) {
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.approveStage2(
+        ids && ids.length > 0 ? { ids } : { workSiteId: approvalProjectId || undefined },
+      );
+      setNotice(`Stage 2 finalized & locked ${res.updatedCount} record(s) for payroll.`);
+      await loadApprovals();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Stage 2 final approval failed');
+    }
+  }
+
+  async function handleExportApprovalsCsv() {
+    setError(null);
+    try {
+      const csv = await api.exportDailyApprovalsCsv({
+        workSiteId: approvalProjectId || undefined,
+        period: approvalPeriod,
+        state: approvalStateFilter,
+      });
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `daily-approvals-${new Date().toISOString().slice(0, 10)}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Approvals CSV export failed');
+    }
+  }
+
+  async function handleModalSubmit() {
+    if (!actionModal) return;
+    setError(null);
+    setNotice(null);
+    try {
+      if (actionModal.mode === 'return') {
+        await api.returnDaily(actionModal.recordId, actionText);
+        setNotice('Returned record to Project Admin with comment.');
+        await loadApprovals();
+      } else if (actionModal.mode === 'reject') {
+        await api.rejectDaily(actionModal.recordId, actionText);
+        setNotice('Daily attendance rejected.');
+        await loadApprovals();
+      } else if (actionModal.mode === 'correct') {
+        await api.correctDaily(actionModal.recordId, correctionState, actionText);
+        setNotice('Locked day corrected and logged in audit trail.');
+        await loadApprovals();
+      } else if (actionModal.mode === 'field_approve' || actionModal.mode === 'field_reject') {
+        const decision = actionModal.mode === 'field_approve' ? 'Approved' : 'Rejected';
+        await api.reviewFieldActivity(actionModal.recordId, decision, actionText.trim() || undefined);
+        setNotice(`Field activity ${decision.toLowerCase()} — employee notified.`);
+        await loadFieldActivities();
+        onRefresh();
+      }
+      setActionModal(null);
+      setActionText('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Action failed');
+    }
+  }
 
   async function handleReview(recordId: string, approve: boolean) {
     setBusyId(recordId);
@@ -125,13 +318,14 @@ export function AttendancePage({ lang, user, company, records, loading, onRefres
             : []),
         ]
       : [];
-    const header = ['Employee', 'WorkSite', 'CheckedZone', 'Timezone', 'Mode', 'CheckInUTC', 'CheckOutUTC', 'Status', 'Approval', 'RemoteNote'];
+    const header = ['Employee', 'WorkSite', 'CheckedZone', 'Timezone', 'Mode', 'Source', 'CheckInUTC', 'CheckOutUTC', 'Status', 'Approval', 'RemoteNote'];
     const rows = filtered.map((r) => [
       r.employeeName,
       r.workSiteName,
       r.checkedZoneName || '',
       r.siteTimezone,
       r.mode,
+      r.source || 'web',
       r.checkInUtc,
       r.checkOutUtc || '',
       r.status,
@@ -148,6 +342,226 @@ export function AttendancePage({ lang, user, company, records, loading, onRefres
     URL.revokeObjectURL(url);
   }
 
+  const approvalCols: Column<DailyApprovalRecordDTO>[] = [
+    {
+      key: 'sel',
+      header: 'Sel',
+      render: (r) => (
+        <input
+          type="checkbox"
+          aria-label={`Select ${r.employeeName} ${r.workDateLocal}`}
+          checked={selectedIds.includes(r.id)}
+          disabled={r.lockedForPayroll}
+          onChange={() => toggleSelect(r.id)}
+        />
+      ),
+    },
+    {
+      key: 'emp',
+      header: t.employee,
+      render: (r) => (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <EmployeeAvatar name={r.employeeName} photoUrl={r.processedPhotoUrl} photoStatus={r.photoStatus} size="sm" />
+          <div>
+            <div>{r.employeeName}</div>
+            <div className={styles.moduleMeta}>
+              {r.employeeCode || r.employeeId.slice(0, 8)} · {r.workSiteName}
+            </div>
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: 'date',
+      header: 'Date / Mins',
+      render: (r) => (
+        <div>
+          <div className={styles.monoCell}>{r.workDateLocal}</div>
+          <div className={styles.moduleMeta}>{r.workedMinutes}m · {r.source || 'web'}</div>
+        </div>
+      ),
+    },
+    {
+      key: 'exceptions',
+      header: 'Exceptions',
+      render: (r) =>
+        r.exceptionFlags.length > 0 ? (
+          <StatusText tone="warning" label={r.exceptionFlags.map((f) => f.replace('_', ' ')).join(' · ')} />
+        ) : (
+          <StatusText tone="success" label="Clean" />
+        ),
+    },
+    {
+      key: 'state',
+      header: 'Approval State',
+      render: (r) => (
+        <div>
+          <StatusText
+            tone={
+              r.state === 'Approved by Project Manager' || (stagesRequired === 1 && r.state === 'Approved by Project Admin')
+                ? 'success'
+                : r.state === 'Rejected'
+                  ? 'danger'
+                  : 'warning'
+            }
+            label={`${r.state}${r.lockedForPayroll ? ' (Locked)' : ''}`}
+          />
+          {r.returnedComment && <div className={styles.moduleMeta}>Returned: {r.returnedComment}</div>}
+          {r.rejectedReason && <div className={styles.moduleMeta}>Rejected: {r.rejectedReason}</div>}
+        </div>
+      ),
+    },
+    {
+      key: 'actions',
+      header: t.actions,
+      render: (r) => (
+        <div className={styles.actionRow}>
+          {canStage1 && !r.lockedForPayroll && (r.state === 'Pending' || r.state === 'Returned') && (
+            <Button size="sm" onClick={() => void handleStage1Approve([r.id])}>
+              {stagesRequired === 1 ? 'Approve (Final)' : 'Stage 1 Approve'}
+            </Button>
+          )}
+          {canStage2 && !r.lockedForPayroll && r.state === 'Approved by Project Admin' && (
+            <>
+              <Button size="sm" onClick={() => void handleStage2Approve([r.id])}>
+                Stage 2 Finalize
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  setActionText('');
+                  setActionModal({
+                    mode: 'return',
+                    recordId: r.id,
+                    label: `${r.employeeName} (${r.workDateLocal})`,
+                  });
+                }}
+              >
+                Return
+              </Button>
+            </>
+          )}
+          {(canStage1 || canStage2) && !r.lockedForPayroll && r.state !== 'Rejected' && (
+            <Button
+              size="sm"
+              variant="danger"
+              onClick={() => {
+                setActionText('');
+                setActionModal({
+                  mode: 'reject',
+                  recordId: r.id,
+                  label: `${r.employeeName} (${r.workDateLocal})`,
+                });
+              }}
+            >
+              {t.reject}
+            </Button>
+          )}
+          {canStage2 && r.lockedForPayroll && (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                setActionText('');
+                setCorrectionState('Pending');
+                setActionModal({
+                  mode: 'correct',
+                  recordId: r.id,
+                  label: `${r.employeeName} (${r.workDateLocal})`,
+                });
+              }}
+            >
+              Reasoned Correction
+            </Button>
+          )}
+        </div>
+      ),
+    },
+  ];
+
+  const fieldCols: Column<FieldActivityRequestDTO>[] = [
+    {
+      key: 'emp',
+      header: t.employee,
+      render: (fa) => (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <EmployeeAvatar name={fa.employeeName} photoUrl={fa.processedPhotoUrl} photoStatus={fa.photoStatus} size="sm" />
+          <div>
+            <div>{fa.employeeName}</div>
+            <div className={styles.moduleMeta}>{fa.workSiteName} · {fa.workDateLocal}</div>
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: 'cat',
+      header: 'Category & Reason',
+      render: (fa) => (
+        <div>
+          <div style={{ fontWeight: 600 }}>{fa.category}</div>
+          <div className={styles.moduleMeta}>{fa.comment}</div>
+          {fa.attachmentUrl && (
+            <a href={fa.attachmentUrl} target="_blank" rel="noreferrer" className={styles.monoCell}>
+              {fa.attachmentName || 'View Attachment'}
+            </a>
+          )}
+        </div>
+      ),
+    },
+    {
+      key: 'status',
+      header: t.status,
+      render: (fa) => (
+        <div>
+          <StatusText
+            tone={fa.status === 'Approved' ? 'success' : fa.status === 'Rejected' ? 'danger' : 'warning'}
+            label={fa.status === 'Approved' ? 'Approved (On Duty)' : fa.status}
+          />
+          {fa.reviewComment && <div className={styles.moduleMeta}>{fa.reviewComment}</div>}
+        </div>
+      ),
+    },
+    {
+      key: 'actions',
+      header: t.actions,
+      render: (fa) =>
+        fa.status === 'Pending' && (canStage2 || canStage1 || canReview) ? (
+          <div className={styles.actionRow}>
+            <Button
+              size="sm"
+              onClick={() => {
+                setActionText('');
+                setActionModal({
+                  mode: 'field_approve',
+                  recordId: fa.id,
+                  label: `${fa.employeeName} — ${fa.category}`,
+                });
+              }}
+            >
+              Approve On Duty
+            </Button>
+            <Button
+              size="sm"
+              variant="danger"
+              onClick={() => {
+                setActionText('');
+                setActionModal({
+                  mode: 'field_reject',
+                  recordId: fa.id,
+                  label: `${fa.employeeName} — ${fa.category}`,
+                });
+              }}
+            >
+              {t.reject}
+            </Button>
+          </div>
+        ) : (
+          '—'
+        ),
+    },
+  ];
+
   const columns: Column<AttendanceRecord>[] = [
     { key: 'emp', header: t.employee, render: (r) => r.employeeName },
     {
@@ -159,11 +573,6 @@ export function AttendancePage({ lang, user, company, records, loading, onRefres
           {r.checkedZoneName && (
             <div className={styles.moduleMeta}>
               Zone: {r.checkedZoneName}
-              {r.checkedZoneSnapshot
-                ? r.checkedZoneSnapshot.shape === 'polygon'
-                  ? ` (Polygon ${r.checkedZoneSnapshot.verticesCount} pts)`
-                  : ` (${r.checkedZoneSnapshot.radiusMeters} m)`
-                : ''}
             </div>
           )}
         </div>
@@ -174,7 +583,7 @@ export function AttendancePage({ lang, user, company, records, loading, onRefres
       header: t.mode,
       render: (r) => (
         <div>
-          <div>{r.mode === 'remote_no_biometric' ? t.remoteNoBiometric : t.officeGeofence}</div>
+          <div>{r.source || (r.mode === 'remote_no_biometric' ? 'mobile' : 'web')} · {r.mode === 'remote_no_biometric' ? t.remoteNoBiometric : t.officeGeofence}</div>
           {r.remoteNote && <div className={styles.moduleMeta}>{r.remoteNote}</div>}
         </div>
       ),
@@ -190,16 +599,6 @@ export function AttendancePage({ lang, user, company, records, loading, onRefres
       header: t.checkOutTime,
       numeric: true,
       render: (r) => formatUtcInTimezone(r.checkOutUtc, r.siteTimezone, lang),
-    },
-    {
-      key: 'status',
-      header: t.status,
-      render: (r) => (
-        <StatusText
-          tone={r.status === 'late' || r.status === 'weekend_work' ? 'warning' : 'neutral'}
-          label={r.status.replace('_', ' ')}
-        />
-      ),
     },
     {
       key: 'approval',
@@ -226,10 +625,10 @@ export function AttendancePage({ lang, user, company, records, loading, onRefres
       render: (r) =>
         r.approvalStatus === 'pending_review' ? (
           <div className={styles.actionRow}>
-            <Button size="sm" onClick={() => handleReview(r.id, true)} disabled={busyId === r.id}>
+            <Button size="sm" onClick={() => void handleReview(r.id, true)} disabled={busyId === r.id}>
               {t.approve}
             </Button>
-            <Button size="sm" variant="danger" onClick={() => handleReview(r.id, false)} disabled={busyId === r.id}>
+            <Button size="sm" variant="danger" onClick={() => void handleReview(r.id, false)} disabled={busyId === r.id}>
               {t.reject}
             </Button>
           </div>
@@ -265,12 +664,6 @@ export function AttendancePage({ lang, user, company, records, loading, onRefres
       render: (s) => <span className={styles.monoCell}>{s.workedMinutes}m · {s.breakMinutes}m · +{s.overtimeMinutes}m</span>,
     },
     {
-      key: 'late',
-      header: 'Late / Early',
-      numeric: true,
-      render: (s) => <span className={styles.monoCell}>{s.lateMinutes}m / {s.earlyLeaveMinutes}m</span>,
-    },
-    {
       key: 'ver',
       header: 'History',
       render: (s) => (
@@ -294,99 +687,250 @@ export function AttendancePage({ lang, user, company, records, loading, onRefres
   }
 
   return (
-    <Card
-      title={t.attendanceLog}
-      action={
-        <Tabs
-          value={viewMode}
-          onChange={setViewMode}
-          options={[
-            { value: 'raw', label: 'Raw Punches & Reviews' },
-            { value: 'timeline', label: 'Rules Timeline & Payroll Lock' },
-          ]}
-        />
-      }
-    >
-      {error && <div className={styles.errorBox} style={{ marginBottom: 12 }}>{error}</div>}
-      {notice && <div className={styles.successBox} style={{ marginBottom: 12 }}>{notice}</div>}
-
-      <ReportHeader
-        company={company}
-        lang={lang}
-        reportTitle={viewMode === 'raw' ? t.attendanceLog : 'Rules Timeline & Payroll Report'}
-        subtitle={viewMode === 'timeline' ? yearMonth : `${filtered.length} records`}
-      />
-
-      {viewMode === 'raw' ? (
-        <>
-          <div className={styles.toolbar}>
-            <Tabs
-              value={filter}
-              onChange={setFilter}
-              options={[
-                { value: 'all', label: t.filterAll },
-                { value: 'pending', label: t.filterPending },
-                { value: 'remote', label: t.filterRemote },
-              ]}
-            />
-            <Button variant="secondary" size="sm" onClick={exportCsv}>
-              {t.exportCsv}
-            </Button>
-          </div>
-
-          <Table
-            columns={columns}
-            rows={filtered}
-            rowKey={(r) => r.id}
-            emptyText={t.emptyState}
-            loading={loading}
-            loadingText={t.loading}
+    <>
+      <Card
+        title={t.attendanceLog}
+        action={
+          <Tabs
+            value={viewMode}
+            onChange={setViewMode}
+            options={[
+              { value: 'approvals', label: `${t.dailyApprovalsTab} (${stagesRequired}-Stage)` },
+              { value: 'field', label: t.fieldActivityTab },
+              { value: 'raw', label: 'Raw Punches' },
+              { value: 'timeline', label: 'Rules Timeline' },
+            ]}
           />
-        </>
-      ) : (
-        <>
-          <div className={styles.toolbar}>
-            <div className={styles.toolbarGroup}>
-              <TextField
-                id="timeline-ym"
-                type="month"
-                label="Payroll Month"
-                value={yearMonth}
-                onChange={(e) => setYearMonth(e.target.value)}
-              />
-              <StatusText
-                tone={monthLocked ? 'danger' : 'success'}
-                label={monthLocked ? `Month Locked (${yearMonth})` : `Month Open (${yearMonth})`}
-              />
-            </div>
-            {canReview && (
+        }
+      >
+        {error && <div className={styles.errorBox} style={{ marginBottom: 12 }}>{error}</div>}
+        {notice && <div className={styles.successBox} style={{ marginBottom: 12 }}>{notice}</div>}
+
+        <ReportHeader
+          company={company}
+          lang={lang}
+          reportTitle={viewMode === 'approvals' ? t.dailyApprovalsTab : viewMode === 'field' ? t.fieldActivityTab : t.attendanceLog}
+          subtitle={viewMode === 'timeline' ? yearMonth : `${dailyApprovals.length} approval record(s)`}
+        />
+
+        {viewMode === 'approvals' && (
+          <>
+            <div className={styles.toolbar}>
+              <div className={styles.toolbarGroup}>
+                <SelectField
+                  id="app-proj"
+                  label="Project"
+                  value={approvalProjectId}
+                  onChange={(e) => setApprovalProjectId(e.target.value)}
+                >
+                  <option value="">All Scoped Projects</option>
+                  {workSites.map((ws) => (
+                    <option key={ws.id} value={ws.id}>
+                      {ws.name}
+                    </option>
+                  ))}
+                </SelectField>
+                <SelectField
+                  id="app-period"
+                  label="Period"
+                  value={approvalPeriod}
+                  onChange={(e) => setApprovalPeriod(e.target.value as 'daily' | 'weekly' | 'monthly')}
+                >
+                  <option value="daily">Daily</option>
+                  <option value="weekly">Weekly</option>
+                  <option value="monthly">Monthly</option>
+                </SelectField>
+                <SelectField
+                  id="app-state"
+                  label="State"
+                  value={approvalStateFilter}
+                  onChange={(e) => setApprovalStateFilter(e.target.value as DailyApprovalState | '')}
+                >
+                  <option value="">All States</option>
+                  {APPROVAL_STATES.map((st) => (
+                    <option key={st} value={st}>
+                      {st}
+                    </option>
+                  ))}
+                </SelectField>
+              </div>
               <div className={styles.actionRow}>
-                <Button size="sm" variant="secondary" onClick={() => void handleAutoClose()}>
-                  Auto-Close Missed Check-Ins
-                </Button>
-                <Button size="sm" variant={monthLocked ? 'secondary' : 'danger'} onClick={() => void handleToggleMonthLock()}>
-                  {monthLocked ? 'Unlock Month' : 'Lock Month for Payroll'}
+                {canStage1 && (
+                  <>
+                    <Button size="sm" variant="secondary" onClick={() => void handleBulkApproveClean()}>
+                      Approve Clean Records
+                    </Button>
+                    <Button size="sm" disabled={selectedIds.length === 0} onClick={() => void handleBulkApproveSelected()}>
+                      Bulk Approve Selected ({selectedIds.length})
+                    </Button>
+                  </>
+                )}
+                {canStage2 && stagesRequired === 2 && (
+                  <Button size="sm" onClick={() => void handleStage2Approve()}>
+                    Stage 2 Finalize Period
+                  </Button>
+                )}
+                <Button size="sm" variant="secondary" onClick={() => void handleExportApprovalsCsv()}>
+                  {t.exportCsv}
                 </Button>
               </div>
-            )}
-          </div>
-
-          {reminders.length > 0 && (
-            <div style={{ marginBottom: 12, padding: '8px 12px', border: '1px solid var(--color-warning)', borderRadius: 6, fontSize: 12 }}>
-              Missed-punch reminders ({reminders.length}): {reminders.map((r) => `${r.employeeName} (${r.workDateLocal})`).join(' · ')}
             </div>
-          )}
 
-          <Table
-            columns={timelineCols}
-            rows={summaries}
-            rowKey={(s) => s.id}
-            emptyText="No daily summaries for selected month."
-            loading={timelineLoading}
-            loadingText={t.loading}
-          />
-        </>
-      )}
-    </Card>
+            <Table
+              columns={approvalCols}
+              rows={dailyApprovals}
+              rowKey={(r) => r.id}
+              emptyText="No daily approval records in selected period."
+              loading={approvalsLoading}
+              loadingText={t.loading}
+            />
+          </>
+        )}
+
+        {viewMode === 'field' && (
+          <>
+            <div className={styles.toolbar}>
+              <Tabs
+                value={fieldFilter}
+                onChange={setFieldFilter}
+                options={[
+                  { value: 'all', label: 'All' },
+                  { value: 'Pending', label: 'Pending' },
+                  { value: 'Approved', label: 'Approved (On Duty)' },
+                  { value: 'Rejected', label: 'Rejected' },
+                ]}
+              />
+            </div>
+            <Table
+              columns={fieldCols}
+              rows={fieldActivities}
+              rowKey={(f) => f.id}
+              emptyText="No outside-zone field activity requests."
+              loading={fieldLoading}
+              loadingText={t.loading}
+            />
+          </>
+        )}
+
+        {viewMode === 'raw' && (
+          <>
+            <div className={styles.toolbar}>
+              <Tabs
+                value={filter}
+                onChange={setFilter}
+                options={[
+                  { value: 'all', label: t.filterAll },
+                  { value: 'pending', label: t.filterPending },
+                  { value: 'remote', label: t.filterRemote },
+                ]}
+              />
+              <Button variant="secondary" size="sm" onClick={exportCsv}>
+                {t.exportCsv}
+              </Button>
+            </div>
+            <Table
+              columns={columns}
+              rows={filtered}
+              rowKey={(r) => r.id}
+              emptyText={t.emptyState}
+              loading={loading}
+              loadingText={t.loading}
+            />
+          </>
+        )}
+
+        {viewMode === 'timeline' && (
+          <>
+            <div className={styles.toolbar}>
+              <div className={styles.toolbarGroup}>
+                <TextField
+                  id="timeline-ym"
+                  type="month"
+                  label="Payroll Month"
+                  value={yearMonth}
+                  onChange={(e) => setYearMonth(e.target.value)}
+                />
+                <StatusText
+                  tone={monthLocked ? 'danger' : 'success'}
+                  label={monthLocked ? `Month Locked (${yearMonth})` : `Month Open (${yearMonth})`}
+                />
+              </div>
+              {canReview && (
+                <div className={styles.actionRow}>
+                  <Button size="sm" variant="secondary" onClick={() => void handleAutoClose()}>
+                    Auto-Close Missed Check-Ins
+                  </Button>
+                  <Button size="sm" variant={monthLocked ? 'secondary' : 'danger'} onClick={() => void handleToggleMonthLock()}>
+                    {monthLocked ? 'Unlock Month' : 'Lock Month for Payroll'}
+                  </Button>
+                </div>
+              )}
+            </div>
+
+            {reminders.length > 0 && (
+              <div style={{ marginBottom: 12, padding: '8px 12px', border: '1px solid var(--color-warning)', borderRadius: 6, fontSize: 12 }}>
+                Missed-punch reminders ({reminders.length}): {reminders.map((r) => `${r.employeeName} (${r.workDateLocal})`).join(' · ')}
+              </div>
+            )}
+
+            <Table
+              columns={timelineCols}
+              rows={summaries}
+              rowKey={(s) => s.id}
+              emptyText="No daily summaries for selected month."
+              loading={timelineLoading}
+              loadingText={t.loading}
+            />
+          </>
+        )}
+      </Card>
+
+      <Modal
+        open={Boolean(actionModal)}
+        title={actionModal ? `${actionModal.mode.replace('_', ' ').toUpperCase()} · ${actionModal.label}` : ''}
+        onClose={() => setActionModal(null)}
+      >
+        {actionModal && (
+          <div className={styles.modalForm}>
+            {actionModal.mode === 'correct' && (
+              <SelectField
+                id="corr-state"
+                label="Corrected State"
+                value={correctionState}
+                onChange={(e) => setCorrectionState(e.target.value as DailyApprovalState)}
+              >
+                {APPROVAL_STATES.map((st) => (
+                  <option key={st} value={st}>
+                    {st}
+                  </option>
+                ))}
+              </SelectField>
+            )}
+            <label htmlFor="att-action-text" className={styles.sectionHeading}>
+              {actionModal.mode === 'return'
+                ? 'Return Comment to Project Admin'
+                : actionModal.mode === 'correct'
+                  ? 'Payroll Lock Correction Reason (Required)'
+                  : actionModal.mode === 'field_approve'
+                    ? 'Approval Comment (Optional)'
+                    : 'Rejection Reason'}
+            </label>
+            <textarea
+              id="att-action-text"
+              className={styles.reviewTextarea}
+              value={actionText}
+              onChange={(e) => setActionText(e.target.value)}
+              placeholder="Enter reason or comment (minimum 3 characters for return/reject/correction)"
+            />
+            <div className={styles.actionRow}>
+              <Button onClick={() => void handleModalSubmit()}>Confirm</Button>
+              <Button variant="secondary" onClick={() => setActionModal(null)}>
+                {t.cancel}
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+    </>
   );
 }

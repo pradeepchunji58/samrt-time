@@ -3,12 +3,12 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Smart Attendance</title>
+    <title>Workspace — Smart Attendance</title>
     <meta
       name="description"
       content="Multi-tenant attendance and time tracking for office and remote-area employees without biometric hardware."
     />
-    <meta property="og:title" content="Smart Attendance" />
+    <meta property="og:title" content="Workspace — Smart Attendance" />
     <meta
       property="og:description"
       content="Multi-tenant attendance and time tracking for office and remote-area employees without biometric hardware."
@@ -21,6 +21,28 @@
       href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
+    <script>
+      (function () {
+        try {
+          var mode = localStorage.getItem('sa_theme');
+          if (mode !== 'light' && mode !== 'dark' && mode !== 'system') mode = 'system';
+          var effective =
+            mode === 'light' || mode === 'dark'
+              ? mode
+              : window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+                ? 'dark'
+                : 'light';
+          var root = document.documentElement;
+          root.setAttribute('data-theme', effective);
+          root.setAttribute('data-theme-mode', mode);
+          if (effective === 'dark') root.classList.add('dark');
+          else root.classList.remove('dark');
+          root.style.colorScheme = effective;
+        } catch (e) {
+          document.documentElement.setAttribute('data-theme', 'light');
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>
