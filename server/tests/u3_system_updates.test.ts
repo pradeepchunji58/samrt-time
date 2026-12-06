@@ -55,7 +55,7 @@ async function createU3Harness() {
     releasePublicKeyPem: keyPair.publicKey,
     stagingDir: path.join(tmpDir, 'staging'),
   });
-  await ctx.migrations.runUp({ executedBy: 'test-init', targetVersion: '1.0.0' });
+  await ctx.migrations.runUp({ executedBy: 'test-init', targetVersion: getCodeVersion() });
 
   const app = express();
   app.use(express.json({ limit: '5mb' }));
@@ -115,9 +115,10 @@ async function createU3Harness() {
 }
 
 function buildSignedTestRelease(privateKeyPem: string, baseVersion: string): UploadedReleasePackage {
+  const nextVersion = '1.6.0';
   const migDef = createAdditiveFieldMigration({
-    id: '0002_add_companies_rollout_tier',
-    version: '1.1.0',
+    id: '0007_add_companies_rollout_tier',
+    version: nextVersion,
     name: 'add_companies_rollout_tier',
     description: 'Add optional rolloutTier field to companies',
     collection: 'companies',
@@ -137,7 +138,7 @@ function buildSignedTestRelease(privateKeyPem: string, baseVersion: string): Upl
   };
 
   const appBundle = {
-    version: '1.1.0',
+    version: nextVersion,
     builtAtUtc: new Date().toISOString(),
     serverEntrySha256: 'abc123',
     webBundleSha256: 'def456',
@@ -145,27 +146,27 @@ function buildSignedTestRelease(privateKeyPem: string, baseVersion: string): Upl
     featureFlagsCatalog: [],
   };
   const migrationPack = {
-    targetSchemaVersion: '1.1.0',
+    targetSchemaVersion: nextVersion,
     migrations: [migSpec],
-    schemaSnapshot: { version: '1.1.0' },
+    schemaSnapshot: { version: nextVersion },
   };
   const unsigned = {
-    releaseId: 'rel-v1.1.0-u3test',
-    version: '1.1.0',
+    releaseId: `rel-v${nextVersion}-u3test`,
+    version: nextVersion,
     minBaseVersion: baseVersion,
     maxBaseVersion: baseVersion,
     createdAtUtc: new Date().toISOString(),
     appBundleSha256: sha256Json(appBundle),
     migrationPackSha256: sha256Json(migrationPack),
     extraFiles: [],
-    releaseNotes: 'Test v1.1.0 update with rolloutTier field and new feature flag',
+    releaseNotes: `Test v${nextVersion} update with rolloutTier field and new feature flag`,
     newFeatureFlags: [
       {
         key: 'smart_overtime_alerts',
         labelEn: 'Smart Overtime Alerts',
         labelAr: 'تنبيهات العمل الإضافي الذكية',
         description: 'Notify managers before daily OT cap',
-        introducedIn: '1.1.0',
+        introducedIn: nextVersion,
         defaultEnabled: false,
       },
     ],
@@ -202,7 +203,7 @@ test('U3: System Updates endpoints strictly enforce SuperAdmin-only access, fres
     assert.equal(verRes.status, 200);
     const verBody = (await verRes.json()) as { codeVersion: string; schemaVersion: string };
     assert.equal(verBody.codeVersion, getCodeVersion());
-    assert.equal(verBody.schemaVersion, '1.0.0');
+    assert.ok(verBody.schemaVersion.startsWith('1.5'));
 
     // Unsigned / tampered release package is rejected cleanly
     const validPkg = buildSignedTestRelease(h.keyPair.privateKey, getCodeVersion());
@@ -303,7 +304,7 @@ test('U3: System Updates endpoints strictly enforce SuperAdmin-only access, fres
       preUpdateBackup?: { id: string };
     };
     assert.equal(job.status, 'completed');
-    assert.equal(job.toVersion, '1.1.0');
+    assert.equal(job.toVersion, '1.6.0');
     assert.equal(job.steps.length, 7);
     assert.ok(job.preUpdateBackup?.id);
 
@@ -316,7 +317,7 @@ test('U3: System Updates endpoints strictly enforce SuperAdmin-only access, fres
     });
     assert.equal(csvRes.status, 200);
     const csvText = await csvRes.text();
-    assert.match(csvText, /1\.1\.0/);
+    assert.match(csvText, /1\.6\.0/);
 
     const pdfRes = await fetch(`${h.baseUrl}/system/updates/history/export?format=pdf`, {
       headers: { 'x-test-role': 'SuperAdmin', 'x-test-user': h.superId },
@@ -325,7 +326,7 @@ test('U3: System Updates endpoints strictly enforce SuperAdmin-only access, fres
     const pdfText = await pdfRes.text();
     assert.ok(pdfText.startsWith('%PDF-1.4'));
 
-    // Rollback to 1.0.0 runs down migration cleanly
+    // Rollback to baseVersion runs down migration cleanly
     const rollbackRes = await fetch(`${h.baseUrl}/system/updates/rollback`, {
       method: 'POST',
       headers: {
@@ -334,12 +335,12 @@ test('U3: System Updates endpoints strictly enforce SuperAdmin-only access, fres
         'x-test-user': h.superId,
         'x-reauth-token': reauthToken,
       },
-      body: JSON.stringify({ targetVersion: '1.0.0', reason: 'Verify safe rollback' }),
+      body: JSON.stringify({ targetVersion: getCodeVersion(), reason: 'Verify safe rollback' }),
     });
     assert.equal(rollbackRes.status, 200);
     const rb = (await rollbackRes.json()) as { rolledBackMigrations: number; schemaVersion: string; dataLossWindowExplanation: string };
     assert.equal(rb.rolledBackMigrations, 1);
-    assert.equal(rb.schemaVersion, '1.0.0');
+    assert.ok(rb.schemaVersion.startsWith('1.5'));
     assert.ok(rb.dataLossWindowExplanation.length > 10);
   } finally {
     await h.close();

@@ -26,12 +26,28 @@ interface Props {
   user: Principal;
   workSites: WorkSite[];
   employees: EmployeeDTO[];
+  initialTab?: 'allowlist' | 'import' | 'reviews';
+  mode?: 'dashboard' | 'candidates' | 'tasks';
+  onOpenPhoto?: () => void;
+  onOpenSecurity?: () => void;
   onRefreshWorkspace: () => void;
 }
 
-export function InvitationsOnboardingPage({ lang, user, workSites, employees, onRefreshWorkspace }: Props) {
+export function InvitationsOnboardingPage({
+  lang,
+  user,
+  workSites,
+  employees,
+  initialTab,
+  mode = 'dashboard',
+  onOpenPhoto,
+  onOpenSecurity,
+  onRefreshWorkspace,
+}: Props) {
   const t = translations[lang];
-  const [tab, setTab] = useState<'allowlist' | 'import' | 'reviews'>('allowlist');
+  const [tab, setTab] = useState<'allowlist' | 'import' | 'reviews'>(
+    initialTab || (mode === 'candidates' ? 'reviews' : 'allowlist'),
+  );
   const [invitations, setInvitations] = useState<InvitationDTO[]>([]);
   const [reviews, setReviews] = useState<Array<{ submission: OnboardingSubmissionDTO; invitation: InvitationDTO | null }>>([]);
   const [shifts, setShifts] = useState<ShiftDefinitionDTO[]>([]);
@@ -83,9 +99,15 @@ export function InvitationsOnboardingPage({ lang, user, workSites, employees, on
   const [reviewRole, setReviewRole] = useState('Employee');
   const [approvedCreds, setApprovedCreds] = useState<{ employeeCode: string; temporaryPassword: string } | null>(null);
 
+  const canReadInvitations = user.permissions.includes('*') || user.permissions.includes('invitations:read');
   const canWrite = user.permissions.includes('*') || user.permissions.includes('invitations:write');
 
+  useEffect(() => {
+    if (initialTab) setTab(initialTab);
+  }, [initialTab]);
+
   const loadAll = useCallback(async () => {
+    if (!canReadInvitations) return;
     setLoading(true);
     setError(null);
     try {
@@ -104,11 +126,11 @@ export function InvitationsOnboardingPage({ lang, user, workSites, employees, on
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [canReadInvitations]);
 
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    if (canReadInvitations) void loadAll();
+  }, [canReadInvitations, loadAll]);
 
   async function handleCreateInvite(e: FormEvent) {
     e.preventDefault();
@@ -294,10 +316,92 @@ export function InvitationsOnboardingPage({ lang, user, workSites, employees, on
     },
   ];
 
+  if (!canReadInvitations) {
+    return (
+      <Card title={t.myOnboardingTasksTitle}>
+        <div className={pagesStyles.moduleList}>
+          <div className={pagesStyles.moduleRow}>
+            <div>
+              <div className={pagesStyles.moduleName}>
+                {lang === 'ar' ? 'الصورة الشخصية القياسية (600×750)' : 'Standard Profile Portrait (600×750)'}
+              </div>
+              <div className={pagesStyles.moduleMeta}>
+                {user.photoConsentLine || 'Profile photos are used only for identification in workspace tiles and reports.'}
+              </div>
+            </div>
+            <div className={pagesStyles.actionRow}>
+              <StatusText
+                tone={
+                  user.photoStatus === 'approved'
+                    ? 'success'
+                    : user.photoStatus === 'needs_review' || user.photoStatus === 'rejected'
+                      ? 'danger'
+                      : 'warning'
+                }
+                label={(user.photoStatus || 'none').replace('_', ' ')}
+              />
+              {onOpenPhoto && (
+                <Button size="sm" variant="secondary" onClick={onOpenPhoto}>
+                  {t.updatePhotoBtn}
+                </Button>
+              )}
+            </div>
+          </div>
+
+          <div className={pagesStyles.moduleRow}>
+            <div>
+              <div className={pagesStyles.moduleName}>
+                {lang === 'ar' ? 'أمان الحساب وكلمة المرور' : 'Account Password & Device Sessions'}
+              </div>
+              <div className={pagesStyles.moduleMeta}>
+                {user.mustChangePassword
+                  ? 'Temporary password change required.'
+                  : 'Personal password active and device sessions managed.'}
+              </div>
+            </div>
+            <div className={pagesStyles.actionRow}>
+              <StatusText
+                tone={user.mustChangePassword ? 'warning' : 'success'}
+                label={user.mustChangePassword ? 'Action Required' : 'Completed'}
+              />
+              {onOpenSecurity && (
+                <Button size="sm" variant="secondary" onClick={onOpenSecurity}>
+                  {t.sessionsAndSecurity}
+                </Button>
+              )}
+            </div>
+          </div>
+
+          <div className={pagesStyles.moduleRow}>
+            <div>
+              <div className={pagesStyles.moduleName}>
+                {lang === 'ar' ? 'مواقع العمل المعينة' : 'Assigned Work Sites'}
+              </div>
+              <div className={pagesStyles.moduleMeta}>
+                {workSites.map((w) => w.name).join(' · ') || 'No assigned sites'}
+              </div>
+            </div>
+            <StatusText tone={workSites.length > 0 ? 'success' : 'neutral'} label={`${workSites.length} site(s)`} />
+          </div>
+        </div>
+      </Card>
+    );
+  }
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <Card
-        title={t.invitationsTitle}
+        title={
+          mode === 'candidates'
+            ? lang === 'ar'
+              ? 'المرشحون وقائمة الدعوات'
+              : 'Onboarding Candidates & Allowlist'
+            : mode === 'tasks'
+              ? lang === 'ar'
+                ? 'مهام التهيئة والاعتماد'
+                : 'Onboarding Tasks & Verification Queue'
+              : t.invitationsTitle
+        }
         action={
           <div className={pagesStyles.actionRow}>
             <Tabs

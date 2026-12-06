@@ -5,14 +5,34 @@
 }
 
 .sidebar {
-  width: var(--sidebar-width);
+  width: 272px;
   flex-shrink: 0;
   background-color: var(--color-surface);
   border-inline-end: 1px solid var(--color-border);
   display: flex;
   flex-direction: column;
   padding: var(--space-4);
-  gap: var(--space-5);
+  gap: var(--space-3);
+  max-height: 100vh;
+  position: sticky;
+  top: 0;
+  transition: width 0.2s ease, padding 0.2s ease, opacity 0.2s ease;
+}
+
+.sidebarCollapsed {
+  width: 0 !important;
+  padding: 0 !important;
+  overflow: hidden !important;
+  border: none !important;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.brandRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .brand {
@@ -22,7 +42,7 @@
   font-size: 15px;
   font-weight: 700;
   color: var(--color-text);
-  padding: var(--space-1) var(--space-1);
+  padding: var(--space-1);
   min-width: 0;
 }
 
@@ -48,28 +68,144 @@
   white-space: nowrap;
 }
 
+.mobileCloseBtn {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface-subtle);
+  color: var(--color-text);
+  cursor: pointer;
+}
+
+.searchWrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.searchIcon {
+  position: absolute;
+  inset-inline-start: 10px;
+  color: var(--color-text-muted);
+  pointer-events: none;
+}
+
+.searchInput {
+  width: 100%;
+  min-height: 34px;
+  padding-block: 6px;
+  padding-inline-start: 30px;
+  padding-inline-end: 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface-subtle);
+  color: var(--color-text);
+  font-size: 13px;
+}
+
+.searchInput:focus {
+  outline: 2px solid var(--color-primary-ring);
+  border-color: var(--color-primary);
+  background-color: var(--color-surface);
+}
+
 .nav {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 6px;
   flex: 1;
+  overflow-y: auto;
+  padding-inline-end: 2px;
+}
+
+.navEmpty {
+  padding: var(--space-4) var(--space-2);
+  font-size: 12px;
+  color: var(--color-text-muted);
+  text-align: center;
+}
+
+.navGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.groupToggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 7px 8px;
+  border-radius: var(--radius-md);
+  color: var(--color-text);
+  font-size: 12px;
+  font-weight: 700;
+  text-align: start;
+  cursor: pointer;
+}
+
+.groupToggle:hover {
+  background-color: var(--color-surface-subtle);
+}
+
+.groupToggleLeft {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.groupLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.groupChevron {
+  color: var(--color-text-muted);
+  flex-shrink: 0;
+}
+
+.groupItems {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-inline-start: 10px;
+  border-inline-start: 1px solid var(--color-border);
+  margin-inline-start: 12px;
+  margin-bottom: 4px;
+}
+
+.subGroupLabel {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-text-muted);
+  padding: 4px 8px 2px;
 }
 
 .navLink {
   display: flex;
   align-items: center;
-  gap: 10px;
+  justify-content: space-between;
+  gap: 8px;
   width: 100%;
   border: none;
   background: transparent;
-  padding: 9px 10px;
+  padding: 7px 10px;
   border-radius: var(--radius-md);
   color: var(--color-text-secondary);
   font-size: 13px;
   font-weight: 500;
   text-align: start;
   cursor: pointer;
-  white-space: nowrap;
 }
 
 .navLink:hover {
@@ -77,10 +213,34 @@
   color: var(--color-text);
 }
 
+.navLinkMain {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.navLinkLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .navActive {
-  background-color: var(--color-surface-subtle);
+  background-color: var(--color-primary-soft);
   color: var(--color-primary);
   font-weight: 600;
+}
+
+.soonBadge {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface-subtle);
+  color: var(--color-text-muted);
 }
 
 .sidebarFooter {
@@ -97,11 +257,21 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
 }
 
 .userName {
   color: var(--color-text);
   font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.userSub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .main {
@@ -128,6 +298,19 @@
   align-items: center;
   gap: 10px;
   min-width: 0;
+}
+
+.mobileMenuBtn {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border-strong);
+  background-color: var(--color-surface);
+  color: var(--color-text);
+  cursor: pointer;
 }
 
 .topbarTitleWrap {
@@ -182,28 +365,49 @@
 
 .content {
   padding: var(--space-6);
-  max-width: 1280px;
   width: 100%;
+  max-width: none;
+  scrollbar-gutter: stable;
   display: flex;
   flex-direction: column;
   gap: var(--space-5);
 }
 
+.drawerBackdrop {
+  display: none;
+}
+
 @media (max-width: 860px) {
-  .shell {
-    flex-direction: column;
+  .mobileMenuBtn {
+    display: inline-flex;
+  }
+  .mobileCloseBtn {
+    display: inline-flex;
   }
   .sidebar {
-    width: 100%;
-    border-inline-end: none;
-    border-bottom: 1px solid var(--color-border);
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    inset-inline-start: 0;
+    z-index: 60;
+    width: 280px;
+    max-width: 85vw;
+    box-shadow: var(--color-shadow-panel);
+    transform: translateX(-105%);
+    transition: transform 0.2s ease;
   }
-  .nav {
-    flex-direction: row;
-    flex-wrap: wrap;
+  :global([dir='rtl']) .sidebar {
+    transform: translateX(105%);
   }
-  .navLink {
-    width: auto;
+  .sidebarOpen {
+    transform: translateX(0) !important;
+  }
+  .drawerBackdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    background-color: var(--color-backdrop);
   }
   .topbar {
     padding: 8px var(--space-4);

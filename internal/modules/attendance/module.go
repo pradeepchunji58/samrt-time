@@ -32,6 +32,7 @@ func (m *Module) Permissions() []module.Permission {
 	return []module.Permission{
 		{Code: "attendance:read", Description: "View attendance logs and daily rules timeline"},
 		{Code: "attendance:checkin", Description: "Check in, check out, and record break punches"},
+		{Code: "attendance.bulk", Description: "Bulk mark or replace attendance across multiple employees and days"},
 		{Code: "attendance:review", Description: "Approve/reject exceptions and recalculate daily summaries"},
 		{Code: "attendance:approve_stage1", Description: "Stage 1 Project Admin daily attendance approval and bulk approval"},
 		{Code: "attendance:approve_stage2", Description: "Stage 2 Project Manager period finalization, returns, and locked-day corrections"},
@@ -40,8 +41,9 @@ func (m *Module) Permissions() []module.Permission {
 }
 func (m *Module) MenuEntries() []module.MenuEntry {
 	return []module.MenuEntry{
-		{ID: "dashboard", LabelEN: "Overview", LabelAR: "نظرة عامة", Path: "/", Permission: "attendance:read", Order: 10},
-		{ID: "attendance", LabelEN: "Attendance Log", LabelAR: "سجل الحضور", Path: "/attendance", Permission: "attendance:read", Order: 20},
+		{ID: "attendance-dashboard", GroupID: "attendance", GroupLabelEN: "Attendance", GroupLabelAR: "الحضور", GroupOrder: 20, LabelEN: "Attendance Dashboard", LabelAR: "لوحة الحضور", Path: "/attendance/dashboard", Permission: "attendance:read", Status: "built", Order: 20},
+		{ID: "attendance-list", GroupID: "attendance", GroupLabelEN: "Attendance", GroupLabelAR: "الحضور", GroupOrder: 20, LabelEN: "Attendances", LabelAR: "سجلات الحضور", Path: "/attendance/records", Permission: "attendance:read", Status: "built", Order: 22},
+		{ID: "attendance-bulk", GroupID: "attendance", GroupLabelEN: "Attendance", GroupLabelAR: "الحضور", GroupOrder: 20, LabelEN: "Bulk Attendance", LabelAR: "التحضير الجماعي", Path: "/attendance/bulk", Permission: "attendance.bulk", FeatureFlag: "bulk_attendance", Status: "built", Order: 23},
 	}
 }
 func (m *Module) SettingsSchema() []module.SettingField { return nil }

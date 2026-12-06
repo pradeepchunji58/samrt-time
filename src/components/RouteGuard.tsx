@@ -14,7 +14,7 @@ interface RouteGuardProps {
 
 export function RouteGuard({ lang, user, company, moduleId, permission, children }: RouteGuardProps) {
   const t = translations[lang];
-  const moduleEnabled = !company || company.enabledModules.includes(moduleId);
+  const moduleEnabled = moduleId === 'system' || !company || company.enabledModules.includes(moduleId);
   const hasPermission = user.permissions.includes('*') || user.permissions.includes(permission);
 
   if (!moduleEnabled) {

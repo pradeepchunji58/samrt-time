@@ -48,6 +48,7 @@ export interface RawPunchEvent {
   readonly serverTimeUtc: string;
   readonly deviceTimeUtc: string;
   readonly source: PunchSourceType;
+  readonly sourceLabel?: string;
   readonly latitude?: number;
   readonly longitude?: number;
   readonly accuracyMeters?: number;
@@ -63,6 +64,65 @@ export interface RawPunchEvent {
   readonly checkedZoneSnapshot?: CheckedZoneSnapshot | null;
   readonly needsReview: boolean;
   readonly autoClosed?: boolean;
+  superseded?: boolean;
+  supersededAtUtc?: string;
+  supersededByBatchId?: string;
+}
+
+export type BulkDayStatus = 'Full Day' | 'Off Day' | 'Absent';
+
+export interface BulkAttendanceDayRecord {
+  id: string;
+  companyId: string;
+  employeeId: string;
+  workSiteId: string;
+  workDateLocal: string;
+  status: BulkDayStatus;
+  checkInLocal?: string;
+  checkOutLocal?: string;
+  checkInUtc?: string;
+  checkOutUtc?: string;
+  source: 'manual';
+  sourceLabel: 'Manual (Bulk)';
+  bulkNote: string;
+  rowNote?: string;
+  combinedNote: string;
+  batchId: string;
+  idempotencyKey: string;
+  actorUserId: string;
+  actorName: string;
+  savedAtUtc: string;
+  attendanceRecordId?: string;
+  supersededAtUtc?: string;
+  supersededByBatchId?: string;
+  supersededByUserId?: string;
+}
+
+export interface BulkAttendanceItemOutcome {
+  employeeId: string;
+  employeeName?: string;
+  workDateLocal: string;
+  action: 'created' | 'replaced' | 'skipped' | 'failed';
+  status?: BulkDayStatus;
+  calculatedStatus?: DailyAttendanceStatus;
+  workedMinutes?: number;
+  lateMinutes?: number;
+  overtimeMinutes?: number;
+  attendanceRecordId?: string;
+  reason?: string;
+}
+
+export interface BulkAttendanceSaveBatchResult {
+  batchId: string;
+  idempotencyKey: string;
+  deduplicated: boolean;
+  created: number;
+  replaced: number;
+  skipped: number;
+  failed: number;
+  items: BulkAttendanceItemOutcome[];
+  failures: Array<{ employeeId: string; employeeName?: string; workDateLocal: string; reason: string }>;
+  savedAtUtc: string;
 }
 
 /**
@@ -311,6 +371,8 @@ export function evaluateDailyAttendance(params: {
   punches: RawPunchEvent[];
   onLeave: boolean;
   fieldActivities?: FieldActivityRequest[];
+  bulkOverride?: BulkAttendanceDayRecord | null;
+  overrideLeave?: boolean;
   nowUtc?: string;
 }): {
   status: DailyAttendanceStatus;
@@ -323,10 +385,40 @@ export function evaluateDailyAttendance(params: {
   lastCheckOutUtc: string | null;
   needsReview: boolean;
 } {
-  const { schedule, punches, onLeave, fieldActivities } = params;
-  const sorted = [...punches].sort((a, b) => a.serverTimeUtc.localeCompare(b.serverTimeUtc));
+  const { schedule, punches, onLeave, fieldActivities, bulkOverride, overrideLeave } = params;
+  const sorted = [...punches].filter((p) => !p.superseded).sort((a, b) => a.serverTimeUtc.localeCompare(b.serverTimeUtc));
 
-  if (onLeave) {
+  if (bulkOverride?.status === 'Off Day') {
+    return {
+      status: 'WeeklyOff',
+      workedMinutes: 0,
+      breakMinutes: 0,
+      overtimeMinutes: 0,
+      lateMinutes: 0,
+      earlyLeaveMinutes: 0,
+      firstCheckInUtc: null,
+      lastCheckOutUtc: null,
+      needsReview: false,
+    };
+  }
+
+  if (bulkOverride?.status === 'Absent') {
+    return {
+      status: 'Absent',
+      workedMinutes: 0,
+      breakMinutes: 0,
+      overtimeMinutes: 0,
+      lateMinutes: 0,
+      earlyLeaveMinutes: 0,
+      firstCheckInUtc: null,
+      lastCheckOutUtc: null,
+      needsReview: false,
+    };
+  }
+
+  const isBulkFullDay = bulkOverride?.status === 'Full Day';
+
+  if (onLeave && !overrideLeave && !isBulkFullDay) {
     return {
       status: 'OnLeave',
       workedMinutes: 0,
@@ -340,7 +432,7 @@ export function evaluateDailyAttendance(params: {
     };
   }
 
-  if (schedule.status === 'Holiday') {
+  if (schedule.status === 'Holiday' && !isBulkFullDay) {
     return {
       status: 'Holiday',
       workedMinutes: 0,
@@ -354,7 +446,7 @@ export function evaluateDailyAttendance(params: {
     };
   }
 
-  if (schedule.status === 'WeeklyOff' || schedule.status === 'RemoteOff') {
+  if ((schedule.status === 'WeeklyOff' || schedule.status === 'RemoteOff') && !isBulkFullDay) {
     if (sorted.length === 0) {
       return {
         status: 'WeeklyOff',
@@ -468,7 +560,12 @@ export function evaluateDailyAttendance(params: {
     }
   }
 
-  const expectedMinutes = schedule.status === 'WeeklyOff' || schedule.status === 'RemoteOff' ? 0 : schedule.expectedMinutes;
+  const expectedMinutes =
+    bulkOverride?.status === 'Full Day'
+      ? schedule.expectedMinutes || (schedule.shift?.requiredMinutes ?? 480)
+      : schedule.status === 'WeeklyOff' || schedule.status === 'RemoteOff'
+        ? 0
+        : schedule.expectedMinutes;
   const overtimeMinutes =
     schedule.shift?.overtimeEnabled !== false && workedMinutes > expectedMinutes
       ? workedMinutes - expectedMinutes
@@ -499,14 +596,17 @@ export function evaluateDailyAttendance(params: {
 export class AttendanceEngineStore {
   readonly rawPunches: RawPunchEvent[] = [];
   private readonly byIdempotency = new Map<string, RawPunchEvent>();
-  private readonly summaries = new Map<string, DailyAttendanceSummary>();
+  readonly summaries = new Map<string, DailyAttendanceSummary>();
   readonly leaves: LeaveRecord[] = [];
   readonly monthLocks = new Map<string, MonthLock>();
   readonly dailyApprovals = new Map<string, DailyApprovalRecord>();
   readonly fieldActivities = new Map<string, FieldActivityRequest>();
   readonly notifications: WorkflowNotification[] = [];
+  readonly bulkDays = new Map<string, BulkAttendanceDayRecord>();
+  readonly bulkHistory: BulkAttendanceDayRecord[] = [];
+  readonly bulkBatches = new Map<string, BulkAttendanceSaveBatchResult>();
 
-  private summaryKey(companyId: string, employeeId: string, workDateLocal: string): string {
+  summaryKey(companyId: string, employeeId: string, workDateLocal: string): string {
     return `${companyId}:${employeeId}:${workDateLocal}`;
   }
 
@@ -535,6 +635,7 @@ export class AttendanceEngineStore {
   }
 
   recordPunch(input: RawPunchInput & {
+    sourceLabel?: string;
     riskFlags?: string[];
     geofenceInside?: boolean;
     distanceMeters?: number | null;
@@ -560,6 +661,7 @@ export class AttendanceEngineStore {
       serverTimeUtc: input.serverTimeUtc || new Date().toISOString(),
       deviceTimeUtc: input.deviceTimeUtc || new Date().toISOString(),
       source: input.source,
+      ...(input.sourceLabel ? { sourceLabel: input.sourceLabel } : {}),
       latitude: input.latitude,
       longitude: input.longitude,
       accuracyMeters: input.accuracyMeters,
@@ -582,20 +684,25 @@ export class AttendanceEngineStore {
   }
 
   getLastPunchForEmployee(companyId: string, employeeId: string): RawPunchEvent | null {
-    return this.rawPunches.find((p) => p.companyId === companyId && p.employeeId === employeeId) ?? null;
+    return this.rawPunches.find((p) => p.companyId === companyId && p.employeeId === employeeId && !p.superseded) ?? null;
   }
 
   hasSeenDevice(companyId: string, employeeId: string, deviceId: string): boolean {
     return this.rawPunches.some((p) => p.companyId === companyId && p.employeeId === employeeId && p.deviceId === deviceId);
   }
 
-  listPunches(companyId: string, employeeId?: string, workDateLocal?: string): RawPunchEvent[] {
+  listPunches(companyId: string, employeeId?: string, workDateLocal?: string, includeSuperseded = false): RawPunchEvent[] {
     return this.rawPunches.filter((p) => {
       if (p.companyId !== companyId) return false;
+      if (!includeSuperseded && p.superseded) return false;
       if (employeeId && p.employeeId !== employeeId) return false;
       if (workDateLocal && p.workDateLocal !== workDateLocal) return false;
       return true;
     });
+  }
+
+  getSummary(companyId: string, employeeId: string, workDateLocal: string): DailyAttendanceSummary | null {
+    return this.summaries.get(this.summaryKey(companyId, employeeId, workDateLocal)) ?? null;
   }
 
   recalculateDaily(params: {
@@ -604,11 +711,12 @@ export class AttendanceEngineStore {
     workDateLocal: string;
     schedule: ResolvedEmployeeSchedule;
     reason: string;
+    overrideLeave?: boolean;
   }): { ok: true; summary: DailyAttendanceSummary } | { ok: false; error: string } {
     if (this.isMonthLocked(params.companyId, params.workDateLocal)) {
       return { ok: false, error: `Month ${params.workDateLocal.slice(0, 7)} is locked for payroll` };
     }
-    const punches = this.listPunches(params.companyId, params.employeeId, params.workDateLocal);
+    const punches = this.listPunches(params.companyId, params.employeeId, params.workDateLocal, false);
     const onLeave = this.leaves.some(
       (l) =>
         l.companyId === params.companyId &&
@@ -622,13 +730,16 @@ export class AttendanceEngineStore {
         fa.employeeId === params.employeeId &&
         fa.workDateLocal === params.workDateLocal,
     );
+    const k = this.summaryKey(params.companyId, params.employeeId, params.workDateLocal);
+    const bulkOverride = this.bulkDays.get(k) ?? null;
     const evalRes = evaluateDailyAttendance({
       schedule: params.schedule,
       punches,
       onLeave,
       fieldActivities: fieldActs,
+      bulkOverride,
+      overrideLeave: params.overrideLeave ?? Boolean(bulkOverride),
     });
-    const k = this.summaryKey(params.companyId, params.employeeId, params.workDateLocal);
     const prev = this.summaries.get(k);
     const version = (prev?.version ?? 0) + 1;
     const nowIso = new Date().toISOString();
@@ -669,7 +780,7 @@ export class AttendanceEngineStore {
   findOpenMissedCheckouts(companyId: string, maxOpenHours = 12, nowMs = Date.now()): RawPunchEvent[] {
     const byEmpDate = new Map<string, RawPunchEvent[]>();
     for (const p of this.rawPunches) {
-      if (p.companyId !== companyId) continue;
+      if (p.companyId !== companyId || p.superseded) continue;
       const k = `${p.employeeId}:${p.workDateLocal}`;
       const list = byEmpDate.get(k) ?? [];
       list.push(p);

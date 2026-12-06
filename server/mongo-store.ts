@@ -15,20 +15,43 @@ import {
   type AuditQueryParams,
   type CheckedZoneSnapshot,
   type Company,
+  type CompanyPermissionMatrix,
+  type CompanyRole,
+  type CompanyShift,
   type DataStore,
+  type DocumentVaultConfigRecord,
   type EmployeeRecord,
   type ExportedCollectionMap,
   type HelloGreeting,
   type RefreshTokenRecord,
   type Role,
   type SchemaMigrationRecord,
+  type ShiftRosterAssignment,
+  type StoredDocumentRecord,
   type SystemSchemaState,
   type SystemUpdateHistoryRecord,
   type ThemePreference,
   type User,
+  type VaultProvider,
   type WizardDraftPayload,
   type WorkSite,
 } from './store.ts';
+import type {
+  AssetActivityRecord,
+  AssetAuditCycle,
+  AssetAuditEntry,
+  AssetCategory,
+  AssetConfig,
+  AssetCustodyRecord,
+  AssetDocumentRecord,
+  AssetRecord,
+  AssetRequestRecord,
+  AssetServiceRecord,
+  AssetStatusHistoryRecord,
+  Contractor,
+  ProjectLocation,
+} from './modules/assets.ts';
+import { createSeedRolesForCompany } from './modules/rbac.ts';
 
 interface StringIdDoc {
   _id: string;
@@ -83,6 +106,25 @@ export class MongoStore implements DataStore {
   private schemaLocks: Collection<StringIdDoc & Record<string, unknown>>;
   private schemaState: Collection<StringIdDoc & Record<string, unknown>>;
   private updateHistory: Collection<StringIdDoc & Record<string, unknown>>;
+  private documentVaultConfigs: Collection<StringIdDoc & Record<string, unknown>>;
+  private storedDocuments: Collection<StringIdDoc & Record<string, unknown>>;
+  private assetConfigs: Collection<StringIdDoc & Record<string, unknown>>;
+  private assetCategories: Collection<StringIdDoc & Record<string, unknown>>;
+  private projectLocations: Collection<StringIdDoc & Record<string, unknown>>;
+  private contractors: Collection<StringIdDoc & Record<string, unknown>>;
+  private assets: Collection<StringIdDoc & Record<string, unknown>>;
+  private assetCustodies: Collection<StringIdDoc & Record<string, unknown>>;
+  private assetStatusHistory: Collection<StringIdDoc & Record<string, unknown>>;
+  private assetServices: Collection<StringIdDoc & Record<string, unknown>>;
+  private assetDocuments: Collection<StringIdDoc & Record<string, unknown>>;
+  private assetAuditCycles: Collection<StringIdDoc & Record<string, unknown>>;
+  private assetAuditEntries: Collection<StringIdDoc & Record<string, unknown>>;
+  private assetActivities: Collection<StringIdDoc & Record<string, unknown>>;
+  private assetRequests: Collection<StringIdDoc & Record<string, unknown>>;
+  private companyRoles = new Map<string, CompanyRole[]>();
+  private companyPermissionMatrices = new Map<string, CompanyPermissionMatrix>();
+  private companyShifts = new Map<string, CompanyShift[]>();
+  private shiftRoster = new Map<string, ShiftRosterAssignment[]>();
 
   private constructor(client: MongoClient, db: Db, dbName: string) {
     this.client = client;
@@ -101,6 +143,21 @@ export class MongoStore implements DataStore {
     this.schemaLocks = db.collection('schema_locks');
     this.schemaState = db.collection('schema_state');
     this.updateHistory = db.collection('update_history');
+    this.documentVaultConfigs = db.collection('document_vault_configs');
+    this.storedDocuments = db.collection('stored_documents');
+    this.assetConfigs = db.collection('asset_configs');
+    this.assetCategories = db.collection('asset_categories');
+    this.projectLocations = db.collection('project_locations');
+    this.contractors = db.collection('contractors');
+    this.assets = db.collection('assets');
+    this.assetCustodies = db.collection('asset_custodies');
+    this.assetStatusHistory = db.collection('asset_status_history');
+    this.assetServices = db.collection('asset_services');
+    this.assetDocuments = db.collection('asset_documents');
+    this.assetAuditCycles = db.collection('asset_audit_cycles');
+    this.assetAuditEntries = db.collection('asset_audit_entries');
+    this.assetActivities = db.collection('asset_activities');
+    this.assetRequests = db.collection('asset_requests');
   }
 
   static async connect(uri: string, dbName: string): Promise<MongoStore> {
@@ -134,6 +191,23 @@ export class MongoStore implements DataStore {
       this.schemaMigrations.createIndex({ version: 1, startedAtUtc: 1 }),
       this.schemaLocks.createIndex({ expiresAtUtc: 1 }),
       this.updateHistory.createIndex({ startedAtUtc: -1 }),
+      this.documentVaultConfigs.createIndex({ companyId: 1, provider: 1 }, { unique: true }),
+      this.storedDocuments.createIndex({ companyId: 1, employeeId: 1 }),
+      this.storedDocuments.createIndex({ companyId: 1, legacyFileId: 1 }),
+      this.assetCategories.createIndex({ companyId: 1, code: 1 }),
+      this.projectLocations.createIndex({ companyId: 1, projectId: 1 }),
+      this.contractors.createIndex({ companyId: 1, name: 1 }),
+      this.assets.createIndex({ companyId: 1, tag: 1 }, { unique: true }),
+      this.assets.createIndex({ qrToken: 1 }, { unique: true, sparse: true }),
+      this.assets.createIndex({ companyId: 1, projectId: 1, status: 1 }),
+      this.assetCustodies.createIndex({ companyId: 1, assetId: 1, active: 1 }),
+      this.assetStatusHistory.createIndex({ companyId: 1, assetId: 1, changedAtUtc: -1 }),
+      this.assetServices.createIndex({ companyId: 1, assetId: 1, serviceDate: -1 }),
+      this.assetDocuments.createIndex({ companyId: 1, assetId: 1 }),
+      this.assetAuditCycles.createIndex({ companyId: 1, status: 1 }),
+      this.assetAuditEntries.createIndex({ companyId: 1, cycleId: 1, assetId: 1 }),
+      this.assetActivities.createIndex({ companyId: 1, assetId: 1, createdAtUtc: -1 }),
+      this.assetRequests.createIndex({ companyId: 1, requesterEmployeeId: 1 }),
     ]);
   }
 
@@ -379,6 +453,8 @@ export class MongoStore implements DataStore {
       ...(emp.joiningDate ? { joiningDate: emp.joiningDate } : {}),
       ...(emp.shiftId ? { shiftId: emp.shiftId } : {}),
       ...(emp.geofenceZoneId ? { geofenceZoneId: emp.geofenceZoneId } : {}),
+      ...(emp.employeeType ? { employeeType: emp.employeeType } : {}),
+      ...(emp.contractorId ? { contractorId: emp.contractorId } : {}),
       nationalIdEncrypted: emp.nationalIdEncrypted,
       nationalIdHash: emp.nationalIdHash,
       nationalIdMasked: emp.nationalIdMasked,
@@ -418,6 +494,8 @@ export class MongoStore implements DataStore {
     if (patch.workSiteId !== undefined) updates.workSiteId = patch.workSiteId;
     if (patch.role !== undefined) updates.role = patch.role;
     if (patch.assignedProjectIds !== undefined) updates.assignedProjectIds = patch.assignedProjectIds;
+    if (patch.employeeType !== undefined) updates.employeeType = patch.employeeType;
+    if (patch.contractorId !== undefined) updates.contractorId = patch.contractorId;
     if (Object.keys(updates).length > 0) {
       await this.employees.updateOne({ _id: id, companyId: cid }, { $set: updates });
     }
@@ -684,19 +762,59 @@ export class MongoStore implements DataStore {
   }
 
   async countCollections(): Promise<Record<string, number>> {
-    const [companies, users, refresh_tokens, worksites, employees, attendance, audit_logs, hello_greetings, schema_migrations, update_history] =
-      await Promise.all([
-        this.companies.countDocuments({}),
-        this.users.countDocuments({}),
-        this.refreshTokens.countDocuments({}),
-        this.worksites.countDocuments({}),
-        this.employees.countDocuments({}),
-        this.attendance.countDocuments({}),
-        this.auditLogs.countDocuments({}),
-        this.helloGreetings.countDocuments({}),
-        this.schemaMigrations.countDocuments({}),
-        this.updateHistory.countDocuments({}),
-      ]);
+    const [
+      companies,
+      users,
+      refresh_tokens,
+      worksites,
+      employees,
+      attendance,
+      audit_logs,
+      hello_greetings,
+      schema_migrations,
+      update_history,
+      document_vault_configs,
+      stored_documents,
+      asset_configs,
+      asset_categories,
+      project_locations,
+      contractors,
+      assets,
+      asset_custodies,
+      asset_status_history,
+      asset_services,
+      asset_documents,
+      asset_audit_cycles,
+      asset_audit_entries,
+      asset_activities,
+      asset_requests,
+    ] = await Promise.all([
+      this.companies.countDocuments({}),
+      this.users.countDocuments({}),
+      this.refreshTokens.countDocuments({}),
+      this.worksites.countDocuments({}),
+      this.employees.countDocuments({}),
+      this.attendance.countDocuments({}),
+      this.auditLogs.countDocuments({}),
+      this.helloGreetings.countDocuments({}),
+      this.schemaMigrations.countDocuments({}),
+      this.updateHistory.countDocuments({}),
+      this.documentVaultConfigs.countDocuments({}),
+      this.storedDocuments.countDocuments({}),
+      this.assetConfigs.countDocuments({}),
+      this.assetCategories.countDocuments({}),
+      this.projectLocations.countDocuments({}),
+      this.contractors.countDocuments({}),
+      this.assets.countDocuments({}),
+      this.assetCustodies.countDocuments({}),
+      this.assetStatusHistory.countDocuments({}),
+      this.assetServices.countDocuments({}),
+      this.assetDocuments.countDocuments({}),
+      this.assetAuditCycles.countDocuments({}),
+      this.assetAuditEntries.countDocuments({}),
+      this.assetActivities.countDocuments({}),
+      this.assetRequests.countDocuments({}),
+    ]);
     return {
       companies,
       users,
@@ -708,6 +826,21 @@ export class MongoStore implements DataStore {
       hello_greetings,
       schema_migrations,
       update_history,
+      document_vault_configs,
+      stored_documents,
+      asset_configs,
+      asset_categories,
+      project_locations,
+      contractors,
+      assets,
+      asset_custodies,
+      asset_status_history,
+      asset_services,
+      asset_documents,
+      asset_audit_cycles,
+      asset_audit_entries,
+      asset_activities,
+      asset_requests,
     };
   }
 
@@ -738,6 +871,21 @@ export class MongoStore implements DataStore {
             return st ? [{ ...st }] : [];
           })(),
       update_history: companyIdFilter ? [] : (await this.listSystemUpdateHistory()).map((h) => ({ ...h })),
+      document_vault_configs: mapDocs(await this.documentVaultConfigs.find(cidFilter).toArray()),
+      stored_documents: mapDocs(await this.storedDocuments.find(cidFilter).toArray()),
+      asset_configs: mapDocs(await this.assetConfigs.find(cidFilter).toArray()),
+      asset_categories: mapDocs(await this.assetCategories.find(cidFilter).toArray()),
+      project_locations: mapDocs(await this.projectLocations.find(cidFilter).toArray()),
+      contractors: mapDocs(await this.contractors.find(cidFilter).toArray()),
+      assets: mapDocs(await this.assets.find(cidFilter).toArray()),
+      asset_custodies: mapDocs(await this.assetCustodies.find(cidFilter).toArray()),
+      asset_status_history: mapDocs(await this.assetStatusHistory.find(cidFilter).toArray()),
+      asset_services: mapDocs(await this.assetServices.find(cidFilter).toArray()),
+      asset_documents: mapDocs(await this.assetDocuments.find(cidFilter).toArray()),
+      asset_audit_cycles: mapDocs(await this.assetAuditCycles.find(cidFilter).toArray()),
+      asset_audit_entries: mapDocs(await this.assetAuditEntries.find(cidFilter).toArray()),
+      asset_activities: mapDocs(await this.assetActivities.find(cidFilter).toArray()),
+      asset_requests: mapDocs(await this.assetRequests.find(cidFilter).toArray()),
       ...(Object.keys(compFilter).length ? {} : {}),
     };
   }
@@ -754,7 +902,26 @@ export class MongoStore implements DataStore {
         this.attendance.deleteMany({}),
         this.auditLogs.deleteMany({}),
         this.helloGreetings.deleteMany({}),
+        this.documentVaultConfigs.deleteMany({}),
+        this.storedDocuments.deleteMany({}),
+        this.assetConfigs.deleteMany({}),
+        this.assetCategories.deleteMany({}),
+        this.projectLocations.deleteMany({}),
+        this.contractors.deleteMany({}),
+        this.assets.deleteMany({}),
+        this.assetCustodies.deleteMany({}),
+        this.assetStatusHistory.deleteMany({}),
+        this.assetServices.deleteMany({}),
+        this.assetDocuments.deleteMany({}),
+        this.assetAuditCycles.deleteMany({}),
+        this.assetAuditEntries.deleteMany({}),
+        this.assetActivities.deleteMany({}),
+        this.assetRequests.deleteMany({}),
       ]);
+      this.companyRoles.clear();
+      this.companyPermissionMatrices.clear();
+      this.companyShifts.clear();
+      this.shiftRoster.clear();
       return;
     }
     await Promise.all([
@@ -766,7 +933,202 @@ export class MongoStore implements DataStore {
       this.attendance.deleteMany({ companyId: cid }),
       this.auditLogs.deleteMany({ companyId: cid }),
       this.helloGreetings.deleteMany({ companyId: cid }),
+      this.documentVaultConfigs.deleteMany({ companyId: cid }),
+      this.storedDocuments.deleteMany({ companyId: cid }),
+      this.assetConfigs.deleteMany({ companyId: cid }),
+      this.assetCategories.deleteMany({ companyId: cid }),
+      this.projectLocations.deleteMany({ companyId: cid }),
+      this.contractors.deleteMany({ companyId: cid }),
+      this.assets.deleteMany({ companyId: cid }),
+      this.assetCustodies.deleteMany({ companyId: cid }),
+      this.assetStatusHistory.deleteMany({ companyId: cid }),
+      this.assetServices.deleteMany({ companyId: cid }),
+      this.assetDocuments.deleteMany({ companyId: cid }),
+      this.assetAuditCycles.deleteMany({ companyId: cid }),
+      this.assetAuditEntries.deleteMany({ companyId: cid }),
+      this.assetActivities.deleteMany({ companyId: cid }),
+      this.assetRequests.deleteMany({ companyId: cid }),
     ]);
+    this.companyRoles.delete(cid);
+    this.companyPermissionMatrices.delete(cid);
+    this.companyShifts.delete(cid);
+    this.shiftRoster.delete(cid);
+  }
+
+  async listCompanyRoles(companyId: string): Promise<CompanyRole[]> {
+    const cid = assertCompanyId(companyId);
+    let list = this.companyRoles.get(cid);
+    if (!list) {
+      list = createSeedRolesForCompany(cid);
+      this.companyRoles.set(cid, list);
+    }
+    return list;
+  }
+  async getCompanyRoleById(companyId: string, roleId: string): Promise<CompanyRole | null> {
+    const roles = await this.listCompanyRoles(companyId);
+    return roles.find((r) => r.id === roleId) || null;
+  }
+  async createCompanyRole(role: CompanyRole): Promise<void> {
+    const roles = await this.listCompanyRoles(role.companyId);
+    roles.push(role);
+  }
+  async updateCompanyRole(role: CompanyRole): Promise<void> {
+    const roles = await this.listCompanyRoles(role.companyId);
+    const idx = roles.findIndex((r) => r.id === role.id);
+    if (idx >= 0) roles[idx] = role;
+    else roles.push(role);
+  }
+  async deleteCompanyRole(companyId: string, roleId: string): Promise<boolean> {
+    const roles = await this.listCompanyRoles(companyId);
+    const idx = roles.findIndex((r) => r.id === roleId);
+    if (idx >= 0) {
+      roles.splice(idx, 1);
+      return true;
+    }
+    return false;
+  }
+  async getCompanyPermissionMatrix(companyId: string): Promise<CompanyPermissionMatrix | null> {
+    const cid = assertCompanyId(companyId);
+    return this.companyPermissionMatrices.get(cid) || null;
+  }
+  async saveCompanyPermissionMatrix(matrix: CompanyPermissionMatrix): Promise<void> {
+    this.companyPermissionMatrices.set(assertCompanyId(matrix.companyId), matrix);
+  }
+
+  async listCompanyShifts(companyId: string): Promise<CompanyShift[]> {
+    const cid = assertCompanyId(companyId);
+    let list = this.companyShifts.get(cid);
+    if (!list) {
+      list = [
+        {
+          id: `shift-${cid}-default`,
+          companyId: cid,
+          code: 'DAY',
+          nameEn: 'General Day Shift',
+          nameAr: 'وردية العمل النهارية العامة',
+          type: 'day',
+          startLocal: '08:30',
+          endLocal: '17:00',
+          crossMidnight: false,
+          graceMinutes: 10,
+          overtimeAllowed: true,
+          effectiveFrom: '2025-01-01',
+          active: true,
+          createdAtUtc: new Date().toISOString(),
+        },
+      ];
+      this.companyShifts.set(cid, list);
+    }
+    return list;
+  }
+  async getCompanyShiftById(companyId: string, shiftId: string): Promise<CompanyShift | null> {
+    const shifts = await this.listCompanyShifts(companyId);
+    return shifts.find((s) => s.id === shiftId) || null;
+  }
+  async createCompanyShift(shift: CompanyShift): Promise<void> {
+    const shifts = await this.listCompanyShifts(shift.companyId);
+    shifts.push(shift);
+  }
+  async updateCompanyShift(shift: CompanyShift): Promise<void> {
+    const shifts = await this.listCompanyShifts(shift.companyId);
+    const idx = shifts.findIndex((s) => s.id === shift.id);
+    if (idx >= 0) shifts[idx] = shift;
+    else shifts.push(shift);
+  }
+  async deleteCompanyShift(companyId: string, shiftId: string): Promise<boolean> {
+    const shifts = await this.listCompanyShifts(companyId);
+    const idx = shifts.findIndex((s) => s.id === shiftId);
+    if (idx >= 0) {
+      shifts.splice(idx, 1);
+      return true;
+    }
+    return false;
+  }
+
+  async listShiftRoster(companyId: string, monthStr?: string): Promise<ShiftRosterAssignment[]> {
+    const cid = assertCompanyId(companyId);
+    let list = this.shiftRoster.get(cid);
+    if (!list) {
+      list = [];
+      this.shiftRoster.set(cid, list);
+    }
+    if (monthStr) {
+      return list.filter((r) => r.workDateLocal.startsWith(monthStr));
+    }
+    return list;
+  }
+  async upsertShiftRoster(assignment: ShiftRosterAssignment): Promise<void> {
+    const list = await this.listShiftRoster(assignment.companyId);
+    const idx = list.findIndex((r) => r.employeeId === assignment.employeeId && r.workDateLocal === assignment.workDateLocal);
+    if (idx >= 0) {
+      list[idx] = assignment;
+    } else {
+      list.push(assignment);
+    }
+  }
+
+  async listDocumentVaultConfigs(companyId: string): Promise<DocumentVaultConfigRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const docs = await this.documentVaultConfigs.find({ companyId: cid }).toArray();
+    return docs.map((d) => ({ ...d, id: String(d.id || d._id) } as unknown as DocumentVaultConfigRecord));
+  }
+
+  async getDocumentVaultConfig(companyId: string, provider: VaultProvider): Promise<DocumentVaultConfigRecord | null> {
+    const cid = assertCompanyId(companyId);
+    const doc = await this.documentVaultConfigs.findOne({ companyId: cid, provider });
+    return doc ? ({ ...doc, id: String(doc.id || doc._id) } as unknown as DocumentVaultConfigRecord) : null;
+  }
+
+  async upsertDocumentVaultConfig(record: DocumentVaultConfigRecord): Promise<void> {
+    const cid = assertCompanyId(record.companyId);
+    await this.documentVaultConfigs.replaceOne(
+      { companyId: cid, provider: record.provider },
+      { ...record, _id: record.id },
+      { upsert: true },
+    );
+  }
+
+  async deleteDocumentVaultConfig(companyId: string, provider: VaultProvider): Promise<boolean> {
+    const cid = assertCompanyId(companyId);
+    const res = await this.documentVaultConfigs.deleteOne({ companyId: cid, provider });
+    return res.deletedCount > 0;
+  }
+
+  async listStoredDocuments(
+    companyId: string,
+    filter?: { employeeId?: string; docType?: string },
+  ): Promise<StoredDocumentRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const q: Record<string, unknown> = { companyId: cid };
+    if (filter?.employeeId) q.employeeId = filter.employeeId;
+    if (filter?.docType) q.docType = filter.docType;
+    const docs = await this.storedDocuments.find(q).toArray();
+    return docs.map((d) => ({ ...d, id: String(d.id || d._id) } as unknown as StoredDocumentRecord));
+  }
+
+  async getStoredDocumentById(companyId: string, docId: string): Promise<StoredDocumentRecord | null> {
+    const cid = assertCompanyId(companyId);
+    const doc = await this.storedDocuments.findOne({ companyId: cid, _id: docId });
+    return doc ? ({ ...doc, id: String(doc.id || doc._id) } as unknown as StoredDocumentRecord) : null;
+  }
+
+  async getStoredDocumentByLegacyFileId(companyId: string, legacyFileId: string): Promise<StoredDocumentRecord | null> {
+    const cid = assertCompanyId(companyId);
+    const doc = await this.storedDocuments.findOne({
+      companyId: cid,
+      $or: [{ legacyFileId }, { _id: legacyFileId }],
+    });
+    return doc ? ({ ...doc, id: String(doc.id || doc._id) } as unknown as StoredDocumentRecord) : null;
+  }
+
+  async createStoredDocument(doc: StoredDocumentRecord): Promise<void> {
+    const cid = assertCompanyId(doc.companyId);
+    await this.storedDocuments.replaceOne({ _id: doc.id, companyId: cid }, { ...doc, _id: doc.id }, { upsert: true });
+  }
+
+  async updateStoredDocument(doc: StoredDocumentRecord): Promise<void> {
+    const cid = assertCompanyId(doc.companyId);
+    await this.storedDocuments.replaceOne({ _id: doc.id, companyId: cid }, { ...doc, _id: doc.id }, { upsert: true });
   }
 
   async importCollectionRecords(
@@ -789,6 +1151,21 @@ export class MongoStore implements DataStore {
       schema_migrations: this.schemaMigrations,
       schema_state: this.schemaState,
       update_history: this.updateHistory,
+      document_vault_configs: this.documentVaultConfigs,
+      stored_documents: this.storedDocuments,
+      asset_configs: this.assetConfigs,
+      asset_categories: this.assetCategories,
+      project_locations: this.projectLocations,
+      contractors: this.contractors,
+      assets: this.assets,
+      asset_custodies: this.assetCustodies,
+      asset_status_history: this.assetStatusHistory,
+      asset_services: this.assetServices,
+      asset_documents: this.assetDocuments,
+      asset_audit_cycles: this.assetAuditCycles,
+      asset_audit_entries: this.assetAuditEntries,
+      asset_activities: this.assetActivities,
+      asset_requests: this.assetRequests,
     };
     const col = targetMap[collectionName];
     if (!col) return 0;
@@ -807,13 +1184,229 @@ export class MongoStore implements DataStore {
         count++;
         continue;
       }
-      const id = String(r.id || r._id || uuidv7());
+      const id = String(r.id || r._id || (collectionName === 'asset_configs' ? r.companyId : '') || uuidv7());
       const doc: StringIdDoc & Record<string, unknown> = { ...r, _id: id };
       await col.replaceOne({ _id: id }, doc, { upsert: true });
       count++;
     }
     return count;
   }
+
+  async getAssetConfig(companyId: string): Promise<AssetConfig | null> {
+    const cid = assertCompanyId(companyId);
+    const doc = await this.assetConfigs.findOne({ companyId: cid });
+    return doc ? (stripMongoId(doc) as unknown as AssetConfig) : null;
+  }
+
+  async saveAssetConfig(config: AssetConfig): Promise<void> {
+    const cid = assertCompanyId(config.companyId);
+    await this.assetConfigs.replaceOne({ companyId: cid }, { ...config, _id: cid }, { upsert: true });
+  }
+
+  async listAssetCategories(companyId: string): Promise<AssetCategory[]> {
+    const cid = assertCompanyId(companyId);
+    const docs = await this.assetCategories.find({ companyId: cid }).toArray();
+    return docs.map((d) => stripMongoId(d) as unknown as AssetCategory);
+  }
+
+  async upsertAssetCategory(cat: AssetCategory): Promise<void> {
+    const cid = assertCompanyId(cat.companyId);
+    await this.assetCategories.replaceOne({ _id: cat.id, companyId: cid }, { ...cat, _id: cat.id }, { upsert: true });
+  }
+
+  async deleteAssetCategory(companyId: string, categoryId: string): Promise<boolean> {
+    const cid = assertCompanyId(companyId);
+    const res = await this.assetCategories.deleteOne({ _id: categoryId, companyId: cid });
+    return res.deletedCount > 0;
+  }
+
+  async listProjectLocations(companyId: string, projectId?: string): Promise<ProjectLocation[]> {
+    const cid = assertCompanyId(companyId);
+    const filter: Record<string, unknown> = { companyId: cid };
+    if (projectId) filter.projectId = projectId;
+    const docs = await this.projectLocations.find(filter).toArray();
+    return docs.map((d) => stripMongoId(d) as unknown as ProjectLocation);
+  }
+
+  async upsertProjectLocation(loc: ProjectLocation): Promise<void> {
+    const cid = assertCompanyId(loc.companyId);
+    await this.projectLocations.replaceOne({ _id: loc.id, companyId: cid }, { ...loc, _id: loc.id }, { upsert: true });
+  }
+
+  async deleteProjectLocation(companyId: string, locationId: string): Promise<boolean> {
+    const cid = assertCompanyId(companyId);
+    const res = await this.projectLocations.deleteOne({ _id: locationId, companyId: cid });
+    return res.deletedCount > 0;
+  }
+
+  async listContractors(companyId: string): Promise<Contractor[]> {
+    const cid = assertCompanyId(companyId);
+    const docs = await this.contractors.find({ companyId: cid }).toArray();
+    return docs.map((d) => stripMongoId(d) as unknown as Contractor);
+  }
+
+  async upsertContractor(contractor: Contractor): Promise<void> {
+    const cid = assertCompanyId(contractor.companyId);
+    await this.contractors.replaceOne({ _id: contractor.id, companyId: cid }, { ...contractor, _id: contractor.id }, { upsert: true });
+  }
+
+  async deleteContractor(companyId: string, contractorId: string): Promise<boolean> {
+    const cid = assertCompanyId(companyId);
+    const res = await this.contractors.deleteOne({ _id: contractorId, companyId: cid });
+    return res.deletedCount > 0;
+  }
+
+  async listAssets(companyId: string): Promise<AssetRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const docs = await this.assets.find({ companyId: cid }).toArray();
+    return docs.map((d) => stripMongoId(d) as unknown as AssetRecord);
+  }
+
+  async getAssetById(companyId: string, assetId: string): Promise<AssetRecord | null> {
+    const cid = assertCompanyId(companyId);
+    const doc = await this.assets.findOne({ _id: assetId, companyId: cid });
+    return doc ? (stripMongoId(doc) as unknown as AssetRecord) : null;
+  }
+
+  async findAssetByQrToken(qrToken: string): Promise<AssetRecord | null> {
+    const tok = String(qrToken || '').trim();
+    if (!tok) return null;
+    const doc = await this.assets.findOne({ qrToken: tok });
+    return doc ? (stripMongoId(doc) as unknown as AssetRecord) : null;
+  }
+
+  async upsertAsset(asset: AssetRecord): Promise<void> {
+    const cid = assertCompanyId(asset.companyId);
+    await this.assets.replaceOne({ _id: asset.id, companyId: cid }, { ...asset, _id: asset.id }, { upsert: true });
+  }
+
+  async deleteAsset(companyId: string, assetId: string): Promise<boolean> {
+    const cid = assertCompanyId(companyId);
+    const res = await this.assets.deleteOne({ _id: assetId, companyId: cid });
+    return res.deletedCount > 0;
+  }
+
+  async listAssetCustodies(companyId: string, assetId?: string): Promise<AssetCustodyRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const filter: Record<string, unknown> = { companyId: cid };
+    if (assetId) filter.assetId = assetId;
+    const docs = await this.assetCustodies.find(filter).toArray();
+    return docs.map((d) => stripMongoId(d) as unknown as AssetCustodyRecord);
+  }
+
+  async upsertAssetCustody(custody: AssetCustodyRecord): Promise<void> {
+    const cid = assertCompanyId(custody.companyId);
+    await this.assetCustodies.replaceOne({ _id: custody.id, companyId: cid }, { ...custody, _id: custody.id }, { upsert: true });
+  }
+
+  async listAssetStatusHistory(companyId: string, assetId?: string): Promise<AssetStatusHistoryRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const filter: Record<string, unknown> = { companyId: cid };
+    if (assetId) filter.assetId = assetId;
+    const docs = await this.assetStatusHistory.find(filter).sort({ changedAtUtc: -1 }).toArray();
+    return docs.map((d) => stripMongoId(d) as unknown as AssetStatusHistoryRecord);
+  }
+
+  async appendAssetStatusHistory(rec: AssetStatusHistoryRecord): Promise<void> {
+    const cid = assertCompanyId(rec.companyId);
+    await this.assetStatusHistory.replaceOne({ _id: rec.id, companyId: cid }, { ...rec, _id: rec.id }, { upsert: true });
+  }
+
+  async listAssetServices(companyId: string, assetId?: string): Promise<AssetServiceRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const filter: Record<string, unknown> = { companyId: cid };
+    if (assetId) filter.assetId = assetId;
+    const docs = await this.assetServices.find(filter).sort({ serviceDate: -1 }).toArray();
+    return docs.map((d) => stripMongoId(d) as unknown as AssetServiceRecord);
+  }
+
+  async upsertAssetService(svc: AssetServiceRecord): Promise<void> {
+    const cid = assertCompanyId(svc.companyId);
+    await this.assetServices.replaceOne({ _id: svc.id, companyId: cid }, { ...svc, _id: svc.id }, { upsert: true });
+  }
+
+  async deleteAssetService(companyId: string, serviceId: string): Promise<boolean> {
+    const cid = assertCompanyId(companyId);
+    const res = await this.assetServices.deleteOne({ _id: serviceId, companyId: cid });
+    return res.deletedCount > 0;
+  }
+
+  async listAssetDocuments(companyId: string, assetId?: string): Promise<AssetDocumentRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const filter: Record<string, unknown> = { companyId: cid };
+    if (assetId) filter.assetId = assetId;
+    const docs = await this.assetDocuments.find(filter).sort({ uploadedAtUtc: -1 }).toArray();
+    return docs.map((d) => stripMongoId(d) as unknown as AssetDocumentRecord);
+  }
+
+  async upsertAssetDocument(doc: AssetDocumentRecord): Promise<void> {
+    const cid = assertCompanyId(doc.companyId);
+    await this.assetDocuments.replaceOne({ _id: doc.id, companyId: cid }, { ...doc, _id: doc.id }, { upsert: true });
+  }
+
+  async deleteAssetDocument(companyId: string, docId: string): Promise<boolean> {
+    const cid = assertCompanyId(companyId);
+    const res = await this.assetDocuments.deleteOne({ _id: docId, companyId: cid });
+    return res.deletedCount > 0;
+  }
+
+  async listAssetAuditCycles(companyId: string): Promise<AssetAuditCycle[]> {
+    const cid = assertCompanyId(companyId);
+    const docs = await this.assetAuditCycles.find({ companyId: cid }).sort({ createdAtUtc: -1 }).toArray();
+    return docs.map((d) => stripMongoId(d) as unknown as AssetAuditCycle);
+  }
+
+  async upsertAssetAuditCycle(cycle: AssetAuditCycle): Promise<void> {
+    const cid = assertCompanyId(cycle.companyId);
+    await this.assetAuditCycles.replaceOne({ _id: cycle.id, companyId: cid }, { ...cycle, _id: cycle.id }, { upsert: true });
+  }
+
+  async listAssetAuditEntries(companyId: string, cycleId?: string): Promise<AssetAuditEntry[]> {
+    const cid = assertCompanyId(companyId);
+    const filter: Record<string, unknown> = { companyId: cid };
+    if (cycleId) filter.cycleId = cycleId;
+    const docs = await this.assetAuditEntries.find(filter).toArray();
+    return docs.map((d) => stripMongoId(d) as unknown as AssetAuditEntry);
+  }
+
+  async upsertAssetAuditEntry(entry: AssetAuditEntry): Promise<void> {
+    const cid = assertCompanyId(entry.companyId);
+    await this.assetAuditEntries.replaceOne({ _id: entry.id, companyId: cid }, { ...entry, _id: entry.id }, { upsert: true });
+  }
+
+  async listAssetActivities(companyId: string, assetId?: string): Promise<AssetActivityRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const filter: Record<string, unknown> = { companyId: cid };
+    if (assetId) filter.assetId = assetId;
+    const docs = await this.assetActivities.find(filter).sort({ createdAtUtc: -1 }).toArray();
+    return docs.map((d) => stripMongoId(d) as unknown as AssetActivityRecord);
+  }
+
+  async appendAssetActivity(act: AssetActivityRecord): Promise<void> {
+    const cid = assertCompanyId(act.companyId);
+    await this.assetActivities.replaceOne({ _id: act.id, companyId: cid }, { ...act, _id: act.id }, { upsert: true });
+  }
+
+  async listAssetRequests(companyId: string): Promise<AssetRequestRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const docs = await this.assetRequests.find({ companyId: cid }).sort({ createdAtUtc: -1 }).toArray();
+    return docs.map((d) => stripMongoId(d) as unknown as AssetRequestRecord);
+  }
+
+  async upsertAssetRequest(req: AssetRequestRecord): Promise<void> {
+    const cid = assertCompanyId(req.companyId);
+    await this.assetRequests.replaceOne({ _id: req.id, companyId: cid }, { ...req, _id: req.id }, { upsert: true });
+  }
+}
+
+function stripMongoId(d: Record<string, unknown>): Record<string, unknown> {
+  const copy = { ...d };
+  const rawId = copy._id;
+  delete copy._id;
+  if (copy.id === undefined && rawId !== undefined) {
+    copy.id = String(rawId);
+  }
+  return copy;
 }
 
 function toUser(d: Record<string, unknown>): User {
@@ -867,6 +1460,7 @@ function companyToDoc(c: Company): StringIdDoc & Record<string, unknown> {
     ...(c.photoSettings ? { photoSettings: c.photoSettings } : {}),
     ...(c.attendanceWorkflow ? { attendanceWorkflow: c.attendanceWorkflow } : {}),
     ...(c.featureFlags ? { featureFlags: c.featureFlags } : {}),
+    allowFutureBulkAttendance: Boolean(c.allowFutureBulkAttendance),
     createdAtUtc: new Date(c.createdAtUtc),
     updatedAtUtc: new Date(c.updatedAtUtc),
   };
@@ -958,6 +1552,7 @@ function toCompany(d: Record<string, unknown>): Company {
     featureFlags: defaultFeatureFlagsMap(
       d.featureFlags && typeof d.featureFlags === 'object' ? (d.featureFlags as Record<string, boolean>) : undefined,
     ),
+    allowFutureBulkAttendance: Boolean(d.allowFutureBulkAttendance),
     createdAtUtc: toIso(d.createdAtUtc),
     updatedAtUtc: toIso(d.updatedAtUtc),
   };
@@ -1063,6 +1658,8 @@ function toEmployee(d: Record<string, unknown>): EmployeeRecord {
     ...(d.joiningDate ? { joiningDate: String(d.joiningDate) } : {}),
     ...(d.shiftId ? { shiftId: String(d.shiftId) } : {}),
     ...(d.geofenceZoneId ? { geofenceZoneId: String(d.geofenceZoneId) } : {}),
+    ...(d.employeeType === 'Contractor' ? { employeeType: 'Contractor' } : d.employeeType === 'TDC' ? { employeeType: 'TDC' } : {}),
+    ...(d.contractorId ? { contractorId: String(d.contractorId) } : {}),
     nationalIdEncrypted: String(d.nationalIdEncrypted),
     nationalIdHash: String(d.nationalIdHash),
     nationalIdMasked: String(d.nationalIdMasked),
@@ -1098,6 +1695,17 @@ function attendanceToDoc(cid: string, r: AttendanceRecord): StringIdDoc & Record
     remoteNote: r.remoteNote,
     workedMinutes: r.workedMinutes,
     ...(r.source ? { source: r.source } : {}),
+    ...(r.sourceLabel ? { sourceLabel: r.sourceLabel } : {}),
+    ...(r.workDateLocal ? { workDateLocal: r.workDateLocal } : {}),
+    ...(r.bulkStatus ? { bulkStatus: r.bulkStatus } : {}),
+    ...(r.bulkBatchId ? { bulkBatchId: r.bulkBatchId } : {}),
+    ...(r.bulkActorUserId ? { bulkActorUserId: r.bulkActorUserId } : {}),
+    ...(r.bulkActorName ? { bulkActorName: r.bulkActorName } : {}),
+    ...(r.bulkSavedAtUtc ? { bulkSavedAtUtc: new Date(r.bulkSavedAtUtc) } : {}),
+    ...(r.idempotencyKey ? { idempotencyKey: r.idempotencyKey } : {}),
+    ...(r.supersededAtUtc ? { supersededAtUtc: new Date(r.supersededAtUtc) } : {}),
+    ...(r.supersededById ? { supersededById: r.supersededById } : {}),
+    ...(r.supersededByUserId ? { supersededByUserId: r.supersededByUserId } : {}),
     ...(r.fieldActivityId ? { fieldActivityId: r.fieldActivityId } : {}),
     ...(r.fieldActivityCategory ? { fieldActivityCategory: r.fieldActivityCategory } : {}),
     ...(r.fieldActivityStatus ? { fieldActivityStatus: r.fieldActivityStatus } : {}),
@@ -1129,6 +1737,17 @@ function toAttendance(d: Record<string, unknown>): AttendanceRecord {
     remoteNote: String(d.remoteNote ?? ''),
     workedMinutes: Number(d.workedMinutes) || 0,
     ...(d.source ? { source: String(d.source) as AttendanceRecord['source'] } : {}),
+    ...(d.sourceLabel ? { sourceLabel: String(d.sourceLabel) } : {}),
+    ...(d.workDateLocal ? { workDateLocal: String(d.workDateLocal) } : {}),
+    ...(d.bulkStatus ? { bulkStatus: String(d.bulkStatus) as AttendanceRecord['bulkStatus'] } : {}),
+    ...(d.bulkBatchId ? { bulkBatchId: String(d.bulkBatchId) } : {}),
+    ...(d.bulkActorUserId ? { bulkActorUserId: String(d.bulkActorUserId) } : {}),
+    ...(d.bulkActorName ? { bulkActorName: String(d.bulkActorName) } : {}),
+    ...(d.bulkSavedAtUtc ? { bulkSavedAtUtc: toIso(d.bulkSavedAtUtc) } : {}),
+    ...(d.idempotencyKey ? { idempotencyKey: String(d.idempotencyKey) } : {}),
+    ...(d.supersededAtUtc ? { supersededAtUtc: toIso(d.supersededAtUtc) } : {}),
+    ...(d.supersededById ? { supersededById: String(d.supersededById) } : {}),
+    ...(d.supersededByUserId ? { supersededByUserId: String(d.supersededByUserId) } : {}),
     ...(d.fieldActivityId ? { fieldActivityId: String(d.fieldActivityId) } : {}),
     ...(d.fieldActivityCategory
       ? { fieldActivityCategory: String(d.fieldActivityCategory) as AttendanceRecord['fieldActivityCategory'] }

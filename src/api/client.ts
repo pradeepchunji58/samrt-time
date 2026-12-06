@@ -22,6 +22,7 @@ import type {
   LiveDashboardSnapshotDTO,
   MapProviderConfig,
   MenuEntry,
+  MenuGroupDTO,
   MobileProfileReviewItemDTO,
   ModuleDescriptor,
   NationalIdType,
@@ -60,6 +61,14 @@ import type {
   SystemUpdateHistoryDTO,
   SystemVersionStatusDTO,
   UploadedReleaseResponseDTO,
+  BulkCalendarDayMetaDTO,
+  BulkAttendanceGridResponse,
+  BulkAttendanceSaveEntryInput,
+  BulkAttendanceSaveBatchResult,
+  DocumentVaultOverviewDTO,
+  VaultMigrationJobDTO,
+  VaultProvider,
+  VaultProviderSummaryDTO,
 } from '../types/api';
 
 let csrfToken: string | null = null;
@@ -257,7 +266,22 @@ export const api = {
     await request<void>('/auth/logout', { method: 'POST' }).catch(() => undefined);
     clearAuthMemory();
   },
-  me: () => request<{ user: Principal; menu: MenuEntry[] }>('/auth/me'),
+  me: () =>
+    request<{
+      user: Principal;
+      featureFlags?: Record<string, boolean>;
+      hideSoonBadges?: boolean;
+      menu: MenuEntry[];
+      menuGroups?: MenuGroupDTO[];
+      legacyRedirects?: Record<string, string>;
+    }>('/auth/me'),
+  authorizeMenuPath: (path: string) =>
+    request<{
+      allowed: boolean;
+      canonicalPath: string;
+      redirectedFrom?: string;
+      entry?: MenuEntry;
+    }>(`/menu/authorize?path=${encodeURIComponent(path)}`),
   updatePreferences: (themePreference: ThemeMode) =>
     request<{ themePreference: ThemeMode }>('/auth/preferences', {
       method: 'PUT',
@@ -340,6 +364,8 @@ export const api = {
       onboardingConfig?: OnboardingConfig;
       photoSettings?: PhotoSettings;
       attendanceWorkflow?: AttendanceWorkflowConfig;
+      allowFutureBulkAttendance?: boolean;
+      hideSoonBadges?: boolean;
       reason?: string;
     },
   ) => request<Company>(`/companies/${companyId}/settings`, { method: 'PATCH', body: JSON.stringify(body) }),
@@ -883,6 +909,42 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ maxOpenHours }),
     }),
+  bulkAttendanceCalendarMeta: (yearMonth: string, workSiteId?: string) => {
+    const qs = new URLSearchParams({ yearMonth });
+    if (workSiteId) qs.set('workSiteId', workSiteId);
+    return request<{ yearMonth: string; todayLocal: string; days: BulkCalendarDayMetaDTO[] }>(
+      `/attendance/bulk/calendar-meta?${qs.toString()}`,
+    );
+  },
+  bulkAttendanceGrid: (params: {
+    dates: string[];
+    department?: string;
+    workSiteId?: string;
+    q?: string;
+    recordFilter?: 'unmarked' | 'marked';
+    page?: number;
+    pageSize?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    qs.set('dates', params.dates.join(','));
+    if (params.department) qs.set('department', params.department);
+    if (params.workSiteId) qs.set('workSiteId', params.workSiteId);
+    if (params.q) qs.set('q', params.q);
+    if (params.recordFilter) qs.set('recordFilter', params.recordFilter);
+    if (params.page) qs.set('page', String(params.page));
+    if (params.pageSize) qs.set('pageSize', String(params.pageSize));
+    return request<BulkAttendanceGridResponse>(`/attendance/bulk/grid?${qs.toString()}`);
+  },
+  bulkAttendanceSave: (body: {
+    idempotencyKey: string;
+    bulkNote: string;
+    overwrite: boolean;
+    entries: BulkAttendanceSaveEntryInput[];
+  }) =>
+    request<BulkAttendanceSaveBatchResult>('/attendance/bulk/save', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 
   // Geofence (Task 9)
   geofenceZones: (workSiteId?: string) =>
@@ -1070,4 +1132,56 @@ export const api = {
   systemHistoryExportUrl: (format: 'csv' | 'pdf') =>
     `/api/v1/system/updates/history/export?format=${format}`,
   systemDeployStatus: () => request<DeploymentSlotStateDTO>('/system/deploy/status'),
+
+  // Roles & Permissions (N3)
+  getRolesAndPermissions: () =>
+    request<{ roles: any[]; pages: any[]; cells: Record<string, Record<string, any>> }>('/company/roles-permissions'),
+  createCompanyRole: (body: any) => request<any>('/company/roles', { method: 'POST', body: JSON.stringify(body) }),
+  updateCompanyRole: (id: string, body: any) => request<any>(`/company/roles/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+  toggleCompanyRole: (id: string, active: boolean) => request<any>(`/company/roles/${id}/toggle`, { method: 'PATCH', body: JSON.stringify({ active }) }),
+  deleteCompanyRole: (id: string) => request<void>(`/company/roles/${id}`, { method: 'DELETE' }),
+  getRoleUsers: (id: string) => request<{ users: any[] }>(`/company/roles/${id}/users`),
+  updatePermissionCell: (body: any) => request<any>('/company/permissions/cell', { method: 'PUT', body: JSON.stringify(body) }),
+
+  // Shifts & Roster (N4)
+  getCompanyShifts: () => request<{ items: any[] }>('/company/shifts'),
+  createCompanyShift: (body: any) => request<any>('/company/shifts', { method: 'POST', body: JSON.stringify(body) }),
+  updateCompanyShift: (id: string, body: any) => request<any>(`/company/shifts/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+  deleteCompanyShift: (id: string) => request<void>(`/company/shifts/${id}`, { method: 'DELETE' }),
+  getShiftRoster: (month: string) => request<{ assignments: Record<string, Record<string, string>> }>(`/company/roster?month=${encodeURIComponent(month)}`),
+  saveShiftRosterAssignment: (body: any) => request<any>('/company/roster', { method: 'POST', body: JSON.stringify(body) }),
+  publishShiftRoster: (month: string) => request<any>('/company/roster/publish', { method: 'POST', body: JSON.stringify({ month }) }),
+
+  // Document Vault (R10)
+  getDocumentVault: (companyId: string) =>
+    request<DocumentVaultOverviewDTO>(`/companies/${encodeURIComponent(companyId)}/document-vault`),
+  saveDocumentVaultProvider: (companyId: string, provider: VaultProvider, body: Record<string, unknown>) =>
+    request<{ provider: VaultProviderSummaryDTO; overview: DocumentVaultOverviewDTO }>(
+      `/companies/${encodeURIComponent(companyId)}/document-vault/${encodeURIComponent(provider)}`,
+      { method: 'PUT', body: JSON.stringify(body) },
+    ),
+  testDocumentVaultProvider: (companyId: string, provider: VaultProvider) =>
+    request<{ ok: boolean; status: 'ok' | 'error'; message: string; summary: VaultProviderSummaryDTO; overview: DocumentVaultOverviewDTO }>(
+      `/companies/${encodeURIComponent(companyId)}/document-vault/${encodeURIComponent(provider)}/test`,
+      { method: 'POST', body: '{}' },
+    ),
+  activateDocumentVaultProvider: (companyId: string, provider: VaultProvider) =>
+    request<DocumentVaultOverviewDTO>(
+      `/companies/${encodeURIComponent(companyId)}/document-vault/${encodeURIComponent(provider)}/activate`,
+      { method: 'POST', body: '{}' },
+    ),
+  clearDocumentVaultProvider: (companyId: string, provider: VaultProvider) =>
+    request<DocumentVaultOverviewDTO>(
+      `/companies/${encodeURIComponent(companyId)}/document-vault/${encodeURIComponent(provider)}`,
+      { method: 'DELETE' },
+    ),
+  getDocumentVaultMigrationStatus: (companyId: string) =>
+    request<VaultMigrationJobDTO>(
+      `/companies/${encodeURIComponent(companyId)}/document-vault/migration/status`,
+    ),
+  startDocumentVaultMigration: (companyId: string) =>
+    request<VaultMigrationJobDTO>(
+      `/companies/${encodeURIComponent(companyId)}/document-vault/migration/start`,
+      { method: 'POST', body: '{}' },
+    ),
 };

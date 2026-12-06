@@ -27,15 +27,27 @@ interface Props {
   employees: EmployeeDTO[];
   workSites: WorkSite[];
   loading: boolean;
+  initialTab?: 'directory' | 'photos' | 'reviews';
+  initialOpenAdd?: boolean;
   onSearch: (q: string) => void;
   onRefresh: () => void;
 }
 
-export function EmployeesPage({ lang, user, employees, workSites, loading, onSearch, onRefresh }: Props) {
+export function EmployeesPage({
+  lang,
+  user,
+  employees,
+  workSites,
+  loading,
+  initialTab,
+  initialOpenAdd,
+  onSearch,
+  onRefresh,
+}: Props) {
   const t = translations[lang];
-  const [tab, setTab] = useState<'directory' | 'photos' | 'reviews'>('directory');
+  const [tab, setTab] = useState<'directory' | 'photos' | 'reviews'>(initialTab || 'directory');
   const [query, setQuery] = useState('');
-  const [modalOpen, setModalOpen] = useState(false);
+  const [modalOpen, setModalOpen] = useState(Boolean(initialOpenAdd));
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [employeeCode, setEmployeeCode] = useState('');
@@ -117,8 +129,22 @@ export function EmployeesPage({ lang, user, employees, workSites, loading, onSea
   }, [isHrOrAdmin]);
 
   useEffect(() => {
+    if (initialTab) setTab(initialTab);
+  }, [initialTab]);
+
+  useEffect(() => {
+    if (initialOpenAdd) {
+      setTab('directory');
+      setModalOpen(true);
+    }
+  }, [initialOpenAdd]);
+
+  useEffect(() => {
     if (tab === 'reviews' && isHrOrAdmin) void loadReviews();
-    if (tab === 'photos' && isHrOrAdmin) void loadPhotoReviews();
+    if (tab === 'photos' && isHrOrAdmin) {
+      void loadPhotoReviews();
+      void loadReviews();
+    }
   }, [tab, isHrOrAdmin, loadReviews, loadPhotoReviews]);
 
   async function handleCreate(e: FormEvent) {
@@ -603,14 +629,40 @@ export function EmployeesPage({ lang, user, employees, workSites, loading, onSea
         )}
 
         {tab === 'photos' && (
-          <Table
-            columns={photoReviewColumns}
-            rows={photoReviews}
-            rowKey={(p) => p.employeeId}
-            emptyText="No photos pending HR review or marked needs review."
-            loading={photoReviewsLoading}
-            loadingText={t.loading}
-          />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <Table
+              columns={photoReviewColumns}
+              rows={photoReviews}
+              rowKey={(p) => p.employeeId}
+              emptyText="No photos pending HR review or marked needs review."
+              loading={photoReviewsLoading}
+              loadingText={t.loading}
+            />
+            {reviews.some((r) => r.documents.length > 0) && (
+              <div>
+                <div className={styles.sectionHeading}>{t.uploadedDocumentsLabel}</div>
+                <div className={styles.moduleList}>
+                  {reviews.flatMap((r) =>
+                    r.documents.map((doc) => (
+                      <div key={doc.id} className={styles.moduleRow}>
+                        <div>
+                          <div className={styles.moduleName}>
+                            {r.fullNameEn || r.employeeId} — {doc.fileName}
+                          </div>
+                          <div className={styles.moduleMeta}>
+                            {doc.kind} · {doc.mimeType} · {Math.round(doc.sizeBytes / 1024)} KB
+                          </div>
+                        </div>
+                        <a href={doc.url} target="_blank" rel="noreferrer" className={styles.monoCell}>
+                          View
+                        </a>
+                      </div>
+                    )),
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
         )}
 
         {tab === 'reviews' && (

@@ -26,11 +26,15 @@ interface Props {
   user: Principal;
   employees: EmployeeDTO[];
   workSites: WorkSite[];
+  initialTab?: 'roster' | 'shifts' | 'calendars' | 'swaps';
+  mode?: 'time-policy' | 'public-holidays';
 }
 
-export function SchedulingPage({ lang, user, employees, workSites }: Props) {
+export function SchedulingPage({ lang, user, employees, workSites, initialTab, mode = 'time-policy' }: Props) {
   const t = translations[lang];
-  const [tab, setTab] = useState<'roster' | 'shifts' | 'calendars' | 'swaps'>('roster');
+  const [tab, setTab] = useState<'roster' | 'shifts' | 'calendars' | 'swaps'>(
+    initialTab || (mode === 'public-holidays' ? 'calendars' : 'roster'),
+  );
   const [startDate, setStartDate] = useState(new Date().toISOString().slice(0, 10));
   const [dates, setDates] = useState<string[]>([]);
   const [shifts, setShifts] = useState<ShiftDefinitionDTO[]>([]);
@@ -114,6 +118,14 @@ export function SchedulingPage({ lang, user, employees, workSites }: Props) {
       setError(err instanceof Error ? err.message : 'Failed to load scheduling data');
     }
   }, [startDate, assignShiftId, swapTargetShiftId]);
+
+  useEffect(() => {
+    if (initialTab) {
+      setTab(initialTab);
+    } else if (mode === 'public-holidays') {
+      setTab('calendars');
+    }
+  }, [initialTab, mode]);
 
   useEffect(() => {
     void loadAll();
@@ -252,7 +264,7 @@ export function SchedulingPage({ lang, user, employees, workSites }: Props) {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <Card
-        title={t.schedulingTitle}
+        title={mode === 'public-holidays' ? (lang === 'ar' ? 'العطلات الرسمية وتقويم رمضان' : 'Public Holidays & Ramadan Calendar') : t.schedulingTitle}
         action={
           <div className={pagesStyles.actionRow}>
             <Tabs

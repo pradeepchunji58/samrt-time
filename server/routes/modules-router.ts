@@ -44,10 +44,19 @@ import {
   STANDARD_CHIN_CROP_RATIONALE,
   type PhotoAdjustments,
 } from '../modules/photo-pipeline.ts';
+import { VaultProviderError } from '../modules/document-vault.ts';
 import {
   resolveEmployeeSchedule,
   type ShiftType,
 } from '../modules/scheduling.ts';
+import {
+  buildBulkAttendanceGrid,
+  getBulkCalendarMeta,
+  isValidIsoDate,
+  saveBulkAttendanceBatch,
+  type BulkAttendanceSaveEntryInput,
+} from '../modules/bulk_attendance.ts';
+import { defaultFeatureFlagsMap } from '../version.ts';
 import {
   collectAllPermissions,
   defaultCompanyPolicies,
@@ -67,8 +76,10 @@ export interface RequestPrincipal {
   email: string;
   fullName: string;
   role: Role;
+  projectScope?: 'all' | 'assigned';
   assignedProjectIds?: string[];
   permissions: string[];
+  pageMatrix?: Record<string, { view: boolean; add: boolean; edit: boolean; delete: boolean; extras: Record<string, boolean> }>;
   mustChangePassword: boolean;
 }
 
@@ -371,6 +382,8 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         fullNameAr: e.fullNameAr,
         email: e.email,
         role: e.role,
+        employeeType: e.employeeType ?? 'TDC',
+        contractorId: e.contractorId ?? null,
         assignedProjectIds: e.assignedProjectIds,
         department: e.department,
         workSiteId: e.workSiteId,
@@ -432,7 +445,7 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         if (workSiteFilter && e.workSiteId !== workSiteFilter) return false;
         return true;
       });
-      const headers = ['EmployeeCode', 'FullName', 'Email', 'Role', 'Department', 'ProjectId', 'ProjectName', 'PhotoStatus', 'Active'];
+      const headers = ['EmployeeCode', 'FullName', 'Email', 'Role', 'EmployeeType', 'Department', 'ProjectId', 'ProjectName', 'PhotoStatus', 'Active'];
       const lines = [
         headers.join(','),
         ...filtered.map((e) =>
@@ -441,6 +454,7 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
             csvEscape(e.fullName),
             csvEscape(e.email),
             csvEscape(e.role),
+            csvEscape(e.employeeType ?? 'TDC'),
             csvEscape(e.department),
             csvEscape(e.workSiteId),
             csvEscape(siteMap.get(e.workSiteId)?.name || ''),
@@ -465,17 +479,130 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       const cid = p.activeCompanyId;
       const targetKey = String(req.params.employeeId || '');
       const store = ctx.getStore();
-      const employees = await store.listEmployees(cid, '', '');
+      const [employees, companyRoles] = await Promise.all([
+        store.listEmployees(cid, '', ''),
+        store.listCompanyRoles(cid),
+      ]);
       const emp = employees.find((e) => e.id === targetKey || e.userId === targetKey);
       if (!emp) {
         res.status(404).json({ error: 'Employee not found', code: 'NOT_FOUND' });
         return;
       }
       const b = req.body ?? {};
-      const nextRole: Role | undefined =
-        typeof b.role === 'string' && ['CompanyAdmin', 'ProjectAdmin', 'ProjectManager', 'HR', 'Manager', 'Employee'].includes(b.role)
-          ? (b.role as Role)
+      const activeRoleKeys = new Set(companyRoles.filter((r) => r.active).map((r) => r.key));
+      const builtinFallbacks = new Set([
+        'CompanyAdmin',
+        'ProjectAdmin',
+        'ProjectManager',
+        'HR',
+        'Manager',
+        'Employee',
+        'AssetManager',
+        'StoreKeeper',
+        'ProjectITAdmin',
+        'DepartmentHead',
+        'Auditor',
+      ]);
+      let nextRole: Role | undefined;
+      if (typeof b.role === 'string' && b.role.trim()) {
+        const candidate = b.role.trim();
+        if (candidate === emp.role || activeRoleKeys.has(candidate) || builtinFallbacks.has(candidate)) {
+          nextRole = candidate as Role;
+        } else {
+          res.status(400).json({ error: 'Selected role is invalid or retired', code: 'INVALID_ROLE' });
+          return;
+        }
+      }
+
+      const nextEmployeeType =
+        b.employeeType === 'Contractor' || b.employeeType === 'TDC'
+          ? (b.employeeType as 'TDC' | 'Contractor')
           : undefined;
+      const nextContractorId =
+        b.contractorId !== undefined
+          ? typeof b.contractorId === 'string' && b.contractorId.trim()
+            ? b.contractorId.trim()
+            : undefined
+          : undefined;
+
+      if (nextEmployeeType === 'Contractor') {
+        const custodies = await store.listAssetCustodies(cid);
+        const primaryCustodies = custodies.filter(
+          (c) => !c.returnedAtUtc && (c.primaryEmployeeId === emp.id || c.primaryEmployeeId === emp.userId),
+        );
+        if (primaryCustodies.length > 0) {
+          res.status(409).json({
+            error: 'Employee holds active primary asset custody; return or transfer assets before switching type to Contractor.',
+            code: 'CONTRACTOR_PRIMARY_CUSTODY_FORBIDDEN',
+          });
+          return;
+        }
+      }
+
+      let projectMoveReasonNote = '';
+      if (typeof b.workSiteId === 'string' && b.workSiteId !== emp.workSiteId) {
+        const custodies = await store.listAssetCustodies(cid);
+        const heldCustodies = custodies.filter(
+          (c) =>
+            !c.returnedAtUtc &&
+            (c.primaryEmployeeId === emp.id ||
+              c.primaryEmployeeId === emp.userId ||
+              c.secondaryEmployeeId === emp.id ||
+              c.secondaryEmployeeId === emp.userId),
+        );
+        if (heldCustodies.length > 0) {
+          const [cfg, allAssets] = await Promise.all([store.getAssetConfig(cid), store.listAssets(cid)]);
+          const policy = cfg?.projectMovePolicy ?? 'ask_reason';
+          const assetMap = new Map(allAssets.map((a) => [a.id, a]));
+          const outstandingAssets = heldCustodies.map((c) => {
+            const a = assetMap.get(c.assetId);
+            return {
+              id: c.assetId,
+              assetTag: a?.assetTag ?? c.assetTag,
+              description: a?.description ?? '',
+              custodyNumber: c.handoverNumber,
+              role:
+                c.primaryEmployeeId === emp.id || c.primaryEmployeeId === emp.userId ? 'primary' : 'secondary',
+            };
+          });
+          if (policy === 'block') {
+            res.status(409).json({
+              error: 'Employee holds active asset custody at previous project; return or transfer assets first.',
+              code: 'CUSTODY_BLOCKED',
+              policy: 'block',
+              outstandingAssets,
+            });
+            return;
+          }
+          const reasonRaw = typeof b.projectMoveReason === 'string' ? b.projectMoveReason.trim() : '';
+          if (!reasonRaw) {
+            res.status(409).json({
+              error: 'Employee holds active asset custody; provide a reason to proceed with project move.',
+              code: 'CUSTODY_REASON_REQUIRED',
+              policy: 'ask_reason',
+              outstandingAssets,
+            });
+            return;
+          }
+          projectMoveReasonNote = reasonRaw;
+          const nowIso = new Date().toISOString();
+          for (const oa of outstandingAssets) {
+            await store.createAssetActivity({
+              id: uuidv7(),
+              companyId: cid,
+              assetId: oa.id,
+              assetTag: oa.assetTag,
+              action: 'custody.employee_project_moved',
+              summary: `Custodian ${emp.fullName} moved project while holding asset: ${projectMoveReasonNote}`,
+              actorUserId: p.userId,
+              actorName: p.fullName,
+              actorRole: p.role,
+              createdAtUtc: nowIso,
+            });
+          }
+        }
+      }
+
       const nextAssignedProjects: string[] | undefined = Array.isArray(b.assignedProjectIds)
         ? Array.from(new Set(b.assignedProjectIds.map(String).filter(Boolean)))
         : undefined;
@@ -486,6 +613,8 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         jobTitle: typeof b.jobTitle === 'string' ? b.jobTitle.trim() : undefined,
         workSiteId: typeof b.workSiteId === 'string' ? b.workSiteId : undefined,
         role: nextRole,
+        employeeType: nextEmployeeType,
+        ...(b.contractorId !== undefined ? { contractorId: nextContractorId } : {}),
         assignedProjectIds: nextAssignedProjects,
       });
       await store.appendAudit({
@@ -495,17 +624,260 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         action: 'employees.updated',
         targetType: 'employee',
         targetId: emp.id,
-        summary: `Updated profile/project assignment for ${emp.fullName}`,
+        summary: `Updated profile/project assignment for ${emp.fullName}${projectMoveReasonNote ? ` (Asset custody override: ${projectMoveReasonNote})` : ''}`,
         after: {
           role: updated?.role,
+          employeeType: updated?.employeeType ?? 'TDC',
+          contractorId: updated?.contractorId ?? null,
           workSiteId: updated?.workSiteId,
           assignedProjectIds: updated?.assignedProjectIds ?? [],
         },
+        ...(projectMoveReasonNote ? { reason: projectMoveReasonNote } : {}),
       });
       res.json({
         ...updated,
+        employeeType: updated?.employeeType ?? 'TDC',
+        contractorId: updated?.contractorId ?? null,
         processedPhotoUrl: resolveEmployeePhotoUrl(updated),
       });
+    }),
+  );
+
+  router.get(
+    '/employees/:employeeId/documents',
+    authMiddleware,
+    requireModule('employees'),
+    requirePermission('employees:read'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const targetKey = String(req.params.employeeId || '');
+      const store = ctx.getStore();
+      const employees = await store.listEmployees(cid, '', '');
+      const emp = employees.find((e) => e.id === targetKey || e.userId === targetKey);
+      if (!emp) {
+        res.status(404).json({ error: 'Employee not found in company', code: 'NOT_FOUND' });
+        return;
+      }
+      const isSelf = emp.userId === p.userId;
+      const visibleSet = getVisibleTeamUserIds(p, employees);
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      if (!isSelf) {
+        if (visibleSet && !visibleSet.has(emp.userId)) {
+          res.status(403).json({ error: 'Cross-team document access denied', code: 'FORBIDDEN' });
+          return;
+        }
+        if (
+          allowedProjects &&
+          !allowedProjects.has(emp.workSiteId) &&
+          !(Array.isArray(emp.assignedProjectIds) && emp.assignedProjectIds.some((pid) => allowedProjects.has(pid)))
+        ) {
+          res.status(403).json({ error: 'Cross-project document access denied', code: 'PROJECT_FORBIDDEN' });
+          return;
+        }
+      }
+      const storedDocs = (await store.listStoredDocuments(cid)).filter(
+        (d) =>
+          (d.employeeId === emp.id || d.employeeId === emp.userId) &&
+          d.docType !== 'profile_photo_original',
+      );
+      const seenIds = new Set<string>(storedDocs.map((d) => d.legacyFileId || d.id));
+      const profile = ctx.mobile.getOrCreateProfile(cid, emp);
+      const legacyItems = profile.documents
+        .filter((d) => !seenIds.has(d.fileId))
+        .map((d) => ({
+          id: d.fileId,
+          employeeId: emp.id,
+          docType: d.kind,
+          provider: 'builtin' as const,
+          originalName: d.fileName,
+          mimeType: d.mimeType,
+          sizeBytes: d.sizeBytes,
+          uploadedAtUtc: d.uploadedAtUtc,
+          url: `/api/v1/employees/${encodeURIComponent(emp.id)}/documents/${encodeURIComponent(d.fileId)}`,
+        }));
+      const items = [
+        ...storedDocs.map((d) => ({
+          id: d.id,
+          employeeId: emp.id,
+          docType: d.docType,
+          provider: d.provider,
+          originalName: d.originalName,
+          mimeType: d.mimeType,
+          sizeBytes: d.sizeBytes,
+          checksumSha256: d.checksumSha256,
+          uploadedAtUtc: d.uploadedAtUtc,
+          url: `/api/v1/employees/${encodeURIComponent(emp.id)}/documents/${encodeURIComponent(d.id)}`,
+        })),
+        ...legacyItems,
+      ];
+      res.json({ items });
+    }),
+  );
+
+  router.post(
+    '/employees/:employeeId/documents',
+    authMiddleware,
+    requireModule('employees'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const targetKey = String(req.params.employeeId || '');
+      const store = ctx.getStore();
+      const [company, employees] = await Promise.all([
+        store.getCompanyById(cid),
+        store.listEmployees(cid, '', ''),
+      ]);
+      if (!company) {
+        res.status(404).json({ error: 'Company not found', code: 'NOT_FOUND' });
+        return;
+      }
+      const emp =
+        targetKey === 'me'
+          ? employees.find((e) => e.userId === p.userId)
+          : employees.find((e) => e.id === targetKey || e.userId === targetKey);
+      if (!emp) {
+        res.status(404).json({ error: 'Employee not found in company', code: 'NOT_FOUND' });
+        return;
+      }
+      const isSelf = emp.userId === p.userId;
+      const canWrite =
+        isSelf ||
+        ['SuperAdmin', 'CompanyAdmin', 'HR'].includes(p.role) ||
+        p.permissions.includes('*') ||
+        p.permissions.includes('employees:write');
+      if (!canWrite) {
+        res.status(403).json({ error: 'Permission denied to upload employee document', code: 'FORBIDDEN' });
+        return;
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const rawData = typeof body.dataBase64 === 'string' ? body.dataBase64.trim() : '';
+      if (!rawData) {
+        res.status(400).json({ error: 'dataBase64 payload is required', code: 'VALIDATION_ERROR' });
+        return;
+      }
+      let cleanMime = typeof body.mimeType === 'string' ? body.mimeType.trim().toLowerCase() : '';
+      let b64 = rawData;
+      const dataUrlMatch = b64.match(/^data:([^;]+);base64,(.+)$/i);
+      if (dataUrlMatch) {
+        if (!cleanMime) cleanMime = dataUrlMatch[1].toLowerCase();
+        b64 = dataUrlMatch[2];
+      }
+      const buffer = Buffer.from(b64, 'base64');
+      const docType = typeof body.docType === 'string' && body.docType.trim()
+        ? body.docType.trim()
+        : typeof body.kind === 'string' && body.kind.trim()
+          ? body.kind.trim()
+          : 'document';
+      const originalName = typeof body.originalName === 'string' && body.originalName.trim()
+        ? body.originalName.trim()
+        : `${docType}.bin`;
+
+      try {
+        const record = await ctx.documentVault.storeUploadedDocument({
+          company,
+          employeeId: emp.userId,
+          docType,
+          originalName,
+          mimeType: cleanMime,
+          buffer,
+          uploaderUserId: p.userId,
+          imagesOnly: docType === 'photo' || docType === 'profile_photo',
+        });
+        await store.appendAudit({
+          companyId: cid,
+          actorUserId: p.userId,
+          actorRole: p.role,
+          action: 'employees.document_uploaded',
+          targetType: 'stored_document',
+          targetId: record.id,
+          summary: `Uploaded ${docType} (${record.mimeType}, ${record.sizeBytes} bytes) via ${record.provider}`,
+          after: {
+            employeeId: emp.id,
+            docType,
+            provider: record.provider,
+            sizeBytes: record.sizeBytes,
+          },
+        });
+        res.status(201).json({
+          document: {
+            id: record.id,
+            employeeId: emp.id,
+            docType: record.docType,
+            provider: record.provider,
+            originalName: record.originalName,
+            mimeType: record.mimeType,
+            sizeBytes: record.sizeBytes,
+            checksumSha256: record.checksumSha256,
+            uploadedAtUtc: record.uploadedAtUtc,
+            url: `/api/v1/employees/${encodeURIComponent(emp.id)}/documents/${encodeURIComponent(record.id)}`,
+          },
+        });
+      } catch (err) {
+        if (err instanceof VaultProviderError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code, provider: err.provider });
+          return;
+        }
+        res.status(502).json({ error: err instanceof Error ? err.message : 'Document upload failed', code: 'PROVIDER_ERROR' });
+      }
+    }),
+  );
+
+  router.get(
+    '/employees/:employeeId/documents/:docId',
+    authMiddleware,
+    requireModule('employees'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const targetKey = String(req.params.employeeId || '');
+      const docId = String(req.params.docId || '');
+      const store = ctx.getStore();
+      const employees = await store.listEmployees(cid, '', '');
+      const emp = employees.find((e) => e.id === targetKey || e.userId === targetKey);
+      if (!emp) {
+        res.status(404).json({ error: 'Employee not found in company', code: 'NOT_FOUND' });
+        return;
+      }
+      const isSelf = emp.userId === p.userId;
+      const canRead =
+        isSelf ||
+        ['SuperAdmin', 'CompanyAdmin', 'HR'].includes(p.role) ||
+        p.permissions.includes('*') ||
+        p.permissions.includes('employees:read');
+      if (!canRead) {
+        res.status(403).json({ error: 'Permission denied to download employee document', code: 'FORBIDDEN' });
+        return;
+      }
+      const rec =
+        (await store.getStoredDocumentById(cid, docId)) ??
+        (await store.getStoredDocumentByLegacyFileId(cid, docId));
+      const legacyMeta = ctx.fileStorage.getMeta(docId);
+      const belongsToEmployee =
+        (rec && (rec.employeeId === emp.userId || rec.employeeId === emp.id)) ||
+        (legacyMeta && legacyMeta.companyId === cid && legacyMeta.ownerInvitationId === `employee:${emp.userId}`);
+      if (!belongsToEmployee) {
+        res.status(404).json({ error: 'Document not found for employee', code: 'NOT_FOUND' });
+        return;
+      }
+      try {
+        const doc = await ctx.documentVault.readDocumentBytesByFileId(cid, docId);
+        if (!doc) {
+          res.status(404).json({ error: 'Document bytes unavailable', code: 'NOT_FOUND' });
+          return;
+        }
+        res.setHeader('Content-Type', doc.mimeType);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.setHeader('Content-Disposition', `inline; filename="${doc.originalName.replace(/"/g, '')}"`);
+        res.send(doc.buffer);
+      } catch (err) {
+        if (err instanceof VaultProviderError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code, provider: err.provider });
+          return;
+        }
+        res.status(502).json({ error: err instanceof Error ? err.message : 'Document download failed', code: 'PROVIDER_ERROR' });
+      }
     }),
   );
 
@@ -585,12 +957,16 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         res.send(PLACEHOLDER_PORTRAIT_SVG);
         return;
       }
+      const store = ctx.getStore();
       const meta = ctx.fileStorage.getMeta(fileId);
-      if (!meta || meta.companyId !== cid) {
+      const storedDoc =
+        (await store.getStoredDocumentById(cid, fileId)) ??
+        (await store.getStoredDocumentByLegacyFileId(cid, fileId));
+      if ((!meta || meta.companyId !== cid) && !storedDoc) {
         res.status(404).json({ error: 'Photo not found', code: 'NOT_FOUND' });
         return;
       }
-      const employees = await ctx.getStore().listEmployees(cid, '', '');
+      const employees = await store.listEmployees(cid, '', '');
       const ownerOfOriginal = employees.find(
         (e) =>
           e.originalPhotoFileId === fileId &&
@@ -616,15 +992,23 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
           return;
         }
       }
-      const bytes = await ctx.fileStorage.get(meta).catch(() => null);
-      if (!bytes) {
-        res.status(404).json({ error: 'Photo bytes unavailable', code: 'NOT_FOUND' });
-        return;
+      try {
+        const doc = await ctx.documentVault.readDocumentBytesByFileId(cid, fileId);
+        if (!doc) {
+          res.status(404).json({ error: 'Photo bytes unavailable', code: 'NOT_FOUND' });
+          return;
+        }
+        res.setHeader('Content-Type', doc.mimeType);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'private, max-age=300');
+        res.send(doc.buffer);
+      } catch (err) {
+        if (err instanceof VaultProviderError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code, provider: err.provider });
+          return;
+        }
+        res.status(502).json({ error: 'Photo bytes unavailable', code: 'PROVIDER_ERROR' });
       }
-      res.setHeader('Content-Type', meta.mimeType);
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Cache-Control', 'private, max-age=300');
-      res.send(bytes);
     }),
   );
 
@@ -674,15 +1058,20 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         res.status(404).json({ error: 'No saved original photo found to reprocess', code: 'ORIGINAL_PHOTO_NOT_FOUND' });
         return;
       }
-      const origMeta = ctx.fileStorage.getMeta(emp.originalPhotoFileId);
-      if (!origMeta || origMeta.companyId !== cid) {
-        res.status(404).json({ error: 'Original photo file missing from storage', code: 'ORIGINAL_PHOTO_NOT_FOUND' });
-        return;
-      }
-      buffer = await ctx.fileStorage.get(origMeta).catch(() => null);
-      cleanMime = origMeta.mimeType;
-      originalName = origMeta.originalName;
-      if (!buffer) {
+      try {
+        const origDoc = await ctx.documentVault.readDocumentBytesByFileId(cid, emp.originalPhotoFileId);
+        if (!origDoc) {
+          res.status(404).json({ error: 'Original photo file missing from storage', code: 'ORIGINAL_PHOTO_NOT_FOUND' });
+          return;
+        }
+        buffer = origDoc.buffer;
+        cleanMime = origDoc.mimeType;
+        originalName = origDoc.originalName;
+      } catch (err) {
+        if (err instanceof VaultProviderError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code, provider: err.provider });
+          return;
+        }
         res.status(404).json({ error: 'Original photo bytes missing', code: 'ORIGINAL_PHOTO_NOT_FOUND' });
         return;
       }
@@ -780,18 +1169,43 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       return;
     }
 
+    const useDocumentVault = Boolean(company?.featureFlags?.documentVault);
     const nowIso = new Date().toISOString();
     let originalFileId = emp.originalPhotoFileId;
     if (!reuseOriginal) {
-      const origMeta = await ctx.fileStorage.put({
-        companyId: cid,
-        ownerInvitationId: `employee:${emp.userId}`,
-        purpose: 'onboarding',
-        originalName,
-        mimeType: cleanMime,
-        buffer: outcome.originalBuffer,
-      });
-      originalFileId = origMeta.id;
+      if (useDocumentVault && company) {
+        try {
+          const origDoc = await ctx.documentVault.storeUploadedDocument({
+            company,
+            employeeId: emp.userId,
+            docType: 'profile_photo_original',
+            originalName,
+            mimeType: cleanMime,
+            buffer: outcome.originalBuffer,
+            uploaderUserId: p.userId,
+            imagesOnly: true,
+            skipValidationForSystemProcessed: true,
+          });
+          originalFileId = origDoc.id;
+        } catch (err) {
+          if (err instanceof VaultProviderError) {
+            res.status(err.statusCode).json({ error: err.message, code: err.code, provider: err.provider });
+            return;
+          }
+          res.status(502).json({ error: err instanceof Error ? err.message : 'Photo storage failed', code: 'PROVIDER_ERROR' });
+          return;
+        }
+      } else {
+        const origMeta = await ctx.fileStorage.put({
+          companyId: cid,
+          ownerInvitationId: `employee:${emp.userId}`,
+          purpose: 'onboarding',
+          originalName,
+          mimeType: cleanMime,
+          buffer: outcome.originalBuffer,
+        });
+        originalFileId = origMeta.id;
+      }
     }
 
     if (outcome.status === 'needs_review' || !outcome.processedBuffer) {
@@ -835,14 +1249,40 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       return;
     }
 
-    const procMeta = await ctx.fileStorage.put({
-      companyId: cid,
-      ownerInvitationId: `employee:${emp.userId}`,
-      purpose: 'onboarding',
-      originalName: 'processed-portrait.jpg',
-      mimeType: 'image/jpeg',
-      buffer: outcome.processedBuffer,
-    });
+    let procFileId = '';
+    if (useDocumentVault && company) {
+      try {
+        const procDoc = await ctx.documentVault.storeUploadedDocument({
+          company,
+          employeeId: emp.userId,
+          docType: 'profile_photo',
+          originalName: 'processed-portrait.jpg',
+          mimeType: 'image/jpeg',
+          buffer: outcome.processedBuffer,
+          uploaderUserId: p.userId,
+          imagesOnly: true,
+          skipValidationForSystemProcessed: true,
+        });
+        procFileId = procDoc.id;
+      } catch (err) {
+        if (err instanceof VaultProviderError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code, provider: err.provider });
+          return;
+        }
+        res.status(502).json({ error: err instanceof Error ? err.message : 'Photo storage failed', code: 'PROVIDER_ERROR' });
+        return;
+      }
+    } else {
+      const procMeta = await ctx.fileStorage.put({
+        companyId: cid,
+        ownerInvitationId: `employee:${emp.userId}`,
+        purpose: 'onboarding',
+        originalName: 'processed-portrait.jpg',
+        mimeType: 'image/jpeg',
+        buffer: outcome.processedBuffer,
+      });
+      procFileId = procMeta.id;
+    }
 
     const requiresHr = Boolean(ps.requireHrApproval) && !isHrOrAdmin;
     const nextPhotoStatus = requiresHr ? ('pending_hr' as const) : ('approved' as const);
@@ -850,14 +1290,14 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       originalPhotoFileId: originalFileId,
       ...(requiresHr
         ? {
-            pendingPhotoFileId: procMeta.id,
+            pendingPhotoFileId: procFileId,
             photoStatus: nextPhotoStatus,
             photoReviewComment: 'Awaiting optional HR photo approval',
           }
         : {
-            processedPhotoFileId: procMeta.id,
+            processedPhotoFileId: procFileId,
             pendingPhotoFileId: '',
-            photoFileId: procMeta.id,
+            photoFileId: procFileId,
             photoStatus: nextPhotoStatus,
             photoReviewComment: 'Approved standard portrait (600x750 on white)',
           }),
@@ -869,7 +1309,7 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
 
     if (!requiresHr) {
       const mobileProfile = ctx.mobile.getOrCreateProfile(cid, emp);
-      mobileProfile.photoFileId = procMeta.id;
+      mobileProfile.photoFileId = procFileId;
       mobileProfile.updatedAtUtc = nowIso;
       ctx.mobile.updateProfile(cid, emp.userId, mobileProfile);
     }
@@ -1093,15 +1533,31 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         return;
       }
       const fileId = String(req.params.fileId || '');
+      const store = ctx.getStore();
       const meta = ctx.fileStorage.getMeta(fileId);
-      if (!meta || meta.companyId !== p.activeCompanyId) {
+      const storedDoc =
+        (await store.getStoredDocumentById(p.activeCompanyId, fileId)) ??
+        (await store.getStoredDocumentByLegacyFileId(p.activeCompanyId, fileId));
+      if ((!meta || meta.companyId !== p.activeCompanyId) && !storedDoc) {
         res.status(404).json({ error: 'File not found', code: 'NOT_FOUND' });
         return;
       }
-      const data = await ctx.fileStorage.get(meta);
-      res.setHeader('Content-Type', meta.mimeType);
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.send(data);
+      try {
+        const data = await ctx.documentVault.readDocumentBytesByFileId(p.activeCompanyId, fileId);
+        if (!data) {
+          res.status(404).json({ error: 'File bytes unavailable', code: 'NOT_FOUND' });
+          return;
+        }
+        res.setHeader('Content-Type', data.mimeType);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.send(data.buffer);
+      } catch (err) {
+        if (err instanceof VaultProviderError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code, provider: err.provider });
+          return;
+        }
+        res.status(502).json({ error: 'File bytes unavailable', code: 'PROVIDER_ERROR' });
+      }
     }),
   );
 
@@ -1652,28 +2108,54 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       const stripped = dataBase64.includes(',') ? dataBase64.split(',').pop() || '' : dataBase64;
       const buffer = Buffer.from(stripped, 'base64');
       try {
-        const meta = await ctx.fileStorage.put({
-          companyId: p.companyId,
-          ownerInvitationId: invId,
-          originalName: String(originalName || 'document'),
-          mimeType: mimeType.trim().toLowerCase(),
-          buffer,
-        });
-        ctx.onboarding.getOrCreateDraft(inv);
-        if (kind === 'photo') {
-          ctx.onboarding.saveDraft(invId, { photoFileId: meta.id });
+        const company = await ctx.getStore().getCompanyById(p.companyId);
+        let fileSummary: { id: string; originalName: string; mimeType: string; sizeBytes: number };
+        if (company?.featureFlags?.documentVault) {
+          const rec = await ctx.documentVault.storeUploadedDocument({
+            company,
+            employeeId: invId,
+            docType: kind === 'photo' ? 'onboarding_photo' : 'id_document',
+            originalName: String(originalName || 'document'),
+            mimeType: mimeType.trim().toLowerCase(),
+            buffer,
+            uploaderUserId: `onboarding:${invId}`,
+            imagesOnly: kind === 'photo',
+          });
+          fileSummary = {
+            id: rec.id,
+            originalName: rec.originalName,
+            mimeType: rec.mimeType,
+            sizeBytes: rec.sizeBytes,
+          };
         } else {
-          ctx.onboarding.saveDraft(invId, { idDocumentFileId: meta.id });
-        }
-        res.status(201).json({
-          file: {
+          const meta = await ctx.fileStorage.put({
+            companyId: p.companyId,
+            ownerInvitationId: invId,
+            originalName: String(originalName || 'document'),
+            mimeType: mimeType.trim().toLowerCase(),
+            buffer,
+          });
+          fileSummary = {
             id: meta.id,
             originalName: meta.originalName,
             mimeType: meta.mimeType,
             sizeBytes: meta.sizeBytes,
-          },
+          };
+        }
+        ctx.onboarding.getOrCreateDraft(inv);
+        if (kind === 'photo') {
+          ctx.onboarding.saveDraft(invId, { photoFileId: fileSummary.id });
+        } else {
+          ctx.onboarding.saveDraft(invId, { idDocumentFileId: fileSummary.id });
+        }
+        res.status(201).json({
+          file: fileSummary,
         });
       } catch (err) {
+        if (err instanceof VaultProviderError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code, provider: err.provider });
+          return;
+        }
         res.status(400).json({ error: err instanceof Error ? err.message : 'Upload failed', code: 'UPLOAD_REJECTED' });
       }
     }),
@@ -1729,26 +2211,49 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         return;
       }
       const fileId = String(req.params.fileId || '');
+      const companyId = p.scope === 'onboarding' ? p.companyId : p.activeCompanyId;
+      const store = ctx.getStore();
       const meta = ctx.fileStorage.getMeta(fileId);
-      if (!meta || meta.purpose === 'company_logo') {
+      if (meta && meta.purpose === 'company_logo') {
         res.status(404).json({ error: 'File not found', code: 'NOT_FOUND' });
         return;
       }
-      const canAccessAsOnboarding = p.scope === 'onboarding' && p.invitationId === meta.ownerInvitationId;
+      const storedDoc =
+        (await store.getStoredDocumentById(companyId, fileId)) ??
+        (await store.getStoredDocumentByLegacyFileId(companyId, fileId));
+      if (!meta && !storedDoc) {
+        res.status(404).json({ error: 'File not found', code: 'NOT_FOUND' });
+        return;
+      }
+      const targetCompanyId = storedDoc?.companyId ?? meta!.companyId;
+      const ownerKey = storedDoc?.employeeId ?? meta!.ownerInvitationId;
+      const canAccessAsOnboarding = p.scope === 'onboarding' && p.invitationId === ownerKey;
       const canAccessAsHr =
         p.scope === 'workspace' &&
-        p.activeCompanyId === meta.companyId &&
+        p.activeCompanyId === targetCompanyId &&
         (p.permissions.includes('*') || p.permissions.includes('invitations:read'));
       if (!canAccessAsOnboarding && !canAccessAsHr) {
         res.status(403).json({ error: 'Private file access denied', code: 'FORBIDDEN' });
         return;
       }
-      const buf = await ctx.fileStorage.get(meta);
-      res.setHeader('Content-Type', meta.mimeType);
-      res.setHeader('Cache-Control', 'private, no-store');
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Content-Disposition', `inline; filename="${meta.originalName.replace(/"/g, '')}"`);
-      res.send(buf);
+      try {
+        const doc = await ctx.documentVault.readDocumentBytesByFileId(targetCompanyId, fileId);
+        if (!doc) {
+          res.status(404).json({ error: 'File bytes unavailable', code: 'NOT_FOUND' });
+          return;
+        }
+        res.setHeader('Content-Type', doc.mimeType);
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Content-Disposition', `inline; filename="${doc.originalName.replace(/"/g, '')}"`);
+        res.send(doc.buffer);
+      } catch (err) {
+        if (err instanceof VaultProviderError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code, provider: err.provider });
+          return;
+        }
+        res.status(502).json({ error: 'File bytes unavailable', code: 'PROVIDER_ERROR' });
+      }
     }),
   );
 
@@ -2454,6 +2959,7 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       const empByUserId = new Map(employees.map((e) => [e.userId, e]));
 
       const visibleAttendance = allAttendance.filter((rec) => {
+        if (rec.supersededAtUtc) return false;
         if (allowedProjects && !allowedProjects.has(rec.workSiteId)) return false;
         if (visibleSet && !visibleSet.has(rec.employeeId)) return false;
         return true;
@@ -2481,7 +2987,7 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       // Build newest-first recent punch activity cards across raw punches + legacy attendance
       const rawEvents = ctx.attendanceEngine.rawPunches
         .filter((ev) => {
-          if (ev.companyId !== cid) return false;
+          if (ev.companyId !== cid || ev.superseded) return false;
           if (allowedProjects && !allowedProjects.has(ev.workSiteId)) return false;
           if (visibleSet && !visibleSet.has(ev.employeeId)) return false;
           return true;
@@ -2886,6 +3392,7 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       const stagesRequired = company?.attendanceWorkflow?.approvalStages ?? 2;
       const empByUserId = new Map(employees.map((e) => [e.userId, e]));
       for (const att of attendance) {
+        if (att.supersededAtUtc) continue;
         const emp = empByUserId.get(att.employeeId);
         const recDate = localDateInTimezone(new Date(att.checkInUtc), att.siteTimezone || company?.defaultTimezone || 'Asia/Riyadh');
         const flags: ApprovalExceptionCode[] = [];
@@ -3895,6 +4402,208 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         d = addDaysToIsoDate(d, 1);
       }
       res.status(201).json(leave);
+    }),
+  );
+
+  // =========================================================================
+  // TASK N2: Bulk Attendance (Calendar Meta, Scoped Paged Grid, Transactional Save)
+  // =========================================================================
+
+  router.get(
+    '/attendance/bulk/calendar-meta',
+    authMiddleware,
+    requireModule('attendance'),
+    requirePermission('attendance.bulk'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const store = ctx.getStore();
+      const [company, employees] = await Promise.all([
+        store.getCompanyById(cid),
+        store.listEmployees(cid, '', ''),
+      ]);
+      if (!company) {
+        res.status(404).json({ error: 'Company not found', code: 'NOT_FOUND' });
+        return;
+      }
+      const flags = defaultFeatureFlagsMap(company.featureFlags);
+      if (flags.bulk_attendance === false) {
+        res.status(403).json({ error: 'Bulk Attendance feature is disabled for this company', code: 'FEATURE_FLAG_DISABLED' });
+        return;
+      }
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      const workSiteId =
+        typeof req.query.workSiteId === 'string' && req.query.workSiteId.trim()
+          ? req.query.workSiteId.trim()
+          : undefined;
+      if (workSiteId && allowedProjects && !allowedProjects.has(workSiteId)) {
+        res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
+      const fallbackYm = localDateInTimezone(new Date(), company.defaultTimezone || 'Asia/Riyadh').slice(0, 7);
+      const yearMonth =
+        typeof req.query.yearMonth === 'string' && /^\d{4}-\d{2}$/.test(req.query.yearMonth.trim())
+          ? req.query.yearMonth.trim()
+          : fallbackYm;
+
+      res.json(getBulkCalendarMeta({ ctx, company, yearMonth, workSiteId }));
+    }),
+  );
+
+  router.get(
+    '/attendance/bulk/grid',
+    authMiddleware,
+    requireModule('attendance'),
+    requirePermission('attendance.bulk'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const store = ctx.getStore();
+      const [company, employees] = await Promise.all([
+        store.getCompanyById(cid),
+        store.listEmployees(cid, '', ''),
+      ]);
+      if (!company) {
+        res.status(404).json({ error: 'Company not found', code: 'NOT_FOUND' });
+        return;
+      }
+      const flags = defaultFeatureFlagsMap(company.featureFlags);
+      if (flags.bulk_attendance === false) {
+        res.status(403).json({ error: 'Bulk Attendance feature is disabled for this company', code: 'FEATURE_FLAG_DISABLED' });
+        return;
+      }
+
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      const visibleSet = getVisibleTeamUserIds(p, employees);
+      const workSiteId =
+        typeof req.query.workSiteId === 'string' && req.query.workSiteId.trim()
+          ? req.query.workSiteId.trim()
+          : undefined;
+      if (workSiteId && allowedProjects && !allowedProjects.has(workSiteId)) {
+        res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
+
+      const rawDatesParam = req.query.dates;
+      const parsedDates: string[] = [];
+      if (Array.isArray(rawDatesParam)) {
+        for (const item of rawDatesParam) {
+          for (const part of String(item).split(',')) {
+            const clean = part.trim();
+            if (clean) parsedDates.push(clean);
+          }
+        }
+      } else if (typeof rawDatesParam === 'string' && rawDatesParam.trim()) {
+        for (const part of rawDatesParam.split(',')) {
+          const clean = part.trim();
+          if (clean) parsedDates.push(clean);
+        }
+      }
+
+      const defaultToday = localDateInTimezone(new Date(), company.defaultTimezone || 'Asia/Riyadh');
+      const uniqueDates = Array.from(new Set(parsedDates.length > 0 ? parsedDates : [defaultToday])).sort();
+      if (uniqueDates.some((d) => !isValidIsoDate(d))) {
+        res.status(400).json({ error: 'All selected dates must be valid YYYY-MM-DD dates', code: 'INVALID_DATES' });
+        return;
+      }
+      if (uniqueDates.length > 31) {
+        res.status(400).json({ error: 'Select up to 31 days at a time', code: 'TOO_MANY_DATES' });
+        return;
+      }
+
+      const recordFilter =
+        req.query.recordFilter === 'marked' ? ('marked' as const) : ('unmarked' as const);
+      const department =
+        typeof req.query.department === 'string' && req.query.department.trim()
+          ? req.query.department.trim()
+          : undefined;
+      const q =
+        typeof req.query.q === 'string' && req.query.q.trim()
+          ? req.query.q.trim()
+          : typeof req.query.search === 'string' && req.query.search.trim()
+            ? req.query.search.trim()
+            : undefined;
+      const page = Math.max(1, Math.floor(Number(req.query.page) || 1));
+      const pageSize = Math.max(1, Math.min(200, Math.floor(Number(req.query.pageSize) || 50)));
+
+      const grid = await buildBulkAttendanceGrid({
+        ctx,
+        company,
+        allowedProjects,
+        visibleSet,
+        dates: uniqueDates,
+        department,
+        workSiteId,
+        q,
+        recordFilter,
+        page,
+        pageSize,
+      });
+
+      res.json(grid);
+    }),
+  );
+
+  router.post(
+    '/attendance/bulk/save',
+    authMiddleware,
+    requireModule('attendance'),
+    requirePermission('attendance.bulk'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const store = ctx.getStore();
+      const [company, employees] = await Promise.all([
+        store.getCompanyById(cid),
+        store.listEmployees(cid, '', ''),
+      ]);
+      if (!company) {
+        res.status(404).json({ error: 'Company not found', code: 'NOT_FOUND' });
+        return;
+      }
+      const flags = defaultFeatureFlagsMap(company.featureFlags);
+      if (flags.bulk_attendance === false) {
+        res.status(403).json({ error: 'Bulk Attendance feature is disabled for this company', code: 'FEATURE_FLAG_DISABLED' });
+        return;
+      }
+
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      const visibleSet = getVisibleTeamUserIds(p, employees);
+      const b = (req.body ?? {}) as Record<string, unknown>;
+      const bulkNote = typeof b.bulkNote === 'string' ? b.bulkNote : typeof b.note === 'string' ? b.note : '';
+      const overwrite = Boolean(b.overwrite);
+      const idempotencyKey = typeof b.idempotencyKey === 'string' ? b.idempotencyKey : undefined;
+      const entriesRaw = Array.isArray(b.entries) ? b.entries : [];
+      const entries: BulkAttendanceSaveEntryInput[] = entriesRaw
+        .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === 'object'))
+        .map((e) => ({
+          employeeId: String(e.employeeId || ''),
+          workDateLocal: String(e.workDateLocal || ''),
+          status: String(e.status || '') as BulkAttendanceSaveEntryInput['status'],
+          checkInLocal: typeof e.checkInLocal === 'string' ? e.checkInLocal : undefined,
+          checkOutLocal: typeof e.checkOutLocal === 'string' ? e.checkOutLocal : undefined,
+          note: typeof e.note === 'string' ? e.note : undefined,
+        }));
+
+      const out = await saveBulkAttendanceBatch({
+        ctx,
+        company,
+        actorUserId: p.userId,
+        actorName: p.fullName,
+        actorRole: p.role,
+        allowedProjects,
+        visibleSet,
+        idempotencyKey,
+        bulkNote,
+        overwrite,
+        entries,
+      });
+
+      if (!out.ok) {
+        res.status(out.statusCode).json({ error: out.error, code: out.code });
+        return;
+      }
+      res.status(out.statusCode).json(out.result);
     }),
   );
 

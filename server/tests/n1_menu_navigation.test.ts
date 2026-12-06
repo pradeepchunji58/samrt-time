@@ -1,0 +1,317 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { uuidv7 } from '../crypto.ts';
+import { buildBuiltinMigrations, MigrationRunner } from '../modules/migrations.ts';
+import {
+  ALL_DEFAULT_MODULES,
+  authorizeMenuRoute,
+  defaultCompanyPolicies,
+  filterMenuForPrincipal,
+  MemoryStore,
+  rolePermissions,
+  type Company,
+  type Role,
+} from '../store.ts';
+import { defaultFeatureFlagsMap } from '../version.ts';
+
+function makeCompany(overrides: Partial<Company> = {}): Company {
+  const now = new Date().toISOString();
+  return {
+    id: uuidv7(),
+    name: 'Test Co',
+    slug: 'testco',
+    code: 'TEST',
+    defaultTimezone: 'Asia/Riyadh',
+    ...defaultCompanyPolicies(),
+    weekendDays: ['FRI', 'SAT'],
+    retentionDays: 365,
+    enabledModules: [...ALL_DEFAULT_MODULES],
+    featureFlags: defaultFeatureFlagsMap(),
+    createdAtUtc: now,
+    updatedAtUtc: now,
+    ...overrides,
+  };
+}
+
+test('TASK N1: SuperAdmin menu groups and item labels follow the exact 9-group order', () => {
+  const company = makeCompany();
+  const { menuGroups } = filterMenuForPrincipal({
+    role: 'SuperAdmin',
+    permissions: rolePermissions('SuperAdmin'),
+    company,
+  });
+
+  assert.deepEqual(
+    menuGroups.map((g) => g.groupId),
+    ['teams', 'attendance', 'leave', 'payroll', 'onboarding', 'offboarding', 'projects', 'assets', 'settings'],
+  );
+
+  const byGroup = Object.fromEntries(menuGroups.map((g) => [g.groupId, g.items.map((i) => i.labelEn)]));
+
+  assert.deepEqual(byGroup.teams, ['All employees', 'Add employee', 'Documents', 'Profile updates']);
+  assert.deepEqual(byGroup.attendance, [
+    'Attendance Dashboard',
+    'My Attendance',
+    'Attendances',
+    'Bulk Attendance',
+    'Shifts',
+    'Shift Roster',
+    'Attendance Requests',
+    'Check-in/Check-out Logs',
+    'Late Arrivals',
+    'Early Departures',
+    'Monthly Summary',
+    'Time Policy',
+  ]);
+  assert.deepEqual(byGroup.leave, [
+    'Leave Dashboard',
+    'My Leave Requests',
+    'Leave Requests',
+    'Leave Allocation Requests',
+    'Leave Balance',
+    'Restricted Leave Period',
+    'Public Holidays',
+    'Configuration',
+  ]);
+  assert.deepEqual(byGroup.payroll, [
+    'Payroll Dashboard',
+    'Pay Slips',
+    'Loans and Salary Advances',
+    'Reimbursements',
+    'Contracts',
+    'Contract Details',
+    'Visa Expiring',
+    'Reports',
+    'Configuration',
+  ]);
+  assert.deepEqual(byGroup.onboarding, ['Onboarding Dashboard', 'Candidates', 'Onboarding Tasks']);
+  assert.deepEqual(byGroup.offboarding, ['Offboarding Dashboard']);
+  assert.deepEqual(byGroup.projects, ['Project Dashboard', 'Project Tasks', 'Timesheets']);
+  assert.deepEqual(byGroup.assets, [
+    'Asset Dashboard',
+    'Assets',
+    'Asset Branches',
+    'Asset Requests',
+    'Asset Allocation',
+    'Asset History',
+  ]);
+  assert.deepEqual(byGroup.settings, [
+    'Company Profile',
+    'Work Sites and Geofence Zones',
+    'Email (SMTP)',
+    'Roles and Access',
+    'System Updates',
+  ]);
+
+  // Every group's Arabic labels must be populated and non-empty
+  for (const g of menuGroups) {
+    assert.ok(g.labelAr.trim().length > 0, `Group ${g.groupId} missing labelAr`);
+    for (const item of g.items) {
+      assert.ok(item.labelAr.trim().length > 0, `Item ${item.id} missing labelAr`);
+    }
+  }
+});
+
+test('TASK N1: Employee receives only personal-scope 8 menu items', () => {
+  const company = makeCompany();
+  const { menu } = filterMenuForPrincipal({
+    role: 'Employee',
+    permissions: rolePermissions('Employee'),
+    company,
+  });
+
+  assert.deepEqual(
+    menu.map((m) => m.labelEn),
+    [
+      'My Attendance',
+      'My Leave Requests',
+      'Pay Slips',
+      'Loans and Salary Advances',
+      'Reimbursements',
+      'Onboarding Tasks',
+      'Timesheets',
+      'Asset Requests',
+    ],
+  );
+});
+
+test('TASK N1: Role-based filtering hides System Updates from non-SuperAdmin and hides company admin settings from ProjectAdmin', () => {
+  const company = makeCompany();
+
+  for (const role of ['CompanyAdmin', 'HR'] as Role[]) {
+    const { menu } = filterMenuForPrincipal({
+      role,
+      permissions: rolePermissions(role),
+      company,
+    });
+    assert.equal(menu.some((m) => m.path === '/system/updates'), false, `${role} should not see System Updates`);
+    assert.equal(menu.some((m) => m.path === '/settings/company-profile'), true, `${role} should see Company Profile`);
+  }
+
+  const projectAdminMenu = filterMenuForPrincipal({
+    role: 'ProjectAdmin',
+    permissions: rolePermissions('ProjectAdmin'),
+    company,
+  }).menu;
+  assert.equal(projectAdminMenu.some((m) => m.path === '/attendance/dashboard'), true);
+  assert.equal(projectAdminMenu.some((m) => m.path === '/projects/dashboard'), true);
+  assert.equal(projectAdminMenu.some((m) => m.path === '/settings/work-sites-geofences'), true);
+  assert.equal(projectAdminMenu.some((m) => m.path === '/settings/company-profile'), false);
+  assert.equal(projectAdminMenu.some((m) => m.path === '/settings/roles-access'), false);
+  assert.equal(projectAdminMenu.some((m) => m.path === '/system/updates'), false);
+});
+
+test('TASK N1: Feature flags and disabled modules hide menu entries and block direct URL access server-side', () => {
+  const company = makeCompany({
+    featureFlags: {
+      ...defaultFeatureFlagsMap(),
+      menu_leave: false,
+      menu_assets: false,
+    },
+    enabledModules: ALL_DEFAULT_MODULES.filter((m) => m !== 'payroll'),
+  });
+
+  const { menu } = filterMenuForPrincipal({
+    role: 'CompanyAdmin',
+    permissions: rolePermissions('CompanyAdmin'),
+    company,
+  });
+
+  assert.equal(menu.some((m) => m.groupId === 'leave'), false);
+  assert.equal(menu.some((m) => m.groupId === 'assets'), false);
+  assert.equal(menu.some((m) => m.groupId === 'payroll'), false);
+
+  const leaveAuth = authorizeMenuRoute({
+    rawPath: '/leave/dashboard',
+    role: 'CompanyAdmin',
+    permissions: rolePermissions('CompanyAdmin'),
+    company,
+  });
+  assert.equal(leaveAuth.allowed, false);
+  assert.equal(leaveAuth.statusCode, 403);
+  assert.equal(leaveAuth.code, 'FEATURE_FLAG_DISABLED');
+
+  const payrollAuth = authorizeMenuRoute({
+    rawPath: '/payroll/reports',
+    role: 'CompanyAdmin',
+    permissions: rolePermissions('CompanyAdmin'),
+    company,
+  });
+  assert.equal(payrollAuth.allowed, false);
+  assert.equal(payrollAuth.statusCode, 404);
+  assert.equal(payrollAuth.code, 'MODULE_DISABLED');
+});
+
+test('TASK N1: Direct URL authorization blocks unauthorized roles and resolves legacy redirects', () => {
+  const company = makeCompany();
+
+  const empCompanyProfile = authorizeMenuRoute({
+    rawPath: '/settings/company-profile',
+    role: 'Employee',
+    permissions: rolePermissions('Employee'),
+    company,
+  });
+  assert.equal(empCompanyProfile.allowed, false);
+  assert.equal(empCompanyProfile.statusCode, 403);
+
+  const adminSysUpdates = authorizeMenuRoute({
+    rawPath: '/system/updates',
+    role: 'CompanyAdmin',
+    permissions: rolePermissions('CompanyAdmin'),
+    company,
+  });
+  assert.equal(adminSysUpdates.allowed, false);
+  assert.equal(adminSysUpdates.statusCode, 403);
+
+  const superSysUpdates = authorizeMenuRoute({
+    rawPath: '/system/updates',
+    role: 'SuperAdmin',
+    permissions: rolePermissions('SuperAdmin'),
+    company,
+  });
+  assert.equal(superSysUpdates.allowed, true);
+  assert.equal(superSysUpdates.canonicalPath, '/system/updates');
+
+  const empRoot = authorizeMenuRoute({
+    rawPath: '/',
+    role: 'Employee',
+    permissions: rolePermissions('Employee'),
+    company,
+  });
+  assert.equal(empRoot.allowed, true);
+  assert.equal(empRoot.canonicalPath, '/attendance/my');
+
+  const mgrRoot = authorizeMenuRoute({
+    rawPath: '/',
+    role: 'CompanyAdmin',
+    permissions: rolePermissions('CompanyAdmin'),
+    company,
+  });
+  assert.equal(mgrRoot.allowed, true);
+  assert.equal(mgrRoot.canonicalPath, '/attendance/dashboard');
+
+  const legacyWorksites = authorizeMenuRoute({
+    rawPath: '/worksites',
+    role: 'CompanyAdmin',
+    permissions: rolePermissions('CompanyAdmin'),
+    company,
+  });
+  assert.equal(legacyWorksites.allowed, true);
+  assert.equal(legacyWorksites.canonicalPath, '/settings/work-sites-geofences');
+  assert.equal(legacyWorksites.redirectedFrom, '/worksites');
+
+  // Orphan utility routes (/audit, /hello) still authorize when enabled & permitted
+  const auditAuth = authorizeMenuRoute({
+    rawPath: '/audit',
+    role: 'HR',
+    permissions: rolePermissions('HR'),
+    company,
+  });
+  assert.equal(auditAuth.allowed, true);
+});
+
+test('TASK N1: Migration 0002_seed_menu_permissions_1_1_0 dryRun, idempotent up, and down steps work without data loss', async () => {
+  const store = new MemoryStore();
+  const legacyCompany = makeCompany({
+    enabledModules: ['companies', 'auth', 'worksites', 'employees', 'attendance', 'scheduling', 'geofence', 'monitoring'],
+    hideSoonBadges: undefined,
+    menuVersion: undefined,
+  });
+  await store.createCompany(legacyCompany);
+
+  const migrations = buildBuiltinMigrations();
+  const runner = new MigrationRunner(store, migrations);
+
+  // Dry run should report all builtin migrations
+  const dry = await runner.dryRunPending();
+  assert.equal(dry.length, migrations.length);
+  const mig0002Dry = dry.find((d) => d.id === '0002_seed_menu_permissions_1_1_0');
+  assert.ok(mig0002Dry);
+  assert.equal(mig0002Dry.result.affectedCount, 1);
+
+  // Up run applies all registered migrations cleanly
+  const applied = await runner.runUp({ executedBy: 'test-runner', batchSize: 10 });
+  assert.equal(applied.appliedCount, migrations.length);
+  const updatedCompany = await store.getCompanyById(legacyCompany.id);
+  assert.ok(updatedCompany);
+  assert.equal(updatedCompany.menuVersion, '1.1.0');
+  assert.equal(updatedCompany.hideSoonBadges, false);
+  for (const mod of ['leave', 'payroll', 'offboarding', 'projects', 'assets']) {
+    assert.ok(updatedCompany.enabledModules.includes(mod), `Missing ${mod} after 1.1.0 migration`);
+  }
+
+  // Idempotent re-run applies 0 migrations
+  const reRun = await runner.runUp({ executedBy: 'test-runner', batchSize: 10 });
+  assert.equal(reRun.appliedCount, 0);
+
+  // Down step reverts 1.1.0 additions without deleting original company modules
+  const mig0002 = migrations.find((m) => m.id === '0002_seed_menu_permissions_1_1_0')!;
+  await mig0002.down({
+    store,
+    batchSize: 10,
+  });
+  const revertedCompany = await store.getCompanyById(legacyCompany.id);
+  assert.ok(revertedCompany);
+  assert.equal(revertedCompany.enabledModules.includes('attendance'), true);
+  assert.equal(revertedCompany.enabledModules.includes('leave'), false);
+});

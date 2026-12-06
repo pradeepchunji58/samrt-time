@@ -13,11 +13,16 @@ import (
 )
 
 type Handler struct {
-	svc *service.Service
+	svc      *service.Service
+	vaultSvc *service.VaultService
 }
 
 func NewHandler(svc *service.Service) *Handler {
 	return &Handler{svc: svc}
+}
+
+func (h *Handler) SetVaultService(vs *service.VaultService) {
+	h.vaultSvc = vs
 }
 
 func (h *Handler) RegisterPublic(r chi.Router) {
@@ -35,6 +40,12 @@ func (h *Handler) Register(r chi.Router) {
 	r.With(security.RequirePermission("companies:settings")).Patch("/companies/{companyId}/settings", h.updateSettings)
 	r.With(security.RequirePermission("companies:settings")).Get("/companies/{companyId}/template", h.exportTemplate)
 	r.With(security.RequirePermission("companies:settings")).Post("/companies/{companyId}/template/import", h.importTemplate)
+	r.With(security.RequirePermission("companies:settings")).Get("/companies/{companyId}/document-vault", h.getVaultOverview)
+	r.With(security.RequirePermission("companies:settings")).Put("/companies/{companyId}/document-vault/{provider}", h.saveVaultProvider)
+	r.With(security.RequirePermission("companies:settings")).Post("/companies/{companyId}/document-vault/{provider}/test", h.testVaultProvider)
+	r.With(security.RequirePermission("companies:settings")).Post("/companies/{companyId}/document-vault/{provider}/activate", h.activateVaultProvider)
+	r.With(security.RequirePermission("companies:settings")).Delete("/companies/{companyId}/document-vault/{provider}", h.clearVaultProvider)
+	r.With(security.RequirePermission("companies:settings")).Get("/companies/{companyId}/document-vault/migration/status", h.getVaultMigrationStatus)
 }
 
 func (h *Handler) list(w http.ResponseWriter, r *http.Request) {

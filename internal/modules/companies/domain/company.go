@@ -119,6 +119,7 @@ type Company struct {
 	OnboardingConfig      OnboardingConfig         `json:"onboardingConfig"`
 	PhotoSettings         PhotoSettings            `json:"photoSettings"`
 	AttendanceWorkflow    AttendanceWorkflowConfig `json:"attendanceWorkflow"`
+	FeatureFlags          map[string]bool          `json:"featureFlags,omitempty"`
 	CreatedAtUTC          time.Time                `json:"createdAtUtc"`
 	UpdatedAtUTC          time.Time                `json:"updatedAtUtc"`
 }

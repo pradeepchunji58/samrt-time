@@ -57,6 +57,22 @@
   --color-demo-banner-border: #fcd34d;
   --color-demo-banner-text: #92400e;
 
+  --color-bulk-fullday-bg: #15803d;
+  --color-bulk-fullday-text: #ffffff;
+  --color-bulk-fullday-border: #166534;
+  --color-bulk-offday-bg: #1e293b;
+  --color-bulk-offday-text: #f8fafc;
+  --color-bulk-offday-border: #0f172a;
+  --color-bulk-absent-bg: #b91c1c;
+  --color-bulk-absent-text: #ffffff;
+  --color-bulk-absent-border: #991b1b;
+  --color-row-selected: rgba(29, 78, 216, 0.08);
+  --color-calendar-off-bg: #f1f5f9;
+  --color-calendar-holiday-bg: #fef3c7;
+  --color-calendar-selected-bg: #1d4ed8;
+  --color-calendar-selected-text: #ffffff;
+  --color-note-frame-border: #475569;
+
   --font-sans: 'Plus Jakarta Sans', 'IBM Plex Sans Arabic', -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
 
@@ -133,4 +149,20 @@
   --color-demo-banner-bg: rgba(251, 191, 36, 0.14);
   --color-demo-banner-border: rgba(251, 191, 36, 0.4);
   --color-demo-banner-text: #fde68a;
+
+  --color-bulk-fullday-bg: #166534;
+  --color-bulk-fullday-text: #ffffff;
+  --color-bulk-fullday-border: #22c55e;
+  --color-bulk-offday-bg: #334155;
+  --color-bulk-offday-text: #f8fafc;
+  --color-bulk-offday-border: #475569;
+  --color-bulk-absent-bg: #991b1b;
+  --color-bulk-absent-text: #ffffff;
+  --color-bulk-absent-border: #ef4444;
+  --color-row-selected: rgba(59, 130, 246, 0.16);
+  --color-calendar-off-bg: #1e293b;
+  --color-calendar-holiday-bg: rgba(245, 158, 11, 0.18);
+  --color-calendar-selected-bg: #3b82f6;
+  --color-calendar-selected-text: #0b1120;
+  --color-note-frame-border: #64748b;
 }

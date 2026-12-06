@@ -15,6 +15,7 @@ interface Props {
   user: Principal;
   company: Company;
   modules: ModuleDescriptor[];
+  section?: 'profile' | 'email';
   onUpdated: (switchCompanyId?: string) => void;
 }
 
@@ -34,11 +35,12 @@ const DEFAULT_ONBOARDING_SECTIONS = {
   customFields: true,
 };
 
-export function CompanySettingsPage({ lang, user, company, modules, onUpdated }: Props) {
+export function CompanySettingsPage({ lang, user, company, modules, section = 'profile', onUpdated }: Props) {
   const t = translations[lang];
 
   // Profile fields
   const isSuperAdmin = user.role === 'SuperAdmin';
+  const canEditSettings = user.permissions.includes('*') || user.permissions.includes('companies:settings');
   const [name, setName] = useState(company.name);
   const [nameAr, setNameAr] = useState(company.nameAr || '');
   const [companyCode, setCompanyCode] = useState(company.code || '');
@@ -60,6 +62,7 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
     company.onboardingConfig?.sections ?? DEFAULT_ONBOARDING_SECTIONS,
   );
   const [enabledModules, setEnabledModules] = useState<string[]>(company.enabledModules);
+  const [hideSoonBadges, setHideSoonBadges] = useState<boolean>(Boolean(company.hideSoonBadges));
   const [shiftStart, setShiftStart] = useState(company.defaultShift?.startLocal || '08:30');
   const [shiftEnd, setShiftEnd] = useState(company.defaultShift?.endLocal || '17:00');
   const [graceMinutes, setGraceMinutes] = useState(String(company.defaultShift?.graceMinutes ?? 10));
@@ -74,6 +77,18 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
   const [fieldActivityApprover, setFieldActivityApprover] = useState<'ProjectManager' | 'ProjectAdmin' | 'HR'>(
     company.attendanceWorkflow?.fieldActivityApprover || 'ProjectManager',
   );
+  const [allowFutureBulkAttendance, setAllowFutureBulkAttendance] = useState<boolean>(
+    Boolean(company.allowFutureBulkAttendance),
+  );
+
+  // Email (SMTP) settings fields
+  const [emailEnabled, setEmailEnabled] = useState(Boolean(company.emailSettings?.enabled));
+  const [emailHost, setEmailHost] = useState(company.emailSettings?.host || '');
+  const [emailPort, setEmailPort] = useState(String(company.emailSettings?.port || 587));
+  const [emailUsername, setEmailUsername] = useState(company.emailSettings?.username || '');
+  const [emailFrom, setEmailFrom] = useState(company.emailSettings?.fromEmail || '');
+  const [emailTls, setEmailTls] = useState(company.emailSettings?.useTls !== false);
+  const [emailPasswordInput, setEmailPasswordInput] = useState('');
 
   // Logo upload & feedback state
   const [logoUploading, setLogoUploading] = useState(false);
@@ -120,6 +135,7 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
     setEmployeeIdFormat(c.onboardingConfig?.employeeIdFormat || 'EMP-{SEQ4}');
     setOnboardingSections(c.onboardingConfig?.sections ?? DEFAULT_ONBOARDING_SECTIONS);
     setEnabledModules(c.enabledModules);
+    setHideSoonBadges(Boolean(c.hideSoonBadges));
     setShiftStart(c.defaultShift?.startLocal || '08:30');
     setShiftEnd(c.defaultShift?.endLocal || '17:00');
     setGraceMinutes(String(c.defaultShift?.graceMinutes ?? 10));
@@ -130,6 +146,13 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
     setRequireHrApproval(Boolean(c.photoSettings?.requireHrApproval));
     setApprovalStages(c.attendanceWorkflow?.approvalStages === 1 ? '1' : '2');
     setFieldActivityApprover(c.attendanceWorkflow?.fieldActivityApprover || 'ProjectManager');
+    setAllowFutureBulkAttendance(Boolean(c.allowFutureBulkAttendance));
+    setEmailEnabled(Boolean(c.emailSettings?.enabled));
+    setEmailHost(c.emailSettings?.host || '');
+    setEmailPort(String(c.emailSettings?.port || 587));
+    setEmailUsername(c.emailSettings?.username || '');
+    setEmailFrom(c.emailSettings?.fromEmail || '');
+    setEmailTls(c.emailSettings?.useTls !== false);
   }
 
   useEffect(() => {
@@ -337,8 +360,21 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
           approvalStages: approvalStages === '1' ? 1 : 2,
           fieldActivityApprover,
         },
+        allowFutureBulkAttendance,
+        emailSettings: {
+          enabled: emailEnabled,
+          provider: company.emailSettings?.provider || 'smtp',
+          host: emailHost.trim(),
+          port: Number(emailPort) || 587,
+          username: emailUsername.trim(),
+          fromEmail: emailFrom.trim(),
+          useTls: emailTls,
+          hasPassword: Boolean(emailPasswordInput.trim() || company.emailSettings?.hasPassword),
+        },
+        hideSoonBadges,
       });
       setFieldErrors({});
+      setEmailPasswordInput('');
       setNotice(t.profileSaved);
       onUpdated();
     } catch (err) {
@@ -467,6 +503,102 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
     }
   }
 
+  if (section === 'email') {
+    return (
+      <Card title={`${t.emailSettingsSectionTitle} · ${company.name}`}>
+        <form className={styles.modalForm} onSubmit={handleSave} noValidate>
+          {!canEditSettings && (
+            <div className={styles.moduleMeta}>
+              Read-only view ({user.role}). Only SuperAdmin or CompanyAdmin can modify SMTP settings.
+            </div>
+          )}
+          {error && <div className={styles.errorBox}>{error}</div>}
+          {notice && <div className={styles.successBox}>{notice}</div>}
+
+          <label className={styles.checkboxRow}>
+            <input
+              type="checkbox"
+              checked={emailEnabled}
+              disabled={!canEditSettings}
+              onChange={(e) => setEmailEnabled(e.target.checked)}
+            />
+            <span>{t.emailEnabledLabel}</span>
+          </label>
+
+          <div className={styles.twoCol}>
+            <TextField
+              id="smtp-host"
+              label={t.smtpHost}
+              value={emailHost}
+              disabled={!canEditSettings}
+              onChange={(e) => setEmailHost(e.target.value)}
+              placeholder="smtp.company.sa"
+            />
+            <TextField
+              id="smtp-port"
+              type="number"
+              label={t.smtpPort}
+              value={emailPort}
+              disabled={!canEditSettings}
+              onChange={(e) => setEmailPort(e.target.value)}
+            />
+          </div>
+
+          <div className={styles.twoCol}>
+            <TextField
+              id="smtp-user"
+              label={t.smtpUsername}
+              value={emailUsername}
+              disabled={!canEditSettings}
+              onChange={(e) => setEmailUsername(e.target.value)}
+            />
+            <TextField
+              id="smtp-from"
+              type="email"
+              label={t.smtpFrom}
+              value={emailFrom}
+              disabled={!canEditSettings}
+              onChange={(e) => setEmailFrom(e.target.value)}
+              placeholder="noreply@company.sa"
+            />
+          </div>
+
+          <div className={styles.twoCol}>
+            <TextField
+              id="smtp-pass"
+              type="password"
+              label={t.smtpPassword}
+              value={emailPasswordInput}
+              disabled={!canEditSettings}
+              onChange={(e) => setEmailPasswordInput(e.target.value)}
+              placeholder={company.emailSettings?.hasPassword ? 'Saved on server (leave blank to keep)' : ''}
+            />
+            <label className={styles.checkboxRow} style={{ alignSelf: 'end', paddingBottom: 8 }}>
+              <input
+                type="checkbox"
+                checked={emailTls}
+                disabled={!canEditSettings}
+                onChange={(e) => setEmailTls(e.target.checked)}
+              />
+              <span>{t.smtpTls}</span>
+            </label>
+          </div>
+
+          {canEditSettings && (
+            <div className={styles.actionRow}>
+              <Button type="submit" disabled={saving}>
+                {t.saveSettings}
+              </Button>
+              <Button type="button" variant="secondary" disabled={saving} onClick={handleCancel}>
+                {t.cancel}
+              </Button>
+            </div>
+          )}
+        </form>
+      </Card>
+    );
+  }
+
   return (
     <Card
       title={`${t.companyProfileTitle} · ${company.name}`}
@@ -482,9 +614,11 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
           <Button variant="secondary" size="sm" onClick={() => void handleExportTemplate()}>
             {t.exportTemplate}
           </Button>
-          <Button variant="secondary" size="sm" onClick={() => importRef.current?.click()}>
-            {t.importTemplate}
-          </Button>
+          {canEditSettings && (
+            <Button variant="secondary" size="sm" onClick={() => importRef.current?.click()}>
+              {t.importTemplate}
+            </Button>
+          )}
           {user.role === 'SuperAdmin' && (
             <Button size="sm" onClick={() => setWizardOpen(true)}>
               {t.addCompanyWizard}
@@ -494,6 +628,11 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
       }
     >
       <form className={styles.modalForm} onSubmit={handleSave} noValidate>
+        {!canEditSettings && (
+          <div className={styles.moduleMeta}>
+            Read-only view ({user.role}). Only SuperAdmin or CompanyAdmin can modify company settings.
+          </div>
+        )}
         {error && <div className={styles.errorBox}>{error}</div>}
         {notice && <div className={styles.successBox}>{notice}</div>}
 
@@ -848,6 +987,16 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
               <option value="HR">HR</option>
             </SelectField>
           </div>
+          <label className={styles.checkboxRow} style={{ marginTop: 10 }}>
+            <input
+              id="comp-allow-future-bulk"
+              type="checkbox"
+              checked={allowFutureBulkAttendance}
+              disabled={!canEditSettings}
+              onChange={(e) => setAllowFutureBulkAttendance(e.target.checked)}
+            />
+            <span>{t.allowFutureBulkAttendanceLabel}</span>
+          </label>
         </div>
 
         <div>
@@ -886,17 +1035,29 @@ export function CompanySettingsPage({ lang, user, company, modules, onUpdated }:
               );
             })}
           </div>
+          <label className={styles.checkboxRow} style={{ marginTop: 10 }}>
+            <input
+              id="comp-hide-soon-badges"
+              type="checkbox"
+              checked={hideSoonBadges}
+              disabled={!canEditSettings}
+              onChange={(e) => setHideSoonBadges(e.target.checked)}
+            />
+            <span>{t.navHideSoonBadgesLabel}</span>
+          </label>
         </div>
 
-        <div className={styles.actionRow}>
-          <Button type="submit" disabled={saving || logoUploading}>
-            {t.saveSettings}
-          </Button>
-          <Button type="button" variant="secondary" disabled={saving || logoUploading} onClick={handleCancel}>
-            {t.cancel}
-          </Button>
-        </div>
-      </form>
+        {canEditSettings && (
+            <div className={styles.actionRow}>
+              <Button type="submit" disabled={saving || logoUploading}>
+                {t.saveSettings}
+              </Button>
+              <Button type="button" variant="secondary" disabled={saving || logoUploading} onClick={handleCancel}>
+                {t.cancel}
+              </Button>
+            </div>
+          )}
+        </form>
 
       <div className={styles.mobileQrSection}>
         <QrCodeMatrix value={mobileOnboardingUrl} label={`${company.name} QR`} />

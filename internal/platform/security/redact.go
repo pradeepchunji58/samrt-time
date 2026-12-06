@@ -7,17 +7,23 @@ import (
 )
 
 var sensitiveKeys = map[string]struct{}{
-	"password":     {},
-	"token":        {},
-	"accesstoken":  {},
-	"refreshtoken": {},
-	"nationalid":   {},
-	"mobile":       {},
-	"latitude":     {},
-	"longitude":    {},
-	"location":     {},
-	"authorization": {},
-	"cookie":       {},
+	"password":           {},
+	"token":              {},
+	"accesstoken":        {},
+	"refreshtoken":       {},
+	"nationalid":         {},
+	"mobile":             {},
+	"latitude":           {},
+	"longitude":          {},
+	"location":           {},
+	"authorization":      {},
+	"cookie":             {},
+	"accesskeyid":        {},
+	"secretaccesskey":    {},
+	"serviceaccountjson": {},
+	"clientsecret":       {},
+	"encryptedsecrets":   {},
+	"privatekey":         {},
 }
 
 // NewRedactingLogger builds an slog JSON logger that redacts passwords, tokens, national ID, and location.

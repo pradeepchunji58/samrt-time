@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Smart Attendance API
-  version: 1.0.0
+  version: 1.2.0
   description: |
     Multi-tenant attendance and time tracking API for office and remote-area employees without biometric hardware.
     All timestamps are stored and returned in UTC (RFC 3339), with work-site IANA time zone conversion metadata.
@@ -196,6 +196,7 @@ components:
         defaultShift: { $ref: "#/components/schemas/ShiftConfig" }
         signInPolicy: { $ref: "#/components/schemas/SignInPolicy" }
         emailSettings: { $ref: "#/components/schemas/EmailSettings" }
+        allowFutureBulkAttendance: { type: boolean }
         createdAtUtc:
           type: string
           format: date-time
@@ -652,12 +653,30 @@ paths:
   /auth/me:
     get:
       tags: [Auth]
-      summary: Get current authenticated principal and accessible menu entries
+      summary: Get current authenticated principal, feature flags, and role/module/flag-filtered menu groups
       security:
         - BearerAuth: []
       responses:
         "200":
-          description: Current user profile and permissions
+          description: Current user profile, filtered menu entries, grouped menu tree, hideSoonBadges, and legacyRedirects
+  /menu/authorize:
+    get:
+      tags: [Auth]
+      summary: Authorize direct URL navigation for the authenticated user and resolve legacy route redirects
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Route authorized with canonicalPath and matched MenuEntry
+        "403":
+          description: Forbidden role/permission or feature flag disabled
+        "404":
+          description: Module disabled for company or route not found
   /companies:
     get:
       tags: [Companies]
@@ -679,7 +698,7 @@ paths:
   /companies/{companyId}/settings:
     patch:
       tags: [Companies]
-      summary: Update company timezone, language, weekend days, retention days, shift, sign-in policy, or enabled modules
+      summary: Update company timezone, language, weekend days, retention days, shift, sign-in policy, emailSettings, hideSoonBadges, or enabled modules
       security:
         - BearerAuth: []
         - CsrfHeader: []
@@ -1226,6 +1245,63 @@ paths:
       responses:
         "200":
           description: Attendance overview metrics and recent punch cards
+  /attendance/bulk/calendar-meta:
+    get:
+      tags: [Attendance]
+      summary: Month calendar metadata (weekly offs, holidays, payroll locks, future flags) for Bulk Attendance
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: yearMonth
+          in: query
+          schema: { type: string, example: "2026-05" }
+        - name: workSiteId
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Calendar metadata for requested month
+  /attendance/bulk/grid:
+    get:
+      tags: [Attendance]
+      summary: Project-scoped, paginated employee-day grid for Bulk Attendance
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: dates
+          in: query
+          schema: { type: string, example: "2026-05-03,2026-05-04" }
+        - name: department
+          in: query
+          schema: { type: string }
+        - name: workSiteId
+          in: query
+          schema: { type: string }
+        - name: q
+          in: query
+          schema: { type: string }
+        - name: recordFilter
+          in: query
+          schema: { type: string, enum: [unmarked, marked], default: unmarked }
+        - name: page
+          in: query
+          schema: { type: integer, default: 1 }
+        - name: pageSize
+          in: query
+          schema: { type: integer, default: 50 }
+      responses:
+        "200":
+          description: Scoped Bulk Attendance grid page
+  /attendance/bulk/save:
+    post:
+      tags: [Attendance]
+      summary: Idempotent, transactional bulk attendance save evaluated through the attendance rules engine
+      security:
+        - BearerAuth: []
+        - CsrfHeader: []
+      responses:
+        "200":
+          description: Batch summary with created, replaced, skipped, and failed counts
   /attendance/daily/approvals:
     get:
       tags: [Attendance]

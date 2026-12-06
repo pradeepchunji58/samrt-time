@@ -152,11 +152,35 @@ export interface MobileProfileReviewItemDTO {
 
 export interface MenuEntry {
   id: string;
+  moduleId?: string;
+  groupId: string;
+  groupLabelEn: string;
+  groupLabelAr: string;
+  groupIcon: string;
+  groupOrder: number;
+  subGroup?: string;
+  subGroupAr?: string;
   labelEn: string;
   labelAr: string;
+  icon: string;
   path: string;
   permission: string;
+  defaultRoles?: Role[];
+  featureFlag?: string;
+  status: 'built' | 'placeholder';
+  hidden?: boolean;
   order: number;
+}
+
+export interface MenuGroupDTO {
+  groupId: string;
+  labelEn: string;
+  labelAr: string;
+  icon: string;
+  order: number;
+  subGroup?: string;
+  subGroupAr?: string;
+  items: MenuEntry[];
 }
 
 export interface ModuleDescriptor {
@@ -241,7 +265,10 @@ export interface Company {
   onboardingConfig?: OnboardingConfig;
   photoSettings?: PhotoSettings;
   attendanceWorkflow?: AttendanceWorkflowConfig;
+  allowFutureBulkAttendance?: boolean;
   featureFlags?: Record<string, boolean>;
+  hideSoonBadges?: boolean;
+  menuVersion?: string;
   createdAtUtc: string;
   updatedAtUtc: string;
 }
@@ -465,6 +492,12 @@ export interface AttendanceRecord {
   remoteNote: string;
   workedMinutes: number;
   source?: string;
+  sourceLabel?: string;
+  workDateLocal?: string;
+  bulkStatus?: 'Full Day' | 'Off Day' | 'Absent';
+  supersededAtUtc?: string;
+  bulkActorName?: string;
+  bulkSavedAtUtc?: string;
   fieldActivityId?: string;
   fieldActivityCategory?: string;
   fieldActivityStatus?: 'pending' | 'approved' | 'rejected';
@@ -1147,6 +1180,197 @@ export interface UploadedReleaseResponseDTO {
     newFeatureFlags: FeatureFlagDescriptorDTO[];
   };
   preflight: PreflightReportDTO;
+}
+
+// --- Task N2: Bulk Attendance ---
+export type BulkDayStatus = 'Full Day' | 'Off Day' | 'Absent';
+
+export interface BulkCalendarDayMetaDTO {
+  date: string;
+  weekday: string;
+  isWeeklyOff: boolean;
+  isHoliday: boolean;
+  holidayName?: string;
+  isFuture: boolean;
+  isMonthLocked: boolean;
+}
+
+export interface BulkAttendanceDayCellDTO {
+  workDateLocal: string;
+  weekday: string;
+  hasRecord: boolean;
+  currentStatus: string;
+  currentKind: 'present' | 'late' | 'off' | 'absent' | 'leave' | 'holiday' | 'unmarked';
+  isWeeklyOff: boolean;
+  isHoliday: boolean;
+  holidayName?: string;
+  isOnLeave: boolean;
+  isLocked: boolean;
+  isFuture: boolean;
+  checkInLocal: string;
+  checkOutLocal: string;
+  note: string;
+  sourceLabel?: string;
+  crossesMidnight: boolean;
+}
+
+export interface BulkAttendanceRowDTO {
+  employeeId: string;
+  employeeRecordId: string;
+  employeeCode: string;
+  fullName: string;
+  fullNameAr?: string;
+  department: string;
+  workSiteId: string;
+  workSiteName: string;
+  siteTimezone: string;
+  shiftId: string;
+  shiftName: string;
+  shiftStartLocal: string;
+  shiftEndLocal: string;
+  shiftStartDisplay: string;
+  shiftEndDisplay: string;
+  markedCount: number;
+  totalSelectedDates: number;
+  summaryText: string;
+  primaryStatusKind: BulkAttendanceDayCellDTO['currentKind'];
+  defaultCheckInLocal: string;
+  defaultCheckOutLocal: string;
+  defaultNote: string;
+  hasLockedDay: boolean;
+  hasOnLeaveDay: boolean;
+  days: BulkAttendanceDayCellDTO[];
+}
+
+export interface BulkAttendanceGridResponse {
+  dates: string[];
+  todayLocal: string;
+  allowFutureBulkAttendance: boolean;
+  recordFilter: 'unmarked' | 'marked';
+  departments: string[];
+  sites: Array<{ id: string; code?: string; name: string; nameAr?: string; timezone: string }>;
+  pagination: {
+    page: number;
+    pageSize: number;
+    totalEmployees: number;
+    totalPages: number;
+  };
+  items: BulkAttendanceRowDTO[];
+}
+
+export interface BulkAttendanceSaveEntryInput {
+  employeeId: string;
+  workDateLocal: string;
+  status: BulkDayStatus;
+  checkInLocal?: string;
+  checkOutLocal?: string;
+  note?: string;
+}
+
+export interface BulkAttendanceSaveItemOutcomeDTO {
+  employeeId: string;
+  employeeName?: string;
+  workDateLocal: string;
+  action: 'created' | 'replaced' | 'skipped' | 'failed';
+  status?: BulkDayStatus;
+  calculatedStatus?: string;
+  workedMinutes?: number;
+  lateMinutes?: number;
+  overtimeMinutes?: number;
+  reason?: string;
+  attendanceRecordId?: string;
+}
+
+export interface BulkAttendanceSaveBatchResult {
+  batchId: string;
+  idempotencyKey: string;
+  deduplicated: boolean;
+  created: number;
+  replaced: number;
+  skipped: number;
+  failed: number;
+  items: BulkAttendanceSaveItemOutcomeDTO[];
+  failures: Array<{ employeeId: string; employeeName?: string; workDateLocal: string; reason: string }>;
+  savedAtUtc: string;
+}
+
+// --- Task R10: Per-company Document Vault ---
+export type VaultProvider = 'builtin' | 'r2' | 'google_drive' | 'onedrive';
+export type VaultConnectionHealth = 'connected' | 'not_configured' | 'error';
+
+export interface VaultProviderSummaryDTO {
+  provider: VaultProvider;
+  label: string;
+  isActive: boolean;
+  isConfigured: boolean;
+  canActivate: boolean;
+  config: Record<string, string | undefined>;
+  secretStatus: {
+    hasAccessKeyId?: boolean;
+    accessKeyIdMasked?: string;
+    hasSecretAccessKey?: boolean;
+    secretAccessKeyMasked?: string;
+    hasServiceAccountJson?: boolean;
+    serviceAccountJsonMasked?: string;
+    serviceAccountEmail?: string;
+    hasClientSecret?: boolean;
+    clientSecretMasked?: string;
+  };
+  lastTestAtUtc: string | null;
+  lastTestStatus: 'ok' | 'error' | null;
+  lastTestMessage: string | null;
+  configVersion: number;
+  updatedAtUtc: string | null;
+  updatedByName?: string | null;
+}
+
+export interface VaultMigrationJobDTO {
+  id: string;
+  companyId: string;
+  sourceFilter: 'all_non_active' | 'builtin_only';
+  targetProvider: VaultProvider;
+  status: 'idle' | 'running' | 'completed' | 'failed';
+  totalFiles: number;
+  copiedFiles: number;
+  verifiedFiles: number;
+  skippedFiles: number;
+  failedFiles: number;
+  startedAtUtc: string | null;
+  finishedAtUtc: string | null;
+  startedBy?: string;
+  lastError?: string | null;
+  note: string;
+}
+
+export interface DocumentVaultOverviewDTO {
+  companyId: string;
+  companyName: string;
+  companyCode: string;
+  featureEnabled: boolean;
+  activeProvider: VaultProvider;
+  connectionHealth: VaultConnectionHealth;
+  lastTestAtUtc: string | null;
+  lastTestStatus: 'ok' | 'error' | null;
+  lastTestMessage: string | null;
+  stats: {
+    filesCount: number;
+    totalSizeBytes: number;
+  };
+  providers: VaultProviderSummaryDTO[];
+  migration?: VaultMigrationJobDTO;
+}
+
+export interface EmployeeStoredDocumentDTO {
+  id: string;
+  employeeId: string;
+  docType: string;
+  provider: VaultProvider;
+  originalName: string;
+  mimeType: string;
+  sizeBytes: number;
+  checksumSha256?: string;
+  uploadedAtUtc: string;
+  url: string;
 }
 
 

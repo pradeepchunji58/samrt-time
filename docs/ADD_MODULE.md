@@ -49,5 +49,22 @@ Implement the `module.Module` interface in `internal/modules/<name>/module.go`:
 1. Add translations to `/src/i18n/translations.ts` (`en` and `ar`).
 2. Add API client methods in `/src/api/client.ts`.
 3. Create `/src/pages/<Name>Page.tsx` using only CSS variables (`/src/styles/tokens.css`) and CSS Modules (`*.module.css`).
-4. Mount the route in `/src/App.tsx` wrapped in `<RouteGuard moduleId="<name>" permission="<name>:read">`.
+4. Register the canonical path in `/src/routes/pageRegistry.tsx` wrapped in `<RouteGuard moduleId="<name>" permission="<name>:read">`.
 5. Note: When a module is disabled for a company via `PATCH /api/v1/companies/{companyId}/settings`, `GET /api/v1/auth/me` automatically omits its menu entries and the backend returns `404` on all of its routes.
+
+## 6. Turning a Placeholder Menu Entry Into a Built Page (Task N1)
+
+All upcoming menu pages (Leave, Payroll, Onboarding/Offboarding, Projects, Assets) already exist in the server menu tree (`/server/store.ts` `REGISTERED_MODULES` and Go `module.MenuEntry`) with `status: 'placeholder'`, bilingual labels, permissions, and feature flags. To implement one without touching routes, permissions, or navigation layout:
+
+1. **Create the page component** in `/src/pages/<Feature>Page.tsx` (using `tokens.css` variables only).
+2. **Map the canonical path** in `/src/routes/pageRegistry.tsx` inside `BUILT_PAGE_HANDLERS`:
+   ```tsx
+   '/leave/requests': (ctx) => (
+     <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="leave" permission="leave:read">
+       <LeaveRequestsPage lang={ctx.lang} user={ctx.user} />
+     </RouteGuard>
+   ),
+   ```
+3. **Flip `status: 'placeholder'` to `status: 'built'`** on that entry in `/server/store.ts` (`REGISTERED_MODULES`) so the sidebar removes the `"Soon"` badge automatically.
+4. No changes are needed in `Layout.tsx`, `App.tsx`, legacy redirects, or role definitions.
+

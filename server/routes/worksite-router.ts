@@ -5,6 +5,7 @@ import type { GeofenceZone, LatLng, OutsideZonePolicy, ZoneShape } from '../modu
 import { getAllowedProjectIds } from '../modules/identity.ts';
 import { isValidCidrOrIp } from '../modules/attendance_engine.ts';
 import type { DataStore, EmployeeRecord, WorkSite } from '../store.ts';
+import type { ProjectLocation } from '../modules/assets.ts';
 import type { RequestWithAuth } from './modules-router.ts';
 
 export interface WorkSiteRouterDeps {
@@ -260,9 +261,11 @@ export function createWorkSiteRouter(deps: WorkSiteRouterDeps): express.Router {
     site: WorkSite,
     employeesCache?: EmployeeRecord[],
     attendanceCache?: Awaited<ReturnType<DataStore['listAttendance']>>,
+    locationsCache?: ProjectLocation[],
   ) {
     const employees = employeesCache ?? (await store.listEmployees(cid, '', ''));
     const attendance = attendanceCache ?? (await store.listAttendance(cid));
+    const allLocations = locationsCache ?? (await store.listProjectLocations(cid));
     const zones = ctx.geofence.listZones(cid, site.id);
     const assignedEmployees = employees.filter((e) => e.workSiteId === site.id);
     const attCount =
@@ -275,10 +278,12 @@ export function createWorkSiteRouter(deps: WorkSiteRouterDeps): express.Router {
         ...zones.flatMap((z) => z.assignedDepartments || []).filter(Boolean),
       ]),
     );
+    const locations = allLocations.filter((l) => l.projectId === site.id);
     return {
       ...site,
       code: site.code || `SITE-${site.id.slice(0, 6).toUpperCase()}`,
       zones,
+      locations,
       zoneSummary: summarizeZones(zones),
       assignedEmployeeCount: assignedEmployees.length,
       attendanceRecordCount: attCount,
@@ -296,10 +301,11 @@ export function createWorkSiteRouter(deps: WorkSiteRouterDeps): express.Router {
       const p = req.principal!;
       const cid = p.activeCompanyId;
       const store = resolveStore();
-      const [sites, employees, attendance] = await Promise.all([
+      const [sites, employees, attendance, locations] = await Promise.all([
         store.listWorkSites(cid),
         store.listEmployees(cid, '', ''),
         store.listAttendance(cid),
+        store.listProjectLocations(cid),
       ]);
       const allowedProjects = getAllowedProjectIds(p, employees);
       const visibleSites = allowedProjects ? sites.filter((s) => allowedProjects.has(s.id)) : sites;
@@ -310,7 +316,7 @@ export function createWorkSiteRouter(deps: WorkSiteRouterDeps): express.Router {
         ? attendance.filter((a) => allowedProjects.has(a.workSiteId))
         : attendance;
       const items = await Promise.all(
-        visibleSites.map((site) => enrichWorkSite(store, cid, site, visibleEmployees, visibleAttendance)),
+        visibleSites.map((site) => enrichWorkSite(store, cid, site, visibleEmployees, visibleAttendance, locations)),
       );
       res.json({ items });
     }),
@@ -326,9 +332,10 @@ export function createWorkSiteRouter(deps: WorkSiteRouterDeps): express.Router {
       const cid = p.activeCompanyId;
       const id = String(req.params.id || '');
       const store = resolveStore();
-      const [site, employees] = await Promise.all([
+      const [site, employees, locations] = await Promise.all([
         store.getWorkSiteById(cid, id),
         store.listEmployees(cid, '', ''),
+        store.listProjectLocations(cid),
       ]);
       const allowedProjects = getAllowedProjectIds(p, employees);
       if (allowedProjects && !allowedProjects.has(id)) {
@@ -339,7 +346,7 @@ export function createWorkSiteRouter(deps: WorkSiteRouterDeps): express.Router {
         res.status(404).json({ error: 'Work site not found', code: 'NOT_FOUND' });
         return;
       }
-      res.json(await enrichWorkSite(store, cid, site, employees));
+      res.json(await enrichWorkSite(store, cid, site, employees, undefined, locations));
     }),
   );
 

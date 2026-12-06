@@ -26,6 +26,7 @@ interface Props {
   employees: EmployeeDTO[];
   attendance: AttendanceRecord[];
   loading: boolean;
+  view?: 'dashboard' | 'my';
   onRefresh: () => void;
 }
 
@@ -49,12 +50,15 @@ function getBrowserDeviceId(): string {
   }
 }
 
-export function DashboardPage({ lang, user, workSites, employees, attendance, loading, onRefresh }: Props) {
+export function DashboardPage({ lang, user, workSites, employees, attendance, loading, view = 'dashboard', onRefresh }: Props) {
   const t = translations[lang];
   const [selectedSiteId, setSelectedSiteId] = useState<string>(workSites[0]?.id || '');
   const [overview, setOverview] = useState<AttendanceOverviewDTO | null>(null);
   const [mapProvider, setMapProvider] = useState<MapProviderConfig | null>(null);
   const [onBreak, setOnBreak] = useState(false);
+  const [myRecentPunches, setMyRecentPunches] = useState<
+    Array<{ id: string; workDateLocal: string; punchType: string; serverTimeUtc: string; source: string; geofenceInside?: boolean }>
+  >([]);
 
   const [remoteNote, setRemoteNote] = useState('');
   const [fieldActivityRequired, setFieldActivityRequired] = useState(false);
@@ -132,6 +136,7 @@ export function DashboardPage({ lang, user, workSites, employees, attendance, lo
       .then((res) => {
         const lastPunch = res.punches[res.punches.length - 1];
         setOnBreak(lastPunch?.punchType === 'break_start');
+        setMyRecentPunches(res.punches.slice(-10).reverse());
       })
       .catch(() => undefined);
   }, [user.userId, attendance.length]);
@@ -267,32 +272,34 @@ export function DashboardPage({ lang, user, workSites, employees, attendance, lo
 
   return (
     <>
-      <div className={styles.kpiGrid}>
-        <div className={styles.kpiCard}>
-          <span className={styles.kpiLabel}>{t.todayCheckedInOutTile}</span>
-          <span className={styles.kpiValue}>
-            {tiles.todayCheckedIn} / {tiles.todayCheckedOut}
-          </span>
-          <span className={styles.kpiSub}>
-            {tiles.todayCheckedIn} checked in · {tiles.todayCheckedOut} checked out
-          </span>
+      {view === 'dashboard' && (
+        <div className={styles.kpiGrid}>
+          <div className={styles.kpiCard}>
+            <span className={styles.kpiLabel}>{t.todayCheckedInOutTile}</span>
+            <span className={styles.kpiValue}>
+              {tiles.todayCheckedIn} / {tiles.todayCheckedOut}
+            </span>
+            <span className={styles.kpiSub}>
+              {tiles.todayCheckedIn} checked in · {tiles.todayCheckedOut} checked out
+            </span>
+          </div>
+          <div className={styles.kpiCard}>
+            <span className={styles.kpiLabel}>{t.pendingApprovals}</span>
+            <span className={styles.kpiValue}>{tiles.pendingRemoteReviews}</span>
+            <span className={styles.kpiSub}>Remote & field reviews</span>
+          </div>
+          <div className={styles.kpiCard}>
+            <span className={styles.kpiLabel}>{t.employeesCount}</span>
+            <span className={styles.kpiValue}>{tiles.activeEmployees}</span>
+            <span className={styles.kpiSub}>Scoped active roster</span>
+          </div>
+          <div className={styles.kpiCard}>
+            <span className={styles.kpiLabel}>{t.workSitesCount}</span>
+            <span className={styles.kpiValue}>{tiles.configuredSites}</span>
+            <span className={styles.kpiSub}>Assigned project sites</span>
+          </div>
         </div>
-        <div className={styles.kpiCard}>
-          <span className={styles.kpiLabel}>{t.pendingApprovals}</span>
-          <span className={styles.kpiValue}>{tiles.pendingRemoteReviews}</span>
-          <span className={styles.kpiSub}>Remote & field reviews</span>
-        </div>
-        <div className={styles.kpiCard}>
-          <span className={styles.kpiLabel}>{t.employeesCount}</span>
-          <span className={styles.kpiValue}>{tiles.activeEmployees}</span>
-          <span className={styles.kpiSub}>Scoped active roster</span>
-        </div>
-        <div className={styles.kpiCard}>
-          <span className={styles.kpiLabel}>{t.workSitesCount}</span>
-          <span className={styles.kpiValue}>{tiles.configuredSites}</span>
-          <span className={styles.kpiSub}>Assigned project sites</span>
-        </div>
-      </div>
+      )}
 
       <div className={styles.overviewSplit}>
         <Card
@@ -426,46 +433,77 @@ export function DashboardPage({ lang, user, workSites, employees, attendance, lo
         </Card>
       </div>
 
-      <Card title={t.recentAttendanceCardsTitle}>
-        {loading && recentCards.length === 0 ? (
-          <p style={{ fontSize: 13, color: 'var(--color-text-muted)' }}>{t.loading}</p>
-        ) : recentCards.length === 0 ? (
-          <p style={{ fontSize: 13, color: 'var(--color-text-muted)' }}>{t.emptyState}</p>
-        ) : (
-          <div className={styles.recentCardsGrid}>
-            {recentCards.map((card) => (
-              <div key={card.id} className={styles.punchCard}>
-                <EmployeeAvatar
-                  name={card.employeeName}
-                  photoUrl={card.employeePhotoUrl}
-                  photoStatus={card.photoStatus}
-                  size="md"
-                />
-                <div className={styles.punchCardBody}>
-                  <div className={styles.punchCardHeader}>
-                    <span className={styles.punchCardName}>{card.employeeName}</span>
-                    <span className={styles.directionTag}>
-                      {card.direction === 'out' ? 'OUT' : 'IN'}
-                    </span>
-                  </div>
-                  <div className={styles.punchCardMeta}>
-                    <span>{card.workSiteName}</span>
-                    <span>·</span>
-                    <span>{card.source === 'mobile' ? 'Mobile app' : card.source}</span>
-                  </div>
-                  <div className={styles.punchCardFooter}>
-                    <span>{formatUtcInTimezone(card.occurredAtUtc, activeProject?.timezone || 'UTC', lang)}</span>
-                    <StatusText
-                      tone={card.insideZone && card.status === 'verified' ? 'success' : 'warning'}
-                      label={card.status.replace('_', ' ')}
-                    />
+      {view === 'my' && (
+        <Card title={t.myAttendanceHistoryTitle}>
+          {myRecentPunches.length === 0 ? (
+            <p style={{ fontSize: 13, color: 'var(--color-text-muted)' }}>{t.emptyState}</p>
+          ) : (
+            <div className={styles.recentCardsGrid}>
+              {myRecentPunches.map((p) => (
+                <div key={p.id} className={styles.punchCard}>
+                  <div className={styles.punchCardBody}>
+                    <div className={styles.punchCardHeader}>
+                      <span className={styles.punchCardName}>{p.workDateLocal}</span>
+                      <span className={styles.directionTag}>{p.punchType.replace('_', ' ').toUpperCase()}</span>
+                    </div>
+                    <div className={styles.punchCardMeta}>
+                      <span>{p.source}</span>
+                      <span>·</span>
+                      <span>{p.geofenceInside === false ? 'Outside zone' : 'In zone'}</span>
+                    </div>
+                    <div className={styles.punchCardFooter}>
+                      <span>{formatUtcInTimezone(p.serverTimeUtc, activeProject?.timezone || 'UTC', lang)}</span>
+                    </div>
                   </div>
                 </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </Card>
+              ))}
+            </div>
+          )}
+        </Card>
+      )}
+
+      {view === 'dashboard' && (
+        <Card title={t.recentAttendanceCardsTitle}>
+          {loading && recentCards.length === 0 ? (
+            <p style={{ fontSize: 13, color: 'var(--color-text-muted)' }}>{t.loading}</p>
+          ) : recentCards.length === 0 ? (
+            <p style={{ fontSize: 13, color: 'var(--color-text-muted)' }}>{t.emptyState}</p>
+          ) : (
+            <div className={styles.recentCardsGrid}>
+              {recentCards.map((card) => (
+                <div key={card.id} className={styles.punchCard}>
+                  <EmployeeAvatar
+                    name={card.employeeName}
+                    photoUrl={card.employeePhotoUrl}
+                    photoStatus={card.photoStatus}
+                    size="md"
+                  />
+                  <div className={styles.punchCardBody}>
+                    <div className={styles.punchCardHeader}>
+                      <span className={styles.punchCardName}>{card.employeeName}</span>
+                      <span className={styles.directionTag}>
+                        {card.direction === 'out' ? 'OUT' : 'IN'}
+                      </span>
+                    </div>
+                    <div className={styles.punchCardMeta}>
+                      <span>{card.workSiteName}</span>
+                      <span>·</span>
+                      <span>{card.source === 'mobile' ? 'Mobile app' : card.source}</span>
+                    </div>
+                    <div className={styles.punchCardFooter}>
+                      <span>{formatUtcInTimezone(card.occurredAtUtc, activeProject?.timezone || 'UTC', lang)}</span>
+                      <StatusText
+                        tone={card.insideZone && card.status === 'verified' ? 'success' : 'warning'}
+                        label={card.status.replace('_', ' ')}
+                      />
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+      )}
     </>
   );
 }

@@ -1,0 +1,561 @@
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  color: var(--color-text);
+}
+
+.titleBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: 14px 16px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+}
+
+.titleLeft {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--color-text);
+}
+
+.todayDate {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-muted);
+}
+
+.filterCard {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: 12px 16px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+}
+
+.filterControl {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 150px;
+}
+
+.filterSearch {
+  flex: 1 1 210px;
+  min-width: 180px;
+}
+
+.filterLabel {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.selectInput,
+.textInput {
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border-strong);
+  background-color: var(--color-surface);
+  color: var(--color-text);
+  font-size: 13px;
+}
+
+.selectInput:focus,
+.textInput:focus {
+  outline: 2px solid var(--color-primary-ring);
+  border-color: var(--color-primary);
+}
+
+.toggleGroup {
+  display: inline-flex;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  min-height: 36px;
+}
+
+.toggleBtn {
+  border: none;
+  background-color: var(--color-surface);
+  color: var(--color-text-secondary);
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.toggleBtnActive {
+  background-color: var(--color-primary);
+  color: var(--color-primary-text);
+}
+
+.overwriteLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background-color: var(--color-surface-subtle);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text);
+  cursor: pointer;
+  margin-top: 17px;
+}
+
+.quickFillCard {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+}
+
+.quickFillRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-3);
+}
+
+.statusButtons {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.statusBtn {
+  min-height: 36px;
+  padding: 6px 14px;
+  border-radius: var(--radius-md);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  border: 2px solid transparent;
+  transition: transform 0.08s ease, box-shadow 0.12s ease;
+}
+
+.statusBtn:active {
+  transform: translateY(1px);
+}
+
+.statusBtnSelected {
+  box-shadow: 0 0 0 2px var(--color-surface), 0 0 0 4px var(--color-primary);
+}
+
+.btnFullDay {
+  background-color: var(--color-bulk-fullday-bg);
+  color: var(--color-bulk-fullday-text);
+  border-color: var(--color-bulk-fullday-border);
+}
+
+.btnOffDay {
+  background-color: var(--color-bulk-offday-bg);
+  color: var(--color-bulk-offday-text);
+  border-color: var(--color-bulk-offday-border);
+}
+
+.btnAbsent {
+  background-color: var(--color-bulk-absent-bg);
+  color: var(--color-bulk-absent-text);
+  border-color: var(--color-bulk-absent-border);
+}
+
+.timeField {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.noteFrame {
+  flex: 1 1 250px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 2px solid var(--color-note-frame-border);
+  border-radius: var(--radius-md);
+  background-color: var(--color-surface-subtle);
+}
+
+.noteFrameError {
+  border-color: var(--color-danger);
+  background-color: var(--color-danger-soft);
+}
+
+.noteFrameLabel {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--color-text);
+}
+
+.noteFrameInput {
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 8px;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-surface);
+  color: var(--color-text);
+  font-size: 13px;
+}
+
+.noteFrameInput:focus {
+  outline: 2px solid var(--color-primary-ring);
+  border-color: var(--color-primary);
+}
+
+.quickActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.helpLine {
+  margin: 0;
+  font-size: 12px;
+  color: var(--color-text-muted);
+  padding-inline-start: 2px;
+}
+
+.bannerError {
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-danger-border);
+  background-color: var(--color-danger-soft);
+  color: var(--color-danger);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.bannerSuccess {
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-success);
+  background-color: var(--color-success-soft);
+  color: var(--color-success);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.failureList {
+  margin: 6px 0 0;
+  padding-inline-start: 18px;
+  font-size: 12px;
+}
+
+.gridCard {
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.gridScroll {
+  overflow: auto;
+  max-height: clamp(320px, 54vh, 620px);
+}
+
+.gridHeader,
+.gridRow {
+  display: grid;
+  grid-template-columns: 38px 50px minmax(190px, 1.4fr) minmax(175px, 1.2fr) minmax(150px, 1.1fr) minmax(165px, 1fr) minmax(175px, 1fr) minmax(170px, 1.1fr);
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  min-width: 1120px;
+}
+
+.gridHeader {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  background-color: var(--color-surface-subtle);
+  border-bottom: 1px solid var(--color-border-strong);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--color-text-secondary);
+}
+
+.gridRow {
+  min-height: 62px;
+  border-bottom: 1px solid var(--color-border);
+  font-size: 13px;
+}
+
+.gridRow:hover {
+  background-color: var(--color-surface-subtle);
+}
+
+.gridRowSelected {
+  background-color: var(--color-row-selected);
+}
+
+.empCell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.empName {
+  font-weight: 600;
+  color: var(--color-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.empMeta {
+  font-size: 11px;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.shiftCell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.shiftName {
+  font-weight: 600;
+  font-size: 12px;
+  color: var(--color-text);
+}
+
+.shiftTimes {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-muted);
+}
+
+.currentCell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.stagedTag {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border-strong);
+}
+
+.stagedFullDay {
+  background-color: var(--color-success-soft);
+  color: var(--color-success);
+  border-color: var(--color-bulk-fullday-border);
+}
+
+.stagedOffDay {
+  background-color: var(--color-surface-subtle);
+  color: var(--color-text);
+  border-color: var(--color-border-strong);
+}
+
+.stagedAbsent {
+  background-color: var(--color-danger-soft);
+  color: var(--color-danger);
+  border-color: var(--color-danger-border);
+}
+
+.expandBtn {
+  border: 1px solid var(--color-border-strong);
+  background-color: var(--color-surface);
+  color: var(--color-primary);
+  border-radius: var(--radius-sm);
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.expandBtn:hover {
+  background-color: var(--color-primary-soft);
+}
+
+.rowNoteInput {
+  width: 100%;
+  min-height: 30px;
+  padding: 4px 8px;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-surface);
+  color: var(--color-text);
+  font-size: 12px;
+}
+
+.rowNoteInput:focus {
+  outline: 2px solid var(--color-primary-ring);
+  border-color: var(--color-primary);
+}
+
+.subDaysPanel {
+  background-color: var(--color-canvas);
+  border-bottom: 1px solid var(--color-border-strong);
+  padding: 8px 16px 10px 56px;
+  min-width: 1120px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.subDayRow {
+  display: grid;
+  grid-template-columns: 28px 135px 150px 130px 160px 165px 1fr;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+  font-size: 12px;
+}
+
+.subDayDate {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.subDayTag {
+  font-size: 11px;
+  color: var(--color-text-muted);
+}
+
+.statusSelect {
+  min-height: 28px;
+  padding: 2px 6px;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-surface);
+  color: var(--color-text);
+  font-size: 12px;
+}
+
+.paginationRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: 10px 14px;
+  border-top: 1px solid var(--color-border);
+  background-color: var(--color-surface-subtle);
+  font-size: 12px;
+  color: var(--color-text-secondary);
+}
+
+.footerBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: 12px 16px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+  position: sticky;
+  bottom: 0;
+  z-index: 6;
+  box-shadow: var(--color-shadow-sm);
+}
+
+.summaryText {
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text);
+}
+
+.emptyGrid {
+  padding: 36px 16px;
+  text-align: center;
+  color: var(--color-text-muted);
+  font-size: 13px;
+}
+
+.modalBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background-color: var(--color-backdrop);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.modalBox {
+  width: min(460px, 100%);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--color-border-strong);
+  background-color: var(--color-surface);
+  box-shadow: var(--color-shadow-card);
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.modalTitle {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--color-text);
+}
+
+.modalBody {
+  margin: 0;
+  font-size: 13px;
+  color: var(--color-text-secondary);
+  line-height: 1.5;
+}
+
+.modalActions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.monoNum {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 900px) {
+  .overwriteLabel {
+    margin-top: 0;
+  }
+}

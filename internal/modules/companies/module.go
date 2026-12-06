@@ -29,6 +29,10 @@ func NewModule(svc *service.Service, ensureIndexes func(context.Context) error) 
 	}
 }
 
+func (m *Module) SetVaultService(vs *service.VaultService) {
+	m.handler.SetVaultService(vs)
+}
+
 func (m *Module) ID() string             { return "companies" }
 func (m *Module) Name() string           { return "Companies & Tenant Settings" }
 func (m *Module) Dependencies() []string { return nil }
@@ -40,7 +44,8 @@ func (m *Module) Permissions() []module.Permission {
 }
 func (m *Module) MenuEntries() []module.MenuEntry {
 	return []module.MenuEntry{
-		{ID: "company-settings", LabelEN: "Company Settings", LabelAR: "إعدادات الشركة", Path: "/settings", Permission: "companies:settings", Order: 50},
+		{ID: "company-settings", GroupID: "settings", LabelEN: "Company Settings", LabelAR: "إعدادات الشركة", Path: "/settings", Permission: "companies:settings", Order: 50},
+		{ID: "settings-document-vault", GroupID: "settings", LabelEN: "Document Vault", LabelAR: "خزنة المستندات", Icon: "vault", Path: "/settings/document-vault", Permission: "companies:settings", FeatureFlag: "documentVault", Order: 95},
 	}
 }
 func (m *Module) SettingsSchema() []module.SettingField {

@@ -145,8 +145,488 @@ export const BASELINE_MIGRATION_1_0_0: MigrationDefinition = {
   },
 };
 
+export const NEW_MENU_MODULES_1_1_0 = ['leave', 'payroll', 'offboarding', 'projects', 'assets'] as const;
+
+/**
+ * 0002_seed_menu_permissions_1_1_0:
+ * Additive, idempotent batched migration seeding v1.1.0 menu modules,
+ * hideSoonBadges default (false), and menuVersion='1.1.0' on existing companies
+ * without renaming, modifying, or dropping any existing company/employee data.
+ */
+export const MENU_PERMISSIONS_MIGRATION_1_1_0: MigrationDefinition = {
+  id: '0002_seed_menu_permissions_1_1_0',
+  version: '1.1.0',
+  name: 'seed_menu_permissions_and_groups',
+  description: 'Seeds v1.1.0 menu modules (leave, payroll, offboarding, projects, assets), hideSoonBadges default, and menuVersion without modifying live records',
+  batchSize: 100,
+  sourceDigestSeed: 'n1-v1.1.0-seed-menu-permissions-expand-only',
+  async dryRun({ store }) {
+    const snap = await store.exportAllCollections();
+    const companies = snap.companies ?? [];
+    const needingUpdate = companies.filter((c) => {
+      const enabled = Array.isArray(c.enabledModules) ? c.enabledModules.map(String) : [];
+      const missingModule = NEW_MENU_MODULES_1_1_0.some((m) => !enabled.includes(m));
+      const missingHide = c.hideSoonBadges === undefined;
+      const missingVer = c.menuVersion !== '1.1.0';
+      return missingModule || missingHide || missingVer;
+    });
+    return {
+      affectedCount: needingUpdate.length,
+      summary: `Would seed v1.1.0 menu groups & hideSoonBadges default across ${needingUpdate.length} of ${companies.length} companies (additive only).`,
+      details: [
+        `Companies scanned: ${companies.length}`,
+        `Companies needing v1.1.0 menu fields: ${needingUpdate.length}`,
+        `Added optional module IDs (when missing): ${NEW_MENU_MODULES_1_1_0.join(', ')}`,
+        `Added optional field: hideSoonBadges=false, menuVersion='1.1.0'`,
+      ],
+      sampleIds: needingUpdate.slice(0, 5).map((c) => String(c.id || '')),
+    };
+  },
+  async up({ store, batchSize, cursorState }) {
+    const snap = await store.exportAllCollections();
+    const companies = [...(snap.companies ?? [])].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
+    const startIndex = cursorState ? Math.max(0, Number.parseInt(cursorState, 10) || 0) : 0;
+    const effBatch = Math.max(1, batchSize || 100);
+    const slice = companies.slice(startIndex, startIndex + effBatch);
+    const updatedRows: Record<string, unknown>[] = [];
+
+    for (const c of slice) {
+      const existingModules = Array.isArray(c.enabledModules) ? c.enabledModules.map(String) : [];
+      const nextModules = new Set(existingModules);
+      let changed = false;
+      for (const m of NEW_MENU_MODULES_1_1_0) {
+        if (!nextModules.has(m)) {
+          nextModules.add(m);
+          changed = true;
+        }
+      }
+      const nextHideSoon = c.hideSoonBadges === undefined ? false : Boolean(c.hideSoonBadges);
+      if (c.hideSoonBadges === undefined || c.menuVersion !== '1.1.0') {
+        changed = true;
+      }
+      if (changed) {
+        updatedRows.push({
+          ...c,
+          enabledModules: Array.from(nextModules),
+          hideSoonBadges: nextHideSoon,
+          menuVersion: '1.1.0',
+        });
+      }
+    }
+
+    if (updatedRows.length > 0) {
+      await store.importCollectionRecords('companies', updatedRows, { mode: 'merge' });
+    }
+    const nextIdx = Math.min(companies.length, startIndex + slice.length);
+    const done = nextIdx >= companies.length;
+    return {
+      processedCount: nextIdx,
+      totalCount: companies.length,
+      cursorState: done ? undefined : String(nextIdx),
+      done,
+      log: [`Batch [${startIndex}..${nextIdx}] seeded v1.1.0 menu permissions on ${updatedRows.length} company records`],
+    };
+  },
+  async down({ store, batchSize, cursorState }) {
+    const snap = await store.exportAllCollections();
+    const companies = [...(snap.companies ?? [])].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
+    const startIndex = cursorState ? Math.max(0, Number.parseInt(cursorState, 10) || 0) : 0;
+    const effBatch = Math.max(1, batchSize || 100);
+    const slice = companies.slice(startIndex, startIndex + effBatch);
+    const revertedRows: Record<string, unknown>[] = [];
+    const addedSet = new Set<string>(NEW_MENU_MODULES_1_1_0);
+
+    for (const c of slice) {
+      const copy = { ...c };
+      let changed = false;
+      if (Array.isArray(c.enabledModules)) {
+        const filtered = c.enabledModules.map(String).filter((m) => !addedSet.has(m));
+        if (filtered.length !== c.enabledModules.length) {
+          copy.enabledModules = filtered;
+          changed = true;
+        }
+      }
+      if ('menuVersion' in copy) {
+        delete copy.menuVersion;
+        changed = true;
+      }
+      if (copy.hideSoonBadges === false) {
+        delete copy.hideSoonBadges;
+        changed = true;
+      }
+      if (changed) {
+        revertedRows.push(copy);
+      }
+    }
+
+    if (revertedRows.length > 0) {
+      await store.importCollectionRecords('companies', revertedRows, { mode: 'merge' });
+    }
+    const nextIdx = Math.min(companies.length, startIndex + slice.length);
+    const done = nextIdx >= companies.length;
+    return {
+      processedCount: nextIdx,
+      totalCount: companies.length,
+      cursorState: done ? undefined : String(nextIdx),
+      done,
+      log: [`Rollback batch [${startIndex}..${nextIdx}] reverted v1.1.0 menu metadata on ${revertedRows.length} company records`],
+    };
+  },
+};
+
+export const BULK_ATTENDANCE_MIGRATION_1_2_0: MigrationDefinition = {
+  id: '0003_bulk_attendance_1_2_0',
+  version: '1.2.0',
+  name: 'bulk_attendance_company_defaults',
+  description: 'Seeds optional allowFutureBulkAttendance=false and featureFlags.bulk_attendance=true defaults without modifying existing records',
+  batchSize: 100,
+  sourceDigestSeed: 'n2-v1.2.0-bulk-attendance-expand-only',
+  async dryRun({ store }) {
+    const snap = await store.exportAllCollections();
+    const companies = snap.companies ?? [];
+    const needing = companies.filter((c) => {
+      const ff = c.featureFlags && typeof c.featureFlags === 'object' ? (c.featureFlags as Record<string, unknown>) : {};
+      return c.allowFutureBulkAttendance === undefined || ff.bulk_attendance === undefined;
+    });
+    return {
+      affectedCount: needing.length,
+      summary: `Would add optional bulk attendance policy fields across ${needing.length} of ${companies.length} companies (additive only).`,
+      details: [
+        `Companies scanned: ${companies.length}`,
+        `Companies needing v1.2.0 bulk attendance defaults: ${needing.length}`,
+        `Added optional fields: allowFutureBulkAttendance=false, featureFlags.bulk_attendance=true`,
+      ],
+      sampleIds: needing.slice(0, 5).map((c) => String(c.id || '')),
+    };
+  },
+  async up({ store, batchSize, cursorState }) {
+    const snap = await store.exportAllCollections();
+    const companies = [...(snap.companies ?? [])].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
+    const startIndex = cursorState ? Math.max(0, Number.parseInt(cursorState, 10) || 0) : 0;
+    const effBatch = Math.max(1, batchSize || 100);
+    const slice = companies.slice(startIndex, startIndex + effBatch);
+    const updatedRows: Record<string, unknown>[] = [];
+
+    for (const c of slice) {
+      const ff =
+        c.featureFlags && typeof c.featureFlags === 'object'
+          ? ({ ...(c.featureFlags as Record<string, unknown>) })
+          : {};
+      let changed = false;
+      const nextAllowFuture = c.allowFutureBulkAttendance === undefined ? false : Boolean(c.allowFutureBulkAttendance);
+      if (c.allowFutureBulkAttendance === undefined) {
+        changed = true;
+      }
+      if (ff.bulk_attendance === undefined) {
+        ff.bulk_attendance = true;
+        changed = true;
+      }
+      if (changed) {
+        updatedRows.push({
+          ...c,
+          allowFutureBulkAttendance: nextAllowFuture,
+          featureFlags: ff,
+        });
+      }
+    }
+
+    if (updatedRows.length > 0) {
+      await store.importCollectionRecords('companies', updatedRows, { mode: 'merge' });
+    }
+    const nextIdx = Math.min(companies.length, startIndex + slice.length);
+    const done = nextIdx >= companies.length;
+    return {
+      processedCount: nextIdx,
+      totalCount: companies.length,
+      cursorState: done ? undefined : String(nextIdx),
+      done,
+      log: [`Batch [${startIndex}..${nextIdx}] seeded v1.2.0 bulk attendance defaults on ${updatedRows.length} company records`],
+    };
+  },
+  async down({ store, batchSize, cursorState }) {
+    const snap = await store.exportAllCollections();
+    const companies = [...(snap.companies ?? [])].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
+    const startIndex = cursorState ? Math.max(0, Number.parseInt(cursorState, 10) || 0) : 0;
+    const effBatch = Math.max(1, batchSize || 100);
+    const slice = companies.slice(startIndex, startIndex + effBatch);
+    const revertedRows: Record<string, unknown>[] = [];
+
+    for (const c of slice) {
+      const copy: Record<string, unknown> = { ...c };
+      let changed = false;
+      if (copy.allowFutureBulkAttendance === false) {
+        delete copy.allowFutureBulkAttendance;
+        changed = true;
+      }
+      if (copy.featureFlags && typeof copy.featureFlags === 'object') {
+        const ff = { ...(copy.featureFlags as Record<string, unknown>) };
+        if ('bulk_attendance' in ff) {
+          delete ff.bulk_attendance;
+          copy.featureFlags = ff;
+          changed = true;
+        }
+      }
+      if (changed) {
+        revertedRows.push(copy);
+      }
+    }
+
+    if (revertedRows.length > 0) {
+      await store.importCollectionRecords('companies', revertedRows, { mode: 'merge' });
+    }
+    const nextIdx = Math.min(companies.length, startIndex + slice.length);
+    const done = nextIdx >= companies.length;
+    return {
+      processedCount: nextIdx,
+      totalCount: companies.length,
+      cursorState: done ? undefined : String(nextIdx),
+      done,
+      log: [`Rollback batch [${startIndex}..${nextIdx}] reverted v1.2.0 bulk attendance defaults on ${revertedRows.length} company records`],
+    };
+  },
+};
+
+export const ROLES_PERMISSIONS_MIGRATION_1_3_0: MigrationDefinition = createAdditiveFieldMigration({
+  id: '0004_roles_permissions_1_3_0',
+  version: '1.3.0',
+  name: 'roles_permissions_defaults',
+  description: 'Seeds featureFlags.roles_permissions=true default across companies',
+  collection: 'companies',
+  fieldName: 'featureFlags',
+  defaultValue: { roles_permissions: true },
+});
+
+export const ATTENDANCE_SHIFTS_MIGRATION_1_4_0: MigrationDefinition = createAdditiveFieldMigration({
+  id: '0005_attendance_shifts_1_4_0',
+  version: '1.4.0',
+  name: 'attendance_shifts_defaults',
+  description: 'Seeds featureFlags.attendance_shifts=true and attendance_shift_roster=true defaults',
+  collection: 'companies',
+  fieldName: 'featureFlags',
+  defaultValue: { attendance_shifts: true, attendance_shift_roster: true },
+});
+
+/**
+ * 0006_document_vault_1_5_0:
+ * Additive, idempotent migration introducing featureFlags.documentVault=false default
+ * and ensuring existing companies can preserve pre-existing builtin file storage records.
+ */
+export const DOCUMENT_VAULT_MIGRATION_1_5_0: MigrationDefinition = {
+  id: '0006_document_vault_1_5_0',
+  version: '1.5.0',
+  name: 'document_vault_defaults',
+  description: 'Seeds featureFlags.documentVault=false default and prepares per-company document_vault_configs and stored_documents metadata',
+  batchSize: 100,
+  sourceDigestSeed: 'r10-v1.5.0-document-vault-expand-only',
+  async dryRun({ store }) {
+    const snap = await store.exportAllCollections();
+    const companies = snap.companies ?? [];
+    const needing = companies.filter((c) => {
+      const ff = c.featureFlags && typeof c.featureFlags === 'object' ? (c.featureFlags as Record<string, unknown>) : {};
+      return ff.documentVault === undefined;
+    });
+    return {
+      affectedCount: needing.length,
+      summary: `Would initialize featureFlags.documentVault=false across ${needing.length} of ${companies.length} companies without altering existing employee documents.`,
+      details: [
+        `Companies scanned: ${companies.length}`,
+        `Companies needing documentVault flag default: ${needing.length}`,
+        `Existing documents remain stored in built-in storage and fully downloadable`,
+      ],
+      sampleIds: needing.slice(0, 5).map((c) => String(c.id || '')),
+    };
+  },
+  async up({ store, batchSize, cursorState }) {
+    const snap = await store.exportAllCollections();
+    const companies = [...(snap.companies ?? [])].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
+    const startIndex = cursorState ? Math.max(0, Number.parseInt(cursorState, 10) || 0) : 0;
+    const effBatch = Math.max(1, batchSize || 100);
+    const slice = companies.slice(startIndex, startIndex + effBatch);
+    const updatedRows: Record<string, unknown>[] = [];
+
+    for (const c of slice) {
+      const ff =
+        c.featureFlags && typeof c.featureFlags === 'object'
+          ? { ...(c.featureFlags as Record<string, unknown>) }
+          : {};
+      if (ff.documentVault === undefined) {
+        ff.documentVault = false;
+        updatedRows.push({
+          ...c,
+          featureFlags: ff,
+        });
+      }
+    }
+
+    if (updatedRows.length > 0) {
+      await store.importCollectionRecords('companies', updatedRows, { mode: 'merge' });
+    }
+    const nextIdx = Math.min(companies.length, startIndex + slice.length);
+    const done = nextIdx >= companies.length;
+    return {
+      processedCount: nextIdx,
+      totalCount: companies.length,
+      cursorState: done ? undefined : String(nextIdx),
+      done,
+      log: [`Batch [${startIndex}..${nextIdx}] seeded v1.5.0 documentVault defaults on ${updatedRows.length} company records`],
+    };
+  },
+  async down({ store, batchSize, cursorState }) {
+    const snap = await store.exportAllCollections();
+    const companies = [...(snap.companies ?? [])].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
+    const startIndex = cursorState ? Math.max(0, Number.parseInt(cursorState, 10) || 0) : 0;
+    const effBatch = Math.max(1, batchSize || 100);
+    const slice = companies.slice(startIndex, startIndex + effBatch);
+    const revertedRows: Record<string, unknown>[] = [];
+
+    for (const c of slice) {
+      const copy: Record<string, unknown> = { ...c };
+      if (copy.featureFlags && typeof copy.featureFlags === 'object') {
+        const ff = { ...(copy.featureFlags as Record<string, unknown>) };
+        if ('documentVault' in ff) {
+          delete ff.documentVault;
+          copy.featureFlags = ff;
+          revertedRows.push(copy);
+        }
+      }
+    }
+
+    if (revertedRows.length > 0) {
+      await store.importCollectionRecords('companies', revertedRows, { mode: 'merge' });
+    }
+    const nextIdx = Math.min(companies.length, startIndex + slice.length);
+    const done = nextIdx >= companies.length;
+    return {
+      processedCount: nextIdx,
+      totalCount: companies.length,
+      cursorState: done ? undefined : String(nextIdx),
+      done,
+      log: [`Rollback batch [${startIndex}..${nextIdx}] removed documentVault flag from ${revertedRows.length} company records`],
+    };
+  },
+};
+
+export const ASSETS_MODULE_MIGRATION_1_6_0: MigrationDefinition = {
+  id: '0007_assets_module_1_6_0',
+  version: '1.6.0',
+  name: 'assets_module_and_custody_schema',
+  description: 'Seeds featureFlags.assets_module=true, ensures assets module enabled and ProjectLocation/Contractor/Asset defaults without modifying live records',
+  batchSize: 100,
+  sourceDigestSeed: 'assets-v1.6.0-expand-only',
+  async dryRun({ store }) {
+    const snap = await store.exportAllCollections();
+    const companies = snap.companies ?? [];
+    const needing = companies.filter((c) => {
+      const ff = c.featureFlags && typeof c.featureFlags === 'object' ? (c.featureFlags as Record<string, unknown>) : {};
+      const enabled = Array.isArray(c.enabledModules) ? c.enabledModules.map(String) : [];
+      return ff.assets_module === undefined || !enabled.includes('assets');
+    });
+    return {
+      affectedCount: needing.length,
+      summary: `Would initialize v1.6.0 Assets module defaults across ${needing.length} of ${companies.length} companies (additive only).`,
+      details: [
+        `Companies scanned: ${companies.length}`,
+        `Companies needing assets_module defaults: ${needing.length}`,
+        `Existing company, employee, and attendance records preserved untouched`,
+      ],
+      sampleIds: needing.slice(0, 5).map((c) => String(c.id || '')),
+    };
+  },
+  async up({ store, batchSize, cursorState }) {
+    const snap = await store.exportAllCollections();
+    const companies = [...(snap.companies ?? [])].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
+    const startIndex = cursorState ? Math.max(0, Number.parseInt(cursorState, 10) || 0) : 0;
+    const effBatch = Math.max(1, batchSize || 100);
+    const slice = companies.slice(startIndex, startIndex + effBatch);
+    const updatedRows: Record<string, unknown>[] = [];
+
+    for (const c of slice) {
+      const ff =
+        c.featureFlags && typeof c.featureFlags === 'object'
+          ? { ...(c.featureFlags as Record<string, unknown>) }
+          : {};
+      const existingModules = Array.isArray(c.enabledModules) ? c.enabledModules.map(String) : [];
+      const nextModules = new Set(existingModules);
+      let changed = false;
+      if (ff.assets_module === undefined) {
+        ff.assets_module = true;
+        changed = true;
+      }
+      if (ff.menu_assets === undefined) {
+        ff.menu_assets = true;
+        changed = true;
+      }
+      if (!nextModules.has('assets')) {
+        nextModules.add('assets');
+        changed = true;
+      }
+      if (changed) {
+        updatedRows.push({
+          ...c,
+          enabledModules: Array.from(nextModules),
+          featureFlags: ff,
+        });
+      }
+    }
+
+    if (updatedRows.length > 0) {
+      await store.importCollectionRecords('companies', updatedRows, { mode: 'merge' });
+    }
+    const nextIdx = Math.min(companies.length, startIndex + slice.length);
+    const done = nextIdx >= companies.length;
+    return {
+      processedCount: nextIdx,
+      totalCount: companies.length,
+      cursorState: done ? undefined : String(nextIdx),
+      done,
+      log: [`Batch [${startIndex}..${nextIdx}] seeded v1.6.0 Assets module defaults on ${updatedRows.length} company records`],
+    };
+  },
+  async down({ store, batchSize, cursorState }) {
+    const snap = await store.exportAllCollections();
+    const companies = [...(snap.companies ?? [])].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
+    const startIndex = cursorState ? Math.max(0, Number.parseInt(cursorState, 10) || 0) : 0;
+    const effBatch = Math.max(1, batchSize || 100);
+    const slice = companies.slice(startIndex, startIndex + effBatch);
+    const revertedRows: Record<string, unknown>[] = [];
+
+    for (const c of slice) {
+      const copy: Record<string, unknown> = { ...c };
+      if (copy.featureFlags && typeof copy.featureFlags === 'object') {
+        const ff = { ...(copy.featureFlags as Record<string, unknown>) };
+        if ('assets_module' in ff) {
+          delete ff.assets_module;
+          copy.featureFlags = ff;
+          revertedRows.push(copy);
+        }
+      }
+    }
+
+    if (revertedRows.length > 0) {
+      await store.importCollectionRecords('companies', revertedRows, { mode: 'merge' });
+    }
+    const nextIdx = Math.min(companies.length, startIndex + slice.length);
+    const done = nextIdx >= companies.length;
+    return {
+      processedCount: nextIdx,
+      totalCount: companies.length,
+      cursorState: done ? undefined : String(nextIdx),
+      done,
+      log: [`Rollback batch [${startIndex}..${nextIdx}] removed assets_module flag from ${revertedRows.length} company records`],
+    };
+  },
+};
+
 export function buildBuiltinMigrations(): MigrationDefinition[] {
-  return [BASELINE_MIGRATION_1_0_0];
+  return [
+    BASELINE_MIGRATION_1_0_0,
+    MENU_PERMISSIONS_MIGRATION_1_1_0,
+    BULK_ATTENDANCE_MIGRATION_1_2_0,
+    ROLES_PERMISSIONS_MIGRATION_1_3_0,
+    ATTENDANCE_SHIFTS_MIGRATION_1_4_0,
+    DOCUMENT_VAULT_MIGRATION_1_5_0,
+    ASSETS_MODULE_MIGRATION_1_6_0,
+  ];
 }
 
 /**
@@ -750,12 +1230,17 @@ export async function evaluateStartupGate(params: {
   const targetSchemaVersion = statusInfo.targetSchemaVersion;
   const autoBaseline = params.autoBaselineInNonProd ?? !params.isProduction;
 
-  // On clean/dev non-strict startup without any recorded schema version yet,
-  // detect existing/seeded 1.0.0 baseline without touching data if allowed.
-  if (!statusInfo.dbSchemaVersion && autoBaseline && !params.strictGate) {
+  // On clean/dev non-strict startup, bring DB cleanly up to codeVersion without blocking dev workflows.
+  // In production or strict mode, never auto-run migrations; serve maintenance page instead.
+  if (
+    autoBaseline &&
+    !params.strictGate &&
+    !params.isProduction &&
+    (!statusInfo.dbSchemaVersion || compareSemver(statusInfo.dbSchemaVersion, params.codeVersion) < 0)
+  ) {
     await params.runner.runUp({
       executedBy: 'system:baseline-detect',
-      targetVersion: BASELINE_SCHEMA_VERSION,
+      targetVersion: params.codeVersion,
     });
     statusInfo = await params.runner.getStatus();
   }

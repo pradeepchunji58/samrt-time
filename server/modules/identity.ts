@@ -44,6 +44,7 @@ export interface ServerSession {
   email: string;
   fullName: string;
   role: Role;
+  projectScope?: 'all' | 'assigned';
   assignedProjectIds?: string[];
   permissions: string[];
   mustChangePassword: boolean;
@@ -576,18 +577,28 @@ export class PasswordAuthProvider implements AuthProvider {
 }
 
 export function getAllowedProjectIds(
-  principal: { userId: string; role: Role; assignedProjectIds?: string[] },
+  principal: { userId: string; role: Role; projectScope?: 'all' | 'assigned'; assignedProjectIds?: string[] },
   employees: EmployeeRecord[],
 ): Set<string> | null {
   if (
     principal.role === 'SuperAdmin' ||
     principal.role === 'CompanyAdmin' ||
-    principal.role === 'HR'
+    principal.role === 'HR' ||
+    principal.role === 'AssetManager' ||
+    principal.role === 'Auditor' ||
+    principal.projectScope === 'all'
   ) {
     return null; // unrestricted within company
   }
   const emp = employees.find((e) => e.userId === principal.userId);
-  if (principal.role === 'ProjectAdmin' || principal.role === 'ProjectManager') {
+  if (
+    principal.role === 'ProjectAdmin' ||
+    principal.role === 'ProjectManager' ||
+    principal.role === 'ProjectITAdmin' ||
+    principal.role === 'StoreKeeper' ||
+    principal.role === 'DepartmentHead' ||
+    principal.projectScope === 'assigned'
+  ) {
     if (Array.isArray(principal.assignedProjectIds)) {
       return new Set(principal.assignedProjectIds);
     }
@@ -609,7 +620,7 @@ export function getAllowedProjectIds(
     }
     return null;
   }
-  // Employee
+  // Employee / User
   if (emp?.workSiteId) {
     return new Set([emp.workSiteId]);
   }

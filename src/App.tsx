@@ -1,30 +1,21 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, clearAuthMemory, isDirectWorkspace, setActiveCompanyHeader, tryRestoreSession } from './api/client';
+import { api, clearAuthMemory, isDirectWorkspace, setActiveCompanyHeader, tryRestoreSession, type ApiError } from './api/client';
 import { ForcePasswordChangeModal } from './components/ForcePasswordChangeModal';
 import { Layout } from './components/Layout';
-import { PhotoPipelineModal } from './components/PhotoPipelineModal';
-import { RouteGuard } from './components/RouteGuard';
 import { SessionDevicesModal } from './components/SessionDevicesModal';
-import type { Lang } from './i18n/translations';
-import { AttendancePage } from './pages/AttendancePage';
-import { AuditLogPage } from './pages/AuditLogPage';
-import { CompanySettingsPage } from './pages/CompanySettingsPage';
-import { DashboardPage } from './pages/DashboardPage';
-import { EmployeesPage } from './pages/EmployeesPage';
-import { GeofencePage } from './pages/GeofencePage';
-import { HelloPage } from './pages/HelloPage';
-import { InvitationsOnboardingPage } from './pages/InvitationsOnboardingPage';
-import { MonitoringPage } from './pages/MonitoringPage';
-import { SchedulingPage } from './pages/SchedulingPage';
+import { PhotoPipelineModal } from './components/PhotoPipelineModal';
+import { Button } from './components/ui/Button';
+import { Card } from './components/ui/Card';
+import { translations, type Lang } from './i18n/translations';
 import { SetupOrLoginPage } from './pages/SetupOrLoginPage';
-import { SystemUpdatesPage } from './pages/SystemUpdatesPage';
-import { WorkSitesPage } from './pages/WorkSitesPage';
+import { renderRegisteredPage, resolveClientLegacyRoute } from './routes/pageRegistry';
 import type {
   AttendanceRecord,
   AuditEntry,
   Company,
   EmployeeDTO,
   MenuEntry,
+  MenuGroupDTO,
   ModuleDescriptor,
   Principal,
   ThemeMode,
@@ -38,6 +29,11 @@ import {
   subscribeSystemTheme,
 } from './utils/theme';
 
+function readBrowserPathname(): string {
+  if (typeof window === 'undefined') return '/';
+  return window.location.pathname || '/';
+}
+
 export default function App() {
   const [lang, setLang] = useState<Lang>('en');
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => getStoredThemeMode());
@@ -45,10 +41,17 @@ export default function App() {
   const [needsBootstrap, setNeedsBootstrap] = useState(false);
   const [user, setUser] = useState<Principal | null>(null);
   const [menu, setMenu] = useState<MenuEntry[]>([]);
+  const [menuGroups, setMenuGroups] = useState<MenuGroupDTO[]>([]);
+  const [hideSoonBadges, setHideSoonBadges] = useState(false);
   const [modules, setModules] = useState<ModuleDescriptor[]>([]);
   const [companies, setCompanies] = useState<Company[]>([]);
   const [activeCompanyId, setActiveCompanyId] = useState<string>('');
-  const [activePath, setActivePath] = useState<string>('/');
+  const [activePath, setActivePath] = useState<string>(() => readBrowserPathname());
+  const [initialWorkSitesTab, setInitialWorkSitesTab] = useState<'sites' | 'geofences'>(() =>
+    readBrowserPathname().startsWith('/geofence') ? 'geofences' : 'sites',
+  );
+  const [authorizedEntry, setAuthorizedEntry] = useState<MenuEntry | undefined>(undefined);
+  const [routeError, setRouteError] = useState<{ status: number; code?: string; message: string } | null>(null);
 
   const [workSites, setWorkSites] = useState<WorkSite[]>([]);
   const [employees, setEmployees] = useState<EmployeeDTO[]>([]);
@@ -88,46 +91,109 @@ export default function App() {
     [user],
   );
 
-  const loadWorkspaceData = useCallback(async (companyIdOverride?: string) => {
-    setLoadingData(true);
-    try {
-      setActiveCompanyHeader(companyIdOverride || null);
-      const [meRes, modRes, compRes] = await Promise.all([api.me(), api.modules(), api.companies()]);
-      setUser(meRes.user);
-      if (isValidThemeMode(meRes.user.themePreference)) {
-        setThemeMode(meRes.user.themePreference);
-        setStoredThemeMode(meRes.user.themePreference);
-        applyThemeMode(meRes.user.themePreference);
+  const verifyAndCommitPath = useCallback(
+    async (targetRawPath: string, currentRole?: Principal['role'], replaceHistory = false) => {
+      const cleanRaw = (targetRawPath || '/').split('?')[0].replace(/\/+$/, '') || '/';
+      if (cleanRaw === '/geofence') {
+        setInitialWorkSitesTab('geofences');
+      } else if (cleanRaw === '/worksites' || cleanRaw === '/settings/work-sites-geofences') {
+        setInitialWorkSitesTab('sites');
       }
-      setMenu(meRes.menu);
-      setModules(modRes.items);
-      setCompanies(compRes.items);
 
-      const validOverride =
-        companyIdOverride && compRes.items.some((c) => c.id === companyIdOverride) ? companyIdOverride : '';
-      const validMeCid = compRes.items.some((c) => c.id === meRes.user.companyId) ? meRes.user.companyId : '';
-      const effectiveCid = validOverride || validMeCid || compRes.items[0]?.id || meRes.user.companyId;
-      setActiveCompanyId(effectiveCid);
-      setActiveCompanyHeader(effectiveCid || null);
+      const fallbackCanonical = resolveClientLegacyRoute(cleanRaw, currentRole);
+      try {
+        const res = await api.authorizeMenuPath(cleanRaw);
+        setRouteError(null);
+        setAuthorizedEntry(res.entry);
+        setActivePath(res.canonicalPath);
+        if (typeof window !== 'undefined' && window.location.pathname !== res.canonicalPath) {
+          if (replaceHistory || cleanRaw === '/' || res.redirectedFrom) {
+            window.history.replaceState(null, '', res.canonicalPath);
+          } else {
+            window.history.pushState(null, '', res.canonicalPath);
+          }
+        }
+      } catch (err) {
+        const apiErr = err as ApiError;
+        setAuthorizedEntry(undefined);
+        setActivePath(fallbackCanonical);
+        setRouteError({
+          status: apiErr.status || 403,
+          code: apiErr.code,
+          message: apiErr.message || 'Access denied',
+        });
+        if (typeof window !== 'undefined' && window.location.pathname !== fallbackCanonical && !replaceHistory) {
+          window.history.pushState(null, '', fallbackCanonical);
+        }
+      }
+    },
+    [],
+  );
 
-      const enabled = new Set(compRes.items.find((c) => c.id === effectiveCid)?.enabledModules ?? []);
-      const [wsRes, empRes, attRes, auRes] = await Promise.all([
-        enabled.has('worksites') ? api.workSites().catch(() => ({ items: [] })) : Promise.resolve({ items: [] }),
-        enabled.has('employees') ? api.employees().catch(() => ({ items: [] })) : Promise.resolve({ items: [] }),
-        enabled.has('attendance') ? api.attendance().catch(() => ({ items: [] })) : Promise.resolve({ items: [] }),
-        enabled.has('audit')
-          ? api.auditLogs({ limit: 50 }).catch(() => ({ items: [], hasMore: false, nextCursor: undefined }))
-          : Promise.resolve({ items: [], hasMore: false, nextCursor: undefined }),
-      ]);
-      setWorkSites(wsRes.items);
-      setEmployees(empRes.items);
-      setAttendance(attRes.items);
-      setAuditLogs(auRes.items);
-      setAuditNextCursor(auRes.hasMore ? auRes.nextCursor : undefined);
-    } finally {
-      setLoadingData(false);
-    }
-  }, []);
+  const navigate = useCallback(
+    (nextPath: string) => {
+      void verifyAndCommitPath(nextPath, user?.role, false);
+    },
+    [user?.role, verifyAndCommitPath],
+  );
+
+  useEffect(() => {
+    if (!user) return;
+    const onPopState = () => {
+      void verifyAndCommitPath(readBrowserPathname(), user.role, true);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [user, verifyAndCommitPath]);
+
+  const loadWorkspaceData = useCallback(
+    async (companyIdOverride?: string, requestedPathOverride?: string) => {
+      setLoadingData(true);
+      try {
+        setActiveCompanyHeader(companyIdOverride || null);
+        const [meRes, modRes, compRes] = await Promise.all([api.me(), api.modules(), api.companies()]);
+        setUser(meRes.user);
+        if (isValidThemeMode(meRes.user.themePreference)) {
+          setThemeMode(meRes.user.themePreference);
+          setStoredThemeMode(meRes.user.themePreference);
+          applyThemeMode(meRes.user.themePreference);
+        }
+        setMenu(meRes.menu);
+        setMenuGroups(meRes.menuGroups ?? []);
+        setHideSoonBadges(Boolean(meRes.hideSoonBadges));
+        setModules(modRes.items);
+        setCompanies(compRes.items);
+
+        const validOverride =
+          companyIdOverride && compRes.items.some((c) => c.id === companyIdOverride) ? companyIdOverride : '';
+        const validMeCid = compRes.items.some((c) => c.id === meRes.user.companyId) ? meRes.user.companyId : '';
+        const effectiveCid = validOverride || validMeCid || compRes.items[0]?.id || meRes.user.companyId;
+        setActiveCompanyId(effectiveCid);
+        setActiveCompanyHeader(effectiveCid || null);
+
+        const targetPath = requestedPathOverride ?? readBrowserPathname();
+        await verifyAndCommitPath(targetPath, meRes.user.role, true);
+
+        const enabled = new Set(compRes.items.find((c) => c.id === effectiveCid)?.enabledModules ?? []);
+        const [wsRes, empRes, attRes, auRes] = await Promise.all([
+          enabled.has('worksites') ? api.workSites().catch(() => ({ items: [] })) : Promise.resolve({ items: [] }),
+          enabled.has('employees') ? api.employees().catch(() => ({ items: [] })) : Promise.resolve({ items: [] }),
+          enabled.has('attendance') ? api.attendance().catch(() => ({ items: [] })) : Promise.resolve({ items: [] }),
+          enabled.has('audit')
+            ? api.auditLogs({ limit: 50 }).catch(() => ({ items: [], hasMore: false, nextCursor: undefined }))
+            : Promise.resolve({ items: [], hasMore: false, nextCursor: undefined }),
+        ]);
+        setWorkSites(wsRes.items);
+        setEmployees(empRes.items);
+        setAttendance(attRes.items);
+        setAuditLogs(auRes.items);
+        setAuditNextCursor(auRes.hasMore ? auRes.nextCursor : undefined);
+      } finally {
+        setLoadingData(false);
+      }
+    },
+    [verifyAndCommitPath],
+  );
 
   useEffect(() => {
     async function restoreSession() {
@@ -186,17 +252,19 @@ export default function App() {
     }
   }
 
-  async function handleEnterDirectWorkspace(role: 'SuperAdmin' | 'Manager' | 'Employee' = 'SuperAdmin') {
+  async function handleEnterDirectWorkspace(
+    role: 'SuperAdmin' | 'Manager' | 'ProjectAdmin' | 'ProjectManager' | 'Employee' = 'SuperAdmin',
+  ) {
     const directUser = await api.enterDirectWorkspace(role);
     setActiveCompanyHeader(directUser.companyId);
-    await loadWorkspaceData(directUser.companyId);
-    setActivePath('/');
+    const defaultHome = directUser.role === 'Employee' ? '/attendance/my' : '/attendance/dashboard';
+    await loadWorkspaceData(directUser.companyId, defaultHome);
   }
 
   async function handleSelectCompany(companyId: string) {
     setActiveCompanyId(companyId);
     setActiveCompanyHeader(companyId);
-    await loadWorkspaceData(companyId);
+    await loadWorkspaceData(companyId, activePath);
   }
 
   async function handleSearchEmployees(q: string) {
@@ -222,6 +290,10 @@ export default function App() {
     setUser(null);
     setSecurityOpen(false);
     setPhotoModalTarget(null);
+    setRouteError(null);
+    if (typeof window !== 'undefined' && window.location.pathname !== '/') {
+      window.history.replaceState(null, '', '/');
+    }
     setActivePath('/');
   }
 
@@ -250,6 +322,9 @@ export default function App() {
     );
   }
 
+  const t = translations[lang];
+  const fallbackHome = user.role === 'Employee' ? '/attendance/my' : '/attendance/dashboard';
+
   return (
     <>
       <Layout
@@ -259,8 +334,10 @@ export default function App() {
         onChangeTheme={handleChangeTheme}
         user={user}
         menu={menu}
+        menuGroups={menuGroups}
+        hideSoonBadges={hideSoonBadges}
         activePath={activePath}
-        onNavigate={setActivePath}
+        onNavigate={navigate}
         companies={companies}
         activeCompanyId={activeCompanyId}
         onSelectCompany={handleSelectCompany}
@@ -276,125 +353,64 @@ export default function App() {
         }
         onLogout={handleLogout}
       >
-        {activePath === '/' && (
-          <RouteGuard lang={lang} user={user} company={activeCompany} moduleId="attendance" permission="attendance:read">
-            <DashboardPage
-              lang={lang}
-              user={user}
-              workSites={workSites}
-              employees={employees}
-              attendance={attendance}
-              loading={loadingData}
-              onRefresh={() => loadWorkspaceData(activeCompanyId)}
-            />
-          </RouteGuard>
-        )}
-        {activePath === '/monitoring' && (
-          <RouteGuard lang={lang} user={user} company={activeCompany} moduleId="monitoring" permission="monitoring:read">
-            <MonitoringPage lang={lang} user={user} company={activeCompany} workSites={workSites} />
-          </RouteGuard>
-        )}
-        {activePath === '/hello' && (
-          <RouteGuard lang={lang} user={user} company={activeCompany} moduleId="hello" permission="hello:read">
-            <HelloPage lang={lang} />
-          </RouteGuard>
-        )}
-        {activePath === '/attendance' && (
-          <RouteGuard lang={lang} user={user} company={activeCompany} moduleId="attendance" permission="attendance:read">
-            <AttendancePage
-              lang={lang}
-              user={user}
-              company={activeCompany}
-              workSites={workSites}
-              records={attendance}
-              loading={loadingData}
-              onRefresh={() => loadWorkspaceData(activeCompanyId)}
-            />
-          </RouteGuard>
-        )}
-        {activePath === '/scheduling' && (
-          <RouteGuard lang={lang} user={user} company={activeCompany} moduleId="scheduling" permission="scheduling:read">
-            <SchedulingPage lang={lang} user={user} employees={employees} workSites={workSites} />
-          </RouteGuard>
-        )}
-        {activePath === '/geofence' && (
-          <RouteGuard lang={lang} user={user} company={activeCompany} moduleId="geofence" permission="geofence:read">
-            <GeofencePage lang={lang} user={user} workSites={workSites} employees={employees} />
-          </RouteGuard>
-        )}
-        {activePath === '/employees' && (
-          <RouteGuard lang={lang} user={user} company={activeCompany} moduleId="employees" permission="employees:read">
-            <EmployeesPage
-              lang={lang}
-              user={user}
-              employees={employees}
-              workSites={workSites}
-              loading={loadingData}
-              onSearch={handleSearchEmployees}
-              onRefresh={() => loadWorkspaceData(activeCompanyId)}
-            />
-          </RouteGuard>
-        )}
-        {activePath === '/invitations' && (
-          <RouteGuard lang={lang} user={user} company={activeCompany} moduleId="invitations" permission="invitations:read">
-            <InvitationsOnboardingPage
-              lang={lang}
-              user={user}
-              workSites={workSites}
-              employees={employees}
-              onRefreshWorkspace={() => void loadWorkspaceData(activeCompanyId)}
-            />
-          </RouteGuard>
-        )}
-        {activePath === '/worksites' && (
-          <RouteGuard lang={lang} user={user} company={activeCompany} moduleId="worksites" permission="worksites:read">
-            <WorkSitesPage
-              lang={lang}
-              user={user}
-              company={activeCompany}
-              workSites={workSites}
-              employees={employees}
-              loading={loadingData}
-              onRefresh={() => loadWorkspaceData(activeCompanyId)}
-            />
-          </RouteGuard>
-        )}
-        {activePath === '/settings' && activeCompany && (
-          <RouteGuard lang={lang} user={user} company={activeCompany} moduleId="companies" permission="companies:settings">
-            <CompanySettingsPage
-              lang={lang}
-              user={user}
-              company={activeCompany}
-              modules={modules}
-              onUpdated={(switchCompanyId) => loadWorkspaceData(switchCompanyId || activeCompanyId)}
-            />
-          </RouteGuard>
-        )}
-        {activePath === '/audit' && (
-          <RouteGuard lang={lang} user={user} company={activeCompany} moduleId="audit" permission="audit:read">
-            <AuditLogPage
-              lang={lang}
-              entries={auditLogs}
-              loading={loadingData}
-              hasMore={Boolean(auditNextCursor)}
-              onLoadMore={handleLoadMoreAudit}
-            />
-          </RouteGuard>
-        )}
-        {activePath === '/system/updates' && (
-          <SystemUpdatesPage
-            lang={lang}
-            user={user}
-            companies={companies}
-            onRefreshWorkspace={() => loadWorkspaceData(activeCompanyId)}
-          />
+        {routeError ? (
+          <Card title={routeError.status === 404 ? t.moduleUnavailableTitle : t.accessDeniedTitle}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <p style={{ margin: 0, color: 'var(--color-text-secondary)', fontSize: 13 }}>
+                {routeError.message || (routeError.status === 404 ? t.moduleUnavailableBody : t.accessDeniedBody)}
+              </p>
+              <div>
+                <Button size="sm" variant="secondary" onClick={() => navigate(fallbackHome)}>
+                  {user.role === 'Employee'
+                    ? lang === 'ar'
+                      ? 'الانتقال إلى حضوري'
+                      : 'Go to My Attendance'
+                    : lang === 'ar'
+                      ? 'العودة إلى لوحة الحضور'
+                      : 'Go to Attendance Dashboard'}
+                </Button>
+              </div>
+            </div>
+          </Card>
+        ) : (
+          renderRegisteredPage(
+            activePath,
+            {
+              lang,
+              user,
+              company: activeCompany,
+              companies,
+              activeCompanyId,
+              modules,
+              menu,
+              workSites,
+              employees,
+              attendance,
+              auditLogs,
+              auditHasMore: Boolean(auditNextCursor),
+              loadingData,
+              initialWorkSitesTab,
+              onNavigate: navigate,
+              onRefresh: (cid) => void loadWorkspaceData(cid || activeCompanyId, activePath),
+              onSearchEmployees: (q) => void handleSearchEmployees(q),
+              onLoadMoreAudit: () => void handleLoadMoreAudit(),
+              onOpenPhoto: () =>
+                setPhotoModalTarget({
+                  userId: 'me',
+                  name: user.fullName,
+                  currentPhotoUrl: user.processedPhotoUrl,
+                }),
+              onOpenSecurity: () => setSecurityOpen(true),
+            },
+            authorizedEntry,
+          )
         )}
       </Layout>
 
       <ForcePasswordChangeModal
         lang={lang}
         open={Boolean(user.mustChangePassword)}
-        onChanged={() => void loadWorkspaceData(activeCompanyId)}
+        onChanged={() => void loadWorkspaceData(activeCompanyId, activePath)}
         onLogout={() => void handleLogout()}
       />
 
@@ -411,7 +427,7 @@ export default function App() {
         currentPhotoUrl={photoModalTarget?.currentPhotoUrl}
         canHrManage={['SuperAdmin', 'CompanyAdmin', 'HR'].includes(user.role)}
         onClose={() => setPhotoModalTarget(null)}
-        onCompleted={() => void loadWorkspaceData(activeCompanyId)}
+        onCompleted={() => void loadWorkspaceData(activeCompanyId, activePath)}
       />
     </>
   );

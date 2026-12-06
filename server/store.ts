@@ -2,6 +2,42 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { FieldCipher, hashPassword, uuidv7 } from './crypto.ts';
 import { BASELINE_SCHEMA_VERSION, defaultFeatureFlagsMap } from './version.ts';
+import type { CompanyRole, CompanyPermissionMatrix } from './modules/rbac.ts';
+export type { CompanyRole, CompanyPermissionMatrix };
+import { createSeedRolesForCompany } from './modules/rbac.ts';
+import type { DocumentVaultConfigRecord, StoredDocumentRecord, VaultProvider } from './modules/document-vault.ts';
+export type { DocumentVaultConfigRecord, StoredDocumentRecord, VaultProvider };
+
+import type {
+  AssetActivityRecord,
+  AssetAuditCycle,
+  AssetAuditEntry,
+  AssetCategory,
+  AssetConfig,
+  AssetCustodyRecord,
+  AssetDocumentRecord,
+  AssetRecord,
+  AssetRequestRecord,
+  AssetServiceRecord,
+  AssetStatusHistoryRecord,
+  Contractor,
+  ProjectLocation,
+} from './modules/assets.ts';
+export type {
+  AssetActivityRecord,
+  AssetAuditCycle,
+  AssetAuditEntry,
+  AssetCategory,
+  AssetConfig,
+  AssetCustodyRecord,
+  AssetDocumentRecord,
+  AssetRecord,
+  AssetRequestRecord,
+  AssetServiceRecord,
+  AssetStatusHistoryRecord,
+  Contractor,
+  ProjectLocation,
+};
 
 export type Role =
   | 'SuperAdmin'
@@ -10,7 +46,13 @@ export type Role =
   | 'ProjectManager'
   | 'HR'
   | 'Manager'
-  | 'Employee';
+  | 'Employee'
+  | 'User'
+  | 'AssetManager'
+  | 'StoreKeeper'
+  | 'ProjectITAdmin'
+  | 'DepartmentHead'
+  | 'Auditor';
 export type ThemePreference = 'light' | 'dark' | 'system';
 
 export const DEFAULT_APP_NAME = 'Workspace';
@@ -33,6 +75,40 @@ export interface ShiftConfig {
   startLocal: string;
   endLocal: string;
   graceMinutes: number;
+}
+
+export interface CompanyShift {
+  id: string;
+  companyId: string;
+  code: string;
+  nameEn: string;
+  nameAr: string;
+  type: 'day' | 'night' | 'flexible';
+  startLocal: string;
+  endLocal: string;
+  crossMidnight: boolean;
+  graceMinutes: number;
+  overtimeAllowed: boolean;
+  effectiveFrom: string;
+  effectiveTo?: string;
+  workSiteId?: string;
+  active: boolean;
+  createdAtUtc: string;
+  updatedAtUtc?: string;
+}
+
+export interface ShiftRosterAssignment {
+  id: string;
+  companyId: string;
+  employeeId: string;
+  employeeName: string;
+  shiftId: string;
+  shiftCode: string;
+  workDateLocal: string;
+  status: 'draft' | 'published' | 'off' | 'locked';
+  assignedBy: string;
+  assignedByName: string;
+  updatedAtUtc: string;
 }
 
 export interface SignInPolicy {
@@ -141,6 +217,9 @@ export interface Company {
   photoSettings?: PhotoSettings;
   attendanceWorkflow?: AttendanceWorkflowConfig;
   featureFlags?: Record<string, boolean>;
+  hideSoonBadges?: boolean;
+  allowFutureBulkAttendance?: boolean;
+  menuVersion?: string;
   createdAtUtc: string;
   updatedAtUtc: string;
 }
@@ -216,6 +295,11 @@ export function withCompanyLogoUrl(c: Company): Company {
       ...(c.attendanceWorkflow ?? {}),
     },
     featureFlags: defaultFeatureFlagsMap(c.featureFlags),
+    hideSoonBadges: Boolean(c.hideSoonBadges),
+    ...(c.allowFutureBulkAttendance !== undefined
+      ? { allowFutureBulkAttendance: Boolean(c.allowFutureBulkAttendance) }
+      : {}),
+    menuVersion: c.menuVersion,
   };
   if (c.logoFileId) {
     const version = c.logoVersion || 1;
@@ -322,6 +406,8 @@ export interface EmployeeRecord {
   photoChinCropRatio?: number;
   photoProcessorName?: string;
   workSiteId: string;
+  employeeType?: 'TDC' | 'Contractor';
+  contractorId?: string;
   managerId?: string;
   joiningDate?: string;
   shiftId?: string;
@@ -398,6 +484,11 @@ export const ALL_DEFAULT_MODULES = [
   'employees',
   'scheduling',
   'attendance',
+  'leave',
+  'payroll',
+  'offboarding',
+  'projects',
+  'assets',
   'geofence',
   'monitoring',
   'audit',
@@ -499,6 +590,17 @@ export interface AttendanceRecord {
   remoteNote: string;
   workedMinutes: number;
   source?: 'web' | 'mobile' | 'manual' | 'biometric' | 'kiosk' | 'qr';
+  sourceLabel?: string;
+  workDateLocal?: string;
+  bulkStatus?: 'Full Day' | 'Off Day' | 'Absent';
+  bulkBatchId?: string;
+  bulkActorUserId?: string;
+  bulkActorName?: string;
+  bulkSavedAtUtc?: string;
+  idempotencyKey?: string;
+  supersededAtUtc?: string;
+  supersededById?: string;
+  supersededByUserId?: string;
   fieldActivityId?: string;
   fieldActivityCategory?: 'Field visit' | 'Government office' | 'Client site' | 'Other';
   fieldActivityStatus?: 'pending' | 'approved' | 'rejected';
@@ -606,6 +708,8 @@ export interface DataStore {
       photoProcessorName?: string;
       department?: string;
       workSiteId?: string;
+      employeeType?: 'TDC' | 'Contractor';
+      contractorId?: string | null;
       role?: Role;
       assignedProjectIds?: string[];
     },
@@ -641,7 +745,114 @@ export interface DataStore {
     records: Record<string, unknown>[],
     opts?: { mode?: 'replace' | 'merge'; companyIdFilter?: string },
   ): Promise<number>;
+  listCompanyRoles(companyId: string): Promise<CompanyRole[]>;
+  getCompanyRoleById(companyId: string, roleId: string): Promise<CompanyRole | null>;
+  createCompanyRole(role: CompanyRole): Promise<void>;
+  updateCompanyRole(role: CompanyRole): Promise<void>;
+  deleteCompanyRole(companyId: string, roleId: string): Promise<boolean>;
+  getCompanyPermissionMatrix(companyId: string): Promise<CompanyPermissionMatrix | null>;
+  saveCompanyPermissionMatrix(matrix: CompanyPermissionMatrix): Promise<void>;
+
+  listCompanyShifts(companyId: string): Promise<CompanyShift[]>;
+  getCompanyShiftById(companyId: string, shiftId: string): Promise<CompanyShift | null>;
+  createCompanyShift(shift: CompanyShift): Promise<void>;
+  updateCompanyShift(shift: CompanyShift): Promise<void>;
+  deleteCompanyShift(companyId: string, shiftId: string): Promise<boolean>;
+
+  listShiftRoster(companyId: string, monthStr?: string): Promise<ShiftRosterAssignment[]>;
+  upsertShiftRoster(assignment: ShiftRosterAssignment): Promise<void>;
+
+  listDocumentVaultConfigs(companyId: string): Promise<DocumentVaultConfigRecord[]>;
+  getDocumentVaultConfig(companyId: string, provider: VaultProvider): Promise<DocumentVaultConfigRecord | null>;
+  upsertDocumentVaultConfig(record: DocumentVaultConfigRecord): Promise<void>;
+  deleteDocumentVaultConfig(companyId: string, provider: VaultProvider): Promise<boolean>;
+
+  listStoredDocuments(companyId: string, filter?: { employeeId?: string; docType?: string }): Promise<StoredDocumentRecord[]>;
+  getStoredDocumentById(companyId: string, docId: string): Promise<StoredDocumentRecord | null>;
+  getStoredDocumentByLegacyFileId(companyId: string, legacyFileId: string): Promise<StoredDocumentRecord | null>;
+  createStoredDocument(doc: StoredDocumentRecord): Promise<void>;
+  updateStoredDocument(doc: StoredDocumentRecord): Promise<void>;
+
+  getAssetConfig(companyId: string): Promise<AssetConfig | null>;
+  saveAssetConfig(config: AssetConfig): Promise<void>;
+
+  listAssetCategories(companyId: string): Promise<AssetCategory[]>;
+  upsertAssetCategory(cat: AssetCategory): Promise<void>;
+  deleteAssetCategory(companyId: string, categoryId: string): Promise<boolean>;
+
+  listProjectLocations(companyId: string, projectId?: string): Promise<ProjectLocation[]>;
+  upsertProjectLocation(loc: ProjectLocation): Promise<void>;
+  deleteProjectLocation(companyId: string, locationId: string): Promise<boolean>;
+
+  listContractors(companyId: string): Promise<Contractor[]>;
+  upsertContractor(contractor: Contractor): Promise<void>;
+  deleteContractor(companyId: string, contractorId: string): Promise<boolean>;
+
+  listAssets(companyId: string): Promise<AssetRecord[]>;
+  getAssetById(companyId: string, assetId: string): Promise<AssetRecord | null>;
+  findAssetByQrToken(qrToken: string): Promise<AssetRecord | null>;
+  upsertAsset(asset: AssetRecord): Promise<void>;
+  deleteAsset(companyId: string, assetId: string): Promise<boolean>;
+
+  listAssetCustodies(companyId: string, assetId?: string): Promise<AssetCustodyRecord[]>;
+  upsertAssetCustody(custody: AssetCustodyRecord): Promise<void>;
+
+  listAssetStatusHistory(companyId: string, assetId?: string): Promise<AssetStatusHistoryRecord[]>;
+  appendAssetStatusHistory(rec: AssetStatusHistoryRecord): Promise<void>;
+
+  listAssetServices(companyId: string, assetId?: string): Promise<AssetServiceRecord[]>;
+  upsertAssetService(svc: AssetServiceRecord): Promise<void>;
+  deleteAssetService(companyId: string, serviceId: string): Promise<boolean>;
+
+  listAssetDocuments(companyId: string, assetId?: string): Promise<AssetDocumentRecord[]>;
+  upsertAssetDocument(doc: AssetDocumentRecord): Promise<void>;
+  deleteAssetDocument(companyId: string, docId: string): Promise<boolean>;
+
+  listAssetAuditCycles(companyId: string): Promise<AssetAuditCycle[]>;
+  upsertAssetAuditCycle(cycle: AssetAuditCycle): Promise<void>;
+  listAssetAuditEntries(companyId: string, cycleId?: string): Promise<AssetAuditEntry[]>;
+  upsertAssetAuditEntry(entry: AssetAuditEntry): Promise<void>;
+
+  listAssetActivities(companyId: string, assetId?: string): Promise<AssetActivityRecord[]>;
+  appendAssetActivity(act: AssetActivityRecord): Promise<void>;
+
+  listAssetRequests(companyId: string): Promise<AssetRequestRecord[]>;
+  upsertAssetRequest(req: AssetRequestRecord): Promise<void>;
+
   clearCollections(opts?: { companyIdFilter?: string }): Promise<void>;
+}
+
+export interface MenuEntryDescriptor {
+  id: string;
+  moduleId?: string;
+  groupId: string;
+  groupLabelEn: string;
+  groupLabelAr: string;
+  groupIcon: string;
+  groupOrder: number;
+  subGroup?: string;
+  subGroupAr?: string;
+  labelEn: string;
+  labelAr: string;
+  icon: string;
+  path: string;
+  permission: string;
+  defaultRoles?: Role[];
+  featureFlag?: string;
+  status: 'built' | 'placeholder';
+  hidden?: boolean;
+  order: number;
+}
+
+export interface MenuGroupDTO {
+  groupId: string;
+  labelEn: string;
+  labelAr: string;
+  icon: string;
+  order: number;
+  subGroup?: string;
+  subGroupAr?: string;
+  items: MenuEntryDescriptor[];
 }
 
 export interface ModuleDescriptor {
@@ -649,14 +860,28 @@ export interface ModuleDescriptor {
   name: string;
   dependencies: string[];
   permissions: { code: string; description: string }[];
-  menuEntries: {
-    id: string;
-    labelEn: string;
-    labelAr: string;
-    path: string;
-    permission: string;
-    order: number;
-  }[];
+  menuEntries: MenuEntryDescriptor[];
+}
+
+export const LEGACY_ROUTE_REDIRECTS: Record<string, string> = {
+  '/monitoring': '/projects/dashboard',
+  '/attendance': '/attendance/records',
+  '/scheduling': '/attendance/time-policy',
+  '/geofence': '/settings/work-sites-geofences',
+  '/employees': '/teams/employees',
+  '/invitations': '/onboarding/dashboard',
+  '/worksites': '/settings/work-sites-geofences',
+  '/settings': '/settings/company-profile',
+  '/assets': '/assets/dashboard',
+  '/assets/register': '/assets/list',
+};
+
+export function resolveLegacyRoute(rawPath: string, role?: Role): string {
+  const clean = (rawPath || '/').split('?')[0].replace(/\/+$/, '') || '/';
+  if (clean === '/') {
+    return role === 'Employee' ? '/attendance/my' : '/attendance/dashboard';
+  }
+  return LEGACY_ROUTE_REDIRECTS[clean] || clean;
 }
 
 export const REGISTERED_MODULES: ModuleDescriptor[] = [
@@ -665,11 +890,75 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
     name: 'Companies & Tenant Settings',
     dependencies: [],
     permissions: [
-      { code: 'companies:read', description: 'View company configuration' },
+      { code: 'companies:read', description: 'View company configuration and access roles' },
       { code: 'companies:settings', description: 'Update company timezone, weekend, retention, and modules' },
     ],
     menuEntries: [
-      { id: 'company-settings', labelEn: 'Company profile', labelAr: 'ملف الشركة', path: '/settings', permission: 'companies:settings', order: 90 },
+      {
+        id: 'settings-company-profile',
+        groupId: 'settings',
+        groupLabelEn: 'Settings',
+        groupLabelAr: 'الإعدادات',
+        groupIcon: 'settings',
+        groupOrder: 90,
+        labelEn: 'Company Profile',
+        labelAr: 'ملف الشركة',
+        icon: 'building',
+        path: '/settings/company-profile',
+        permission: 'companies:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR'],
+        status: 'built',
+        order: 91,
+      },
+      {
+        id: 'settings-email',
+        groupId: 'settings',
+        groupLabelEn: 'Settings',
+        groupLabelAr: 'الإعدادات',
+        groupIcon: 'settings',
+        groupOrder: 90,
+        labelEn: 'Email (SMTP)',
+        labelAr: 'البريد الإلكتروني',
+        icon: 'mail',
+        path: '/settings/email',
+        permission: 'companies:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR'],
+        status: 'built',
+        order: 93,
+      },
+      {
+        id: 'settings-roles',
+        groupId: 'settings',
+        groupLabelEn: 'Settings',
+        groupLabelAr: 'الإعدادات',
+        groupIcon: 'settings',
+        groupOrder: 90,
+        labelEn: 'Roles and Access',
+        labelAr: 'الأدوار والصلاحيات',
+        icon: 'shield',
+        path: '/settings/roles-access',
+        permission: 'companies:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR'],
+        status: 'built',
+        order: 94,
+      },
+      {
+        id: 'settings-document-vault',
+        groupId: 'settings',
+        groupLabelEn: 'Settings',
+        groupLabelAr: 'الإعدادات',
+        groupIcon: 'settings',
+        groupOrder: 90,
+        labelEn: 'Document Vault',
+        labelAr: 'خزنة المستندات',
+        icon: 'lock',
+        path: '/settings/document-vault',
+        permission: 'companies:settings',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin'],
+        featureFlag: 'documentVault',
+        status: 'built',
+        order: 94.5,
+      },
     ],
   },
   {
@@ -683,51 +972,113 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
     menuEntries: [],
   },
   {
-    id: 'invitations',
-    name: 'Invitations & Employee Onboarding',
-    dependencies: ['companies', 'auth'],
-    permissions: [
-      { code: 'invitations:read', description: 'View invitation allowlist and onboarding queue' },
-      { code: 'invitations:write', description: 'Create/import invitations, issue activation codes, and review onboarding' },
-    ],
-    menuEntries: [
-      { id: 'invitations', labelEn: 'Onboarding & Invites', labelAr: 'الدعوات والتهيئة', path: '/invitations', permission: 'invitations:read', order: 55 },
-    ],
-  },
-  {
     id: 'worksites',
-    name: 'Work Sites',
+    name: 'Work Sites & Geofence Zones',
     dependencies: ['companies'],
     permissions: [
       { code: 'worksites:read', description: 'View office and remote-area work sites' },
       { code: 'worksites:write', description: 'Create and configure work sites' },
     ],
     menuEntries: [
-      { id: 'worksites', labelEn: 'Work sites', labelAr: 'مواقع العمل', path: '/worksites', permission: 'worksites:read', order: 60 },
+      {
+        id: 'settings-sites-geofences',
+        groupId: 'settings',
+        groupLabelEn: 'Settings',
+        groupLabelAr: 'الإعدادات',
+        groupIcon: 'settings',
+        groupOrder: 90,
+        labelEn: 'Work Sites and Geofence Zones',
+        labelAr: 'مواقع العمل والنطاقات الجغرافية',
+        icon: 'mapPin',
+        path: '/settings/work-sites-geofences',
+        permission: 'worksites:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin'],
+        status: 'built',
+        order: 92,
+      },
     ],
   },
   {
     id: 'employees',
-    name: 'Employees & Encrypted PII',
+    name: 'Teams & Employees',
     dependencies: ['companies', 'worksites'],
     permissions: [
       { code: 'employees:read', description: 'View and search employee directory' },
       { code: 'employees:write', description: 'Onboard employees with encrypted PII and consent' },
     ],
     menuEntries: [
-      { id: 'employees', labelEn: 'Employees', labelAr: 'الموظفون', path: '/employees', permission: 'employees:read', order: 50 },
-    ],
-  },
-  {
-    id: 'scheduling',
-    name: 'Scheduling, Roster & Ramadan Rules',
-    dependencies: ['companies', 'employees'],
-    permissions: [
-      { code: 'scheduling:read', description: 'View shifts, roster calendar, holidays, and Ramadan schedules' },
-      { code: 'scheduling:write', description: 'Create shifts, assign schedules, publish rosters, and approve swaps' },
-    ],
-    menuEntries: [
-      { id: 'scheduling', labelEn: 'Scheduling', labelAr: 'الجداول والورديات', path: '/scheduling', permission: 'scheduling:read', order: 35 },
+      {
+        id: 'teams-employees-all',
+        groupId: 'teams',
+        groupLabelEn: 'Teams',
+        groupLabelAr: 'الفرق',
+        groupIcon: 'users',
+        groupOrder: 10,
+        subGroup: 'Employees',
+        subGroupAr: 'الموظفون',
+        labelEn: 'All employees',
+        labelAr: 'جميع الموظفين',
+        icon: 'users',
+        path: '/teams/employees',
+        permission: 'employees:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager'],
+        status: 'built',
+        order: 11,
+      },
+      {
+        id: 'teams-employees-add',
+        groupId: 'teams',
+        groupLabelEn: 'Teams',
+        groupLabelAr: 'الفرق',
+        groupIcon: 'users',
+        groupOrder: 10,
+        subGroup: 'Employees',
+        subGroupAr: 'الموظفون',
+        labelEn: 'Add employee',
+        labelAr: 'إضافة موظف',
+        icon: 'userPlus',
+        path: '/teams/employees/add',
+        permission: 'employees:write',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR'],
+        status: 'built',
+        order: 12,
+      },
+      {
+        id: 'teams-employees-documents',
+        groupId: 'teams',
+        groupLabelEn: 'Teams',
+        groupLabelAr: 'الفرق',
+        groupIcon: 'users',
+        groupOrder: 10,
+        subGroup: 'Employees',
+        subGroupAr: 'الموظفون',
+        labelEn: 'Documents',
+        labelAr: 'المستندات',
+        icon: 'fileText',
+        path: '/teams/employees/documents',
+        permission: 'employees:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR'],
+        status: 'built',
+        order: 13,
+      },
+      {
+        id: 'teams-employees-profile-updates',
+        groupId: 'teams',
+        groupLabelEn: 'Teams',
+        groupLabelAr: 'الفرق',
+        groupIcon: 'users',
+        groupOrder: 10,
+        subGroup: 'Employees',
+        subGroupAr: 'الموظفون',
+        labelEn: 'Profile updates',
+        labelAr: 'تحديثات الملف الشخصي',
+        icon: 'userCheck',
+        path: '/teams/employees/profile-updates',
+        permission: 'employees:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR'],
+        status: 'built',
+        order: 14,
+      },
     ],
   },
   {
@@ -737,25 +1088,621 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
     permissions: [
       { code: 'attendance:read', description: 'View attendance punches and daily timeline' },
       { code: 'attendance:checkin', description: 'Check in, break, and check out' },
+      { code: 'attendance.bulk', description: 'Bulk mark or replace attendance across multiple employees and days' },
       { code: 'attendance:review', description: 'Approve/reject punches, lock payroll months, and run auto-close' },
       { code: 'attendance:approve_stage1', description: 'Stage 1 project daily attendance approval and bulk verification' },
       { code: 'attendance:approve_stage2', description: 'Stage 2 project manager period approval, return, and field activity decisions' },
     ],
     menuEntries: [
-      { id: 'dashboard', labelEn: 'Overview', labelAr: 'نظرة عامة', path: '/', permission: 'attendance:read', order: 10 },
-      { id: 'attendance', labelEn: 'Attendance Log', labelAr: 'سجل الحضور', path: '/attendance', permission: 'attendance:read', order: 25 },
+      {
+        id: 'attendance-dashboard',
+        groupId: 'attendance',
+        groupLabelEn: 'Attendance',
+        groupLabelAr: 'الحضور',
+        groupIcon: 'clock',
+        groupOrder: 20,
+        labelEn: 'Attendance Dashboard',
+        labelAr: 'لوحة الحضور',
+        icon: 'layoutDashboard',
+        path: '/attendance/dashboard',
+        permission: 'attendance:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager'],
+        status: 'built',
+        order: 20,
+      },
+      {
+        id: 'attendance-my',
+        groupId: 'attendance',
+        groupLabelEn: 'Attendance',
+        groupLabelAr: 'الحضور',
+        groupIcon: 'clock',
+        groupOrder: 20,
+        labelEn: 'My Attendance',
+        labelAr: 'حضوري',
+        icon: 'clock',
+        path: '/attendance/my',
+        permission: 'attendance:checkin',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager', 'Employee'],
+        status: 'built',
+        order: 21,
+      },
+      {
+        id: 'attendance-list',
+        groupId: 'attendance',
+        groupLabelEn: 'Attendance',
+        groupLabelAr: 'الحضور',
+        groupIcon: 'clock',
+        groupOrder: 20,
+        labelEn: 'Attendances',
+        labelAr: 'سجلات الحضور',
+        icon: 'listChecks',
+        path: '/attendance/records',
+        permission: 'attendance:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager'],
+        status: 'built',
+        order: 22,
+      },
+      {
+        id: 'attendance-bulk',
+        groupId: 'attendance',
+        groupLabelEn: 'Attendance',
+        groupLabelAr: 'الحضور',
+        groupIcon: 'clock',
+        groupOrder: 20,
+        labelEn: 'Bulk Attendance',
+        labelAr: 'التحضير الجماعي',
+        icon: 'checkSquare',
+        path: '/attendance/bulk',
+        permission: 'attendance.bulk',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager'],
+        featureFlag: 'bulk_attendance',
+        status: 'built',
+        order: 23,
+      },
+      {
+        id: 'attendance-shifts',
+        groupId: 'attendance',
+        groupLabelEn: 'Attendance',
+        groupLabelAr: 'الحضور',
+        groupIcon: 'clock',
+        groupOrder: 20,
+        labelEn: 'Shifts',
+        labelAr: 'الورديات',
+        icon: 'calendarDays',
+        path: '/attendance/shifts',
+        permission: 'scheduling:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin'],
+        featureFlag: 'attendance_shifts',
+        status: 'built',
+        order: 23.5,
+      },
+      {
+        id: 'attendance-shift-roster',
+        groupId: 'attendance',
+        groupLabelEn: 'Attendance',
+        groupLabelAr: 'الحضور',
+        groupIcon: 'clock',
+        groupOrder: 20,
+        labelEn: 'Shift Roster',
+        labelAr: 'جدول الورديات',
+        icon: 'table',
+        path: '/attendance/shift-roster',
+        permission: 'scheduling:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager'],
+        featureFlag: 'attendance_shift_roster',
+        status: 'built',
+        order: 23.6,
+      },
+      {
+        id: 'attendance-requests',
+        groupId: 'attendance',
+        groupLabelEn: 'Attendance',
+        groupLabelAr: 'الحضور',
+        groupIcon: 'clock',
+        groupOrder: 20,
+        labelEn: 'Attendance Requests',
+        labelAr: 'طلبات الحضور',
+        icon: 'fileCheck',
+        path: '/attendance/requests',
+        permission: 'attendance:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager'],
+        status: 'built',
+        order: 24,
+      },
+      {
+        id: 'attendance-logs',
+        groupId: 'attendance',
+        groupLabelEn: 'Attendance',
+        groupLabelAr: 'الحضور',
+        groupIcon: 'clock',
+        groupOrder: 20,
+        labelEn: 'Check-in/Check-out Logs',
+        labelAr: 'سجل الدخول والخروج',
+        icon: 'fingerprint',
+        path: '/attendance/logs',
+        permission: 'attendance:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager'],
+        status: 'built',
+        order: 25,
+      },
+      {
+        id: 'attendance-late',
+        groupId: 'attendance',
+        groupLabelEn: 'Attendance',
+        groupLabelAr: 'الحضور',
+        groupIcon: 'clock',
+        groupOrder: 20,
+        labelEn: 'Late Arrivals',
+        labelAr: 'المتأخرون',
+        icon: 'alertTriangle',
+        path: '/attendance/late-arrivals',
+        permission: 'attendance:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager'],
+        status: 'built',
+        order: 26,
+      },
+      {
+        id: 'attendance-early',
+        groupId: 'attendance',
+        groupLabelEn: 'Attendance',
+        groupLabelAr: 'الحضور',
+        groupIcon: 'clock',
+        groupOrder: 20,
+        labelEn: 'Early Departures',
+        labelAr: 'المغادرون مبكراً',
+        icon: 'logOut',
+        path: '/attendance/early-departures',
+        permission: 'attendance:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager'],
+        status: 'built',
+        order: 27,
+      },
+      {
+        id: 'attendance-monthly',
+        groupId: 'attendance',
+        groupLabelEn: 'Attendance',
+        groupLabelAr: 'الحضور',
+        groupIcon: 'clock',
+        groupOrder: 20,
+        labelEn: 'Monthly Summary',
+        labelAr: 'الملخص الشهري',
+        icon: 'barChart',
+        path: '/attendance/monthly-summary',
+        permission: 'attendance:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager'],
+        status: 'built',
+        order: 28,
+      },
     ],
   },
   {
-    id: 'geofence',
-    name: 'Geofences & Risk Verification',
-    dependencies: ['companies', 'worksites'],
+    id: 'scheduling',
+    name: 'Time Policy, Roster & Holidays',
+    dependencies: ['companies', 'employees'],
     permissions: [
-      { code: 'geofence:read', description: 'View circle/polygon geofence zones' },
-      { code: 'geofence:write', description: 'Create, edit, and assign geofence zones' },
+      { code: 'scheduling:read', description: 'View shifts, roster calendar, holidays, and Ramadan schedules' },
+      { code: 'scheduling:write', description: 'Create shifts, assign schedules, publish rosters, and approve swaps' },
     ],
     menuEntries: [
-      { id: 'geofence', labelEn: 'Geofence zones', labelAr: 'النطاقات الجغرافية', path: '/geofence', permission: 'geofence:read', order: 40 },
+      {
+        id: 'attendance-time-policy',
+        groupId: 'attendance',
+        groupLabelEn: 'Attendance',
+        groupLabelAr: 'الحضور',
+        groupIcon: 'clock',
+        groupOrder: 20,
+        labelEn: 'Time Policy',
+        labelAr: 'سياسة الوقت',
+        icon: 'sliders',
+        path: '/attendance/time-policy',
+        permission: 'scheduling:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager'],
+        featureFlag: 'scheduling',
+        status: 'built',
+        order: 29,
+      },
+      {
+        id: 'leave-public-holidays',
+        groupId: 'leave',
+        groupLabelEn: 'Leave',
+        groupLabelAr: 'الإجازات',
+        groupIcon: 'calendar',
+        groupOrder: 30,
+        labelEn: 'Public Holidays',
+        labelAr: 'العطلات الرسمية',
+        icon: 'calendarDays',
+        path: '/leave/public-holidays',
+        permission: 'scheduling:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager'],
+        featureFlag: 'menu_leave',
+        status: 'built',
+        order: 37,
+      },
+    ],
+  },
+  {
+    id: 'leave',
+    name: 'Leave Management',
+    dependencies: ['companies', 'employees'],
+    permissions: [
+      { code: 'leave:request_own', description: 'Submit and view own leave requests' },
+      { code: 'leave:read', description: 'View team/company leave dashboard, requests, and balances' },
+      { code: 'leave:manage', description: 'Configure leave allocations, restricted periods, and policies' },
+    ],
+    menuEntries: [
+      {
+        id: 'leave-dashboard',
+        groupId: 'leave',
+        groupLabelEn: 'Leave',
+        groupLabelAr: 'الإجازات',
+        groupIcon: 'calendar',
+        groupOrder: 30,
+        labelEn: 'Leave Dashboard',
+        labelAr: 'لوحة الإجازات',
+        icon: 'layoutDashboard',
+        path: '/leave/dashboard',
+        permission: 'leave:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager'],
+        featureFlag: 'menu_leave',
+        status: 'placeholder',
+        order: 31,
+      },
+      {
+        id: 'leave-my-requests',
+        groupId: 'leave',
+        groupLabelEn: 'Leave',
+        groupLabelAr: 'الإجازات',
+        groupIcon: 'calendar',
+        groupOrder: 30,
+        labelEn: 'My Leave Requests',
+        labelAr: 'طلباتي للإجازات',
+        icon: 'calendarPlus',
+        path: '/leave/my-requests',
+        permission: 'leave:request_own',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager', 'Employee'],
+        featureFlag: 'menu_leave',
+        status: 'placeholder',
+        order: 32,
+      },
+      {
+        id: 'leave-requests',
+        groupId: 'leave',
+        groupLabelEn: 'Leave',
+        groupLabelAr: 'الإجازات',
+        groupIcon: 'calendar',
+        groupOrder: 30,
+        labelEn: 'Leave Requests',
+        labelAr: 'طلبات الإجازات',
+        icon: 'clipboardCheck',
+        path: '/leave/requests',
+        permission: 'leave:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager'],
+        featureFlag: 'menu_leave',
+        status: 'placeholder',
+        order: 33,
+      },
+      {
+        id: 'leave-allocation',
+        groupId: 'leave',
+        groupLabelEn: 'Leave',
+        groupLabelAr: 'الإجازات',
+        groupIcon: 'calendar',
+        groupOrder: 30,
+        labelEn: 'Leave Allocation Requests',
+        labelAr: 'طلبات تخصيص الإجازات',
+        icon: 'layers',
+        path: '/leave/allocation-requests',
+        permission: 'leave:manage',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR'],
+        featureFlag: 'menu_leave',
+        status: 'placeholder',
+        order: 34,
+      },
+      {
+        id: 'leave-balance',
+        groupId: 'leave',
+        groupLabelEn: 'Leave',
+        groupLabelAr: 'الإجازات',
+        groupIcon: 'calendar',
+        groupOrder: 30,
+        labelEn: 'Leave Balance',
+        labelAr: 'رصيد الإجازات',
+        icon: 'scale',
+        path: '/leave/balance',
+        permission: 'leave:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager'],
+        featureFlag: 'menu_leave',
+        status: 'placeholder',
+        order: 35,
+      },
+      {
+        id: 'leave-restricted',
+        groupId: 'leave',
+        groupLabelEn: 'Leave',
+        groupLabelAr: 'الإجازات',
+        groupIcon: 'calendar',
+        groupOrder: 30,
+        labelEn: 'Restricted Leave Period',
+        labelAr: 'فترات حظر الإجازات',
+        icon: 'ban',
+        path: '/leave/restricted-periods',
+        permission: 'leave:manage',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR'],
+        featureFlag: 'menu_leave',
+        status: 'placeholder',
+        order: 36,
+      },
+      {
+        id: 'leave-config',
+        groupId: 'leave',
+        groupLabelEn: 'Leave',
+        groupLabelAr: 'الإجازات',
+        groupIcon: 'calendar',
+        groupOrder: 30,
+        labelEn: 'Configuration',
+        labelAr: 'إعدادات الإجازات',
+        icon: 'settings',
+        path: '/leave/configuration',
+        permission: 'leave:manage',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR'],
+        featureFlag: 'menu_leave',
+        status: 'placeholder',
+        order: 38,
+      },
+    ],
+  },
+  {
+    id: 'payroll',
+    name: 'Payroll & Compensation',
+    dependencies: ['companies', 'employees', 'attendance'],
+    permissions: [
+      { code: 'payroll:payslips_own', description: 'View own pay slips' },
+      { code: 'payroll:requests_own', description: 'Submit and track own loans, advances, and reimbursements' },
+      { code: 'payroll:read', description: 'View payroll dashboard, contracts, and visa expiry tracking' },
+      { code: 'payroll:reports', description: 'Export payroll and attendance summary reports' },
+      { code: 'payroll:manage', description: 'Configure payroll rules and run payroll batches' },
+    ],
+    menuEntries: [
+      {
+        id: 'payroll-dashboard',
+        groupId: 'payroll',
+        groupLabelEn: 'Payroll',
+        groupLabelAr: 'الرواتب',
+        groupIcon: 'wallet',
+        groupOrder: 40,
+        labelEn: 'Payroll Dashboard',
+        labelAr: 'لوحة الرواتب',
+        icon: 'layoutDashboard',
+        path: '/payroll/dashboard',
+        permission: 'payroll:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR'],
+        featureFlag: 'menu_payroll',
+        status: 'placeholder',
+        order: 41,
+      },
+      {
+        id: 'payroll-payslips',
+        groupId: 'payroll',
+        groupLabelEn: 'Payroll',
+        groupLabelAr: 'الرواتب',
+        groupIcon: 'wallet',
+        groupOrder: 40,
+        labelEn: 'Pay Slips',
+        labelAr: 'قسائم الراتب',
+        icon: 'receipt',
+        path: '/payroll/payslips',
+        permission: 'payroll:payslips_own',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager', 'Employee'],
+        featureFlag: 'menu_payroll',
+        status: 'placeholder',
+        order: 42,
+      },
+      {
+        id: 'payroll-loans',
+        groupId: 'payroll',
+        groupLabelEn: 'Payroll',
+        groupLabelAr: 'الرواتب',
+        groupIcon: 'wallet',
+        groupOrder: 40,
+        labelEn: 'Loans and Salary Advances',
+        labelAr: 'القروض والسلف',
+        icon: 'banknote',
+        path: '/payroll/loans',
+        permission: 'payroll:requests_own',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager', 'Employee'],
+        featureFlag: 'menu_payroll',
+        status: 'placeholder',
+        order: 43,
+      },
+      {
+        id: 'payroll-reimbursements',
+        groupId: 'payroll',
+        groupLabelEn: 'Payroll',
+        groupLabelAr: 'الرواتب',
+        groupIcon: 'wallet',
+        groupOrder: 40,
+        labelEn: 'Reimbursements',
+        labelAr: 'المصروفات المستردة',
+        icon: 'creditCard',
+        path: '/payroll/reimbursements',
+        permission: 'payroll:requests_own',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager', 'Employee'],
+        featureFlag: 'menu_payroll',
+        status: 'placeholder',
+        order: 44,
+      },
+      {
+        id: 'payroll-contracts',
+        groupId: 'payroll',
+        groupLabelEn: 'Payroll',
+        groupLabelAr: 'الرواتب',
+        groupIcon: 'wallet',
+        groupOrder: 40,
+        labelEn: 'Contracts',
+        labelAr: 'العقود',
+        icon: 'fileSignature',
+        path: '/payroll/contracts',
+        permission: 'payroll:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR'],
+        featureFlag: 'menu_payroll',
+        status: 'placeholder',
+        order: 45,
+      },
+      {
+        id: 'payroll-contract-details',
+        groupId: 'payroll',
+        groupLabelEn: 'Payroll',
+        groupLabelAr: 'الرواتب',
+        groupIcon: 'wallet',
+        groupOrder: 40,
+        labelEn: 'Contract Details',
+        labelAr: 'تفاصيل العقد',
+        icon: 'fileText',
+        path: '/payroll/contract-details',
+        permission: 'payroll:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR'],
+        featureFlag: 'menu_payroll',
+        status: 'placeholder',
+        order: 46,
+      },
+      {
+        id: 'payroll-visa-expiring',
+        groupId: 'payroll',
+        groupLabelEn: 'Payroll',
+        groupLabelAr: 'الرواتب',
+        groupIcon: 'wallet',
+        groupOrder: 40,
+        labelEn: 'Visa Expiring',
+        labelAr: 'انتهاء التأشيرات',
+        icon: 'badgeAlert',
+        path: '/payroll/visa-expiring',
+        permission: 'payroll:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR'],
+        featureFlag: 'menu_payroll',
+        status: 'placeholder',
+        order: 47,
+      },
+      {
+        id: 'payroll-reports',
+        groupId: 'payroll',
+        groupLabelEn: 'Payroll',
+        groupLabelAr: 'الرواتب',
+        groupIcon: 'wallet',
+        groupOrder: 40,
+        labelEn: 'Reports',
+        labelAr: 'التقارير',
+        icon: 'barChart',
+        path: '/payroll/reports',
+        permission: 'payroll:reports',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR'],
+        featureFlag: 'menu_payroll',
+        status: 'built',
+        order: 48,
+      },
+      {
+        id: 'payroll-config',
+        groupId: 'payroll',
+        groupLabelEn: 'Payroll',
+        groupLabelAr: 'الرواتب',
+        groupIcon: 'wallet',
+        groupOrder: 40,
+        labelEn: 'Configuration',
+        labelAr: 'إعدادات الرواتب',
+        icon: 'settings',
+        path: '/payroll/configuration',
+        permission: 'payroll:manage',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR'],
+        featureFlag: 'menu_payroll',
+        status: 'placeholder',
+        order: 49,
+      },
+    ],
+  },
+  {
+    id: 'invitations',
+    name: 'Onboarding & Invitations',
+    dependencies: ['companies', 'auth'],
+    permissions: [
+      { code: 'onboarding:tasks_own', description: 'View and complete own onboarding tasks and portrait status' },
+      { code: 'invitations:read', description: 'View invitation allowlist and onboarding queue' },
+      { code: 'invitations:write', description: 'Create/import invitations, issue activation codes, and review onboarding' },
+    ],
+    menuEntries: [
+      {
+        id: 'onboarding-dashboard',
+        groupId: 'onboarding',
+        groupLabelEn: 'Onboarding',
+        groupLabelAr: 'تهيئة الموظفين',
+        groupIcon: 'userPlus',
+        groupOrder: 50,
+        labelEn: 'Onboarding Dashboard',
+        labelAr: 'لوحة التهيئة',
+        icon: 'layoutDashboard',
+        path: '/onboarding/dashboard',
+        permission: 'invitations:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin'],
+        status: 'built',
+        order: 51,
+      },
+      {
+        id: 'onboarding-candidates',
+        groupId: 'onboarding',
+        groupLabelEn: 'Onboarding',
+        groupLabelAr: 'تهيئة الموظفين',
+        groupIcon: 'userPlus',
+        groupOrder: 50,
+        labelEn: 'Candidates',
+        labelAr: 'المرشحون',
+        icon: 'users',
+        path: '/onboarding/candidates',
+        permission: 'invitations:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin'],
+        status: 'built',
+        order: 52,
+      },
+      {
+        id: 'onboarding-tasks',
+        groupId: 'onboarding',
+        groupLabelEn: 'Onboarding',
+        groupLabelAr: 'تهيئة الموظفين',
+        groupIcon: 'userPlus',
+        groupOrder: 50,
+        labelEn: 'Onboarding Tasks',
+        labelAr: 'مهام التهيئة',
+        icon: 'checkSquare',
+        path: '/onboarding/tasks',
+        permission: 'onboarding:tasks_own',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager', 'Employee'],
+        status: 'built',
+        order: 53,
+      },
+    ],
+  },
+  {
+    id: 'offboarding',
+    name: 'Employee Offboarding',
+    dependencies: ['companies', 'employees'],
+    permissions: [
+      { code: 'offboarding:read', description: 'View and manage employee offboarding workflows' },
+    ],
+    menuEntries: [
+      {
+        id: 'offboarding-dashboard',
+        groupId: 'offboarding',
+        groupLabelEn: 'Offboarding',
+        groupLabelAr: 'إنهاء الخدمة',
+        groupIcon: 'userMinus',
+        groupOrder: 60,
+        labelEn: 'Offboarding Dashboard',
+        labelAr: 'لوحة إنهاء الخدمة',
+        icon: 'layoutDashboard',
+        path: '/offboarding/dashboard',
+        permission: 'offboarding:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR'],
+        featureFlag: 'menu_offboarding',
+        status: 'placeholder',
+        order: 61,
+      },
     ],
   },
   {
@@ -767,8 +1714,254 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
       { code: 'monitoring:heartbeat', description: 'Submit active-shift mobile location heartbeats' },
     ],
     menuEntries: [
-      { id: 'monitoring', labelEn: 'Live Monitor', labelAr: 'المراقبة الحية', path: '/monitoring', permission: 'monitoring:read', order: 15 },
+      {
+        id: 'projects-dashboard',
+        groupId: 'projects',
+        groupLabelEn: 'Projects',
+        groupLabelAr: 'المشاريع',
+        groupIcon: 'folderKanban',
+        groupOrder: 70,
+        labelEn: 'Project Dashboard',
+        labelAr: 'لوحة المشاريع',
+        icon: 'layoutDashboard',
+        path: '/projects/dashboard',
+        permission: 'monitoring:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager'],
+        featureFlag: 'menu_projects',
+        status: 'built',
+        order: 71,
+      },
+      {
+        id: 'projects-timesheets',
+        groupId: 'projects',
+        groupLabelEn: 'Projects',
+        groupLabelAr: 'المشاريع',
+        groupIcon: 'folderKanban',
+        groupOrder: 70,
+        labelEn: 'Timesheets',
+        labelAr: 'جداول الدوام',
+        icon: 'table',
+        path: '/projects/timesheets',
+        permission: 'attendance:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager', 'Employee'],
+        featureFlag: 'menu_projects',
+        status: 'built',
+        order: 73,
+      },
     ],
+  },
+  {
+    id: 'projects',
+    name: 'Projects & Tasks',
+    dependencies: ['companies', 'worksites'],
+    permissions: [
+      { code: 'projects:tasks_read', description: 'View project tasks and milestones' },
+    ],
+    menuEntries: [
+      {
+        id: 'projects-tasks',
+        groupId: 'projects',
+        groupLabelEn: 'Projects',
+        groupLabelAr: 'المشاريع',
+        groupIcon: 'folderKanban',
+        groupOrder: 70,
+        labelEn: 'Project Tasks',
+        labelAr: 'مهام المشاريع',
+        icon: 'checkSquare',
+        path: '/projects/tasks',
+        permission: 'projects:tasks_read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager'],
+        featureFlag: 'menu_projects',
+        status: 'placeholder',
+        order: 72,
+      },
+    ],
+  },
+  {
+    id: 'assets',
+    name: 'Assets & Custody',
+    dependencies: ['companies', 'employees'],
+    permissions: [
+      { code: 'assets:request_own', description: 'Submit and track own asset requests' },
+      { code: 'assets:read', description: 'View company assets, locations, custody, and audit history' },
+      { code: 'assets:manage', description: 'Add/edit/dispose assets, deploy & return handovers, upload documents, and log repairs' },
+      { code: 'assets:config', description: 'Configure asset tag patterns, categories, depreciation, locations, contractors, and handover templates' },
+      { code: 'assets:audit', description: 'Verify physical assets, mark not found, and reset audit cycles' },
+      { code: 'assets:transfer', description: 'Transfer asset custody between people or projects' },
+      { code: 'assets:approve_transfer', description: 'Override incomplete asset warnings during deploy or transfer' },
+      { code: 'assets:view_value', description: 'View financial values, spare part costs, and book values' },
+      { code: 'assets:view_documents', description: 'View and download asset documents from Document Vault' },
+      { code: 'assets:view_custodian', description: 'View custodian details and assignments' },
+      { code: 'assets:manage_qr', description: 'Regenerate or disable asset QR tokens' },
+      { code: 'assets:manage_qr_visibility', description: 'Configure QR visibility tiers' },
+      { code: 'assets:export', description: 'Export Asset CSV, QR labels, and A4 PDF reports' },
+      { code: 'assets:import', description: 'Bulk import assets via CSV' },
+    ],
+    menuEntries: [
+      {
+        id: 'assets-dashboard',
+        groupId: 'assets',
+        groupLabelEn: 'Assets',
+        groupLabelAr: 'الأصول والعهد',
+        groupIcon: 'package',
+        groupOrder: 80,
+        labelEn: 'Asset Dashboard',
+        labelAr: 'لوحة الأصول',
+        icon: 'layoutDashboard',
+        path: '/assets/dashboard',
+        permission: 'assets:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'AssetManager', 'StoreKeeper', 'ProjectITAdmin', 'DepartmentHead', 'Auditor', 'ProjectAdmin', 'ProjectManager'],
+        featureFlag: 'menu_assets',
+        status: 'built',
+        order: 81,
+      },
+      {
+        id: 'assets-list',
+        groupId: 'assets',
+        groupLabelEn: 'Assets',
+        groupLabelAr: 'الأصول والعهد',
+        groupIcon: 'package',
+        groupOrder: 80,
+        labelEn: 'Asset Register',
+        labelAr: 'سجل الأصول',
+        icon: 'package',
+        path: '/assets/list',
+        permission: 'assets:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'AssetManager', 'StoreKeeper', 'ProjectITAdmin', 'DepartmentHead', 'Auditor', 'ProjectAdmin', 'ProjectManager'],
+        featureFlag: 'menu_assets',
+        status: 'built',
+        order: 82,
+      },
+      {
+        id: 'assets-handover',
+        groupId: 'assets',
+        groupLabelEn: 'Assets',
+        groupLabelAr: 'الأصول والعهد',
+        groupIcon: 'package',
+        groupOrder: 80,
+        labelEn: 'Deploy and Handover',
+        labelAr: 'التسليم والعهدة',
+        icon: 'share2',
+        path: '/assets/handover',
+        permission: 'assets:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'AssetManager', 'StoreKeeper', 'ProjectITAdmin', 'DepartmentHead', 'ProjectAdmin', 'ProjectManager'],
+        featureFlag: 'menu_assets',
+        status: 'built',
+        order: 83,
+      },
+      {
+        id: 'assets-audit',
+        groupId: 'assets',
+        groupLabelEn: 'Assets',
+        groupLabelAr: 'الأصول والعهد',
+        groupIcon: 'package',
+        groupOrder: 80,
+        labelEn: 'Physical Audit',
+        labelAr: 'الجرد الفعلي',
+        icon: 'checkSquare',
+        path: '/assets/audit',
+        permission: 'assets:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'AssetManager', 'StoreKeeper', 'ProjectITAdmin', 'Auditor', 'ProjectAdmin', 'ProjectManager'],
+        featureFlag: 'menu_assets',
+        status: 'built',
+        order: 84,
+      },
+      {
+        id: 'assets-requests',
+        groupId: 'assets',
+        groupLabelEn: 'Assets',
+        groupLabelAr: 'الأصول والعهد',
+        groupIcon: 'package',
+        groupOrder: 80,
+        labelEn: 'Asset Requests',
+        labelAr: 'طلبات الأصول',
+        icon: 'clipboardList',
+        path: '/assets/requests',
+        permission: 'assets:request_own',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'AssetManager', 'StoreKeeper', 'ProjectITAdmin', 'DepartmentHead', 'ProjectAdmin', 'ProjectManager', 'Manager', 'Employee'],
+        featureFlag: 'menu_assets',
+        status: 'built',
+        order: 85,
+      },
+      {
+        id: 'assets-reports-valuation',
+        groupId: 'assets',
+        groupLabelEn: 'Assets',
+        groupLabelAr: 'الأصول والعهد',
+        groupIcon: 'package',
+        groupOrder: 80,
+        labelEn: 'Valuation Report',
+        labelAr: 'تقرير التقييم والأصول',
+        icon: 'barChart2',
+        path: '/assets/reports/valuation',
+        permission: 'assets:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'AssetManager', 'DepartmentHead', 'Auditor', 'ProjectAdmin', 'ProjectManager'],
+        featureFlag: 'menu_assets',
+        status: 'built',
+        order: 86,
+      },
+      {
+        id: 'assets-document-vault',
+        groupId: 'assets',
+        groupLabelEn: 'Assets',
+        groupLabelAr: 'الأصول والعهد',
+        groupIcon: 'package',
+        groupOrder: 80,
+        labelEn: 'Document Vault',
+        labelAr: 'خزنة مستندات الأصول',
+        icon: 'fileText',
+        path: '/assets/document-vault',
+        permission: 'assets:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'AssetManager', 'StoreKeeper', 'ProjectITAdmin', 'Auditor'],
+        featureFlag: 'menu_assets',
+        status: 'built',
+        order: 87,
+      },
+      {
+        id: 'assets-system-log',
+        groupId: 'assets',
+        groupLabelEn: 'Assets',
+        groupLabelAr: 'الأصول والعهد',
+        groupIcon: 'package',
+        groupOrder: 80,
+        labelEn: 'System Log',
+        labelAr: 'سجل نظام الأصول',
+        icon: 'history',
+        path: '/assets/system-log',
+        permission: 'assets:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'AssetManager', 'ProjectITAdmin', 'Auditor'],
+        featureFlag: 'menu_assets',
+        status: 'built',
+        order: 88,
+      },
+      {
+        id: 'assets-configuration',
+        groupId: 'assets',
+        groupLabelEn: 'Assets',
+        groupLabelAr: 'الأصول والعهد',
+        groupIcon: 'package',
+        groupOrder: 80,
+        labelEn: 'Configuration',
+        labelAr: 'إعدادات الأصول',
+        icon: 'sliders',
+        path: '/assets/configuration',
+        permission: 'assets:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'AssetManager'],
+        featureFlag: 'menu_assets',
+        status: 'built',
+        order: 89,
+      },
+    ],
+  },
+  {
+    id: 'geofence',
+    name: 'Geofences & Risk Verification',
+    dependencies: ['companies', 'worksites'],
+    permissions: [
+      { code: 'geofence:read', description: 'View circle/polygon geofence zones' },
+      { code: 'geofence:write', description: 'Create, edit, and assign geofence zones' },
+    ],
+    menuEntries: [],
   },
   {
     id: 'audit',
@@ -776,7 +1969,23 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
     dependencies: ['companies'],
     permissions: [{ code: 'audit:read', description: 'View redacted audit logs' }],
     menuEntries: [
-      { id: 'audit', labelEn: 'Audit Log', labelAr: 'سجل التدقيق', path: '/audit', permission: 'audit:read', order: 80 },
+      {
+        id: 'audit',
+        groupId: 'settings',
+        groupLabelEn: 'Settings',
+        groupLabelAr: 'الإعدادات',
+        groupIcon: 'settings',
+        groupOrder: 90,
+        labelEn: 'Audit Log',
+        labelAr: 'سجل التدقيق',
+        icon: 'shield',
+        path: '/audit',
+        permission: 'audit:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR'],
+        status: 'built',
+        hidden: true,
+        order: 98,
+      },
     ],
   },
   {
@@ -788,7 +1997,23 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
       { code: 'hello:write', description: 'Send sample hello ping' },
     ],
     menuEntries: [
-      { id: 'hello', labelEn: 'Hello Sample', labelAr: 'وحدة مرحبا', path: '/hello', permission: 'hello:read', order: 95 },
+      {
+        id: 'hello',
+        groupId: 'settings',
+        groupLabelEn: 'Settings',
+        groupLabelAr: 'الإعدادات',
+        groupIcon: 'settings',
+        groupOrder: 90,
+        labelEn: 'Hello Sample',
+        labelAr: 'وحدة مرحبا',
+        icon: 'sparkles',
+        path: '/hello',
+        permission: 'hello:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR'],
+        status: 'built',
+        hidden: true,
+        order: 99,
+      },
     ],
   },
   {
@@ -799,7 +2024,22 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
       { code: 'system:updates', description: 'Manage platform versions, migrations, encrypted backups, and updates (SuperAdmin only)' },
     ],
     menuEntries: [
-      { id: 'system-updates', labelEn: 'System Updates', labelAr: 'تحديثات النظام', path: '/system/updates', permission: 'system:updates', order: 99 },
+      {
+        id: 'settings-system-updates',
+        groupId: 'settings',
+        groupLabelEn: 'Settings',
+        groupLabelAr: 'الإعدادات',
+        groupIcon: 'settings',
+        groupOrder: 90,
+        labelEn: 'System Updates',
+        labelAr: 'تحديثات النظام',
+        icon: 'refreshCw',
+        path: '/system/updates',
+        permission: 'system:updates',
+        defaultRoles: ['SuperAdmin'],
+        status: 'built',
+        order: 95,
+      },
     ],
   },
 ];
@@ -830,6 +2070,7 @@ export function rolePermissions(role: Role): string[] {
         'companies:read',
         'auth:session',
         'invitations:read',
+        'onboarding:tasks_own',
         'worksites:read',
         'worksites:write',
         'employees:read',
@@ -837,8 +2078,15 @@ export function rolePermissions(role: Role): string[] {
         'scheduling:write',
         'attendance:read',
         'attendance:checkin',
+        'attendance.bulk',
         'attendance:review',
         'attendance:approve_stage1',
+        'leave:request_own',
+        'leave:read',
+        'payroll:payslips_own',
+        'payroll:requests_own',
+        'projects:tasks_read',
+        'assets:request_own',
         'geofence:read',
         'geofence:write',
         'monitoring:read',
@@ -851,14 +2099,22 @@ export function rolePermissions(role: Role): string[] {
       return [
         'companies:read',
         'auth:session',
+        'onboarding:tasks_own',
         'worksites:read',
         'employees:read',
         'scheduling:read',
         'scheduling:write',
         'attendance:read',
         'attendance:checkin',
+        'attendance.bulk',
         'attendance:review',
         'attendance:approve_stage2',
+        'leave:request_own',
+        'leave:read',
+        'payroll:payslips_own',
+        'payroll:requests_own',
+        'projects:tasks_read',
+        'assets:request_own',
         'geofence:read',
         'monitoring:read',
         'monitoring:heartbeat',
@@ -867,11 +2123,13 @@ export function rolePermissions(role: Role): string[] {
         'hello:write',
       ];
     case 'HR':
+      // Note: HR excludes companies:settings mutation (enforced by company_profile_logo tests) and system:updates
       return allCodes.filter((c) => c !== 'companies:settings' && c !== 'system:updates');
     case 'Manager':
       return [
         'companies:read',
         'auth:session',
+        'onboarding:tasks_own',
         'worksites:read',
         'employees:read',
         'scheduling:read',
@@ -880,6 +2138,12 @@ export function rolePermissions(role: Role): string[] {
         'attendance:checkin',
         'attendance:review',
         'attendance:approve_stage2',
+        'leave:request_own',
+        'leave:read',
+        'payroll:payslips_own',
+        'payroll:requests_own',
+        'projects:tasks_read',
+        'assets:request_own',
         'geofence:read',
         'monitoring:read',
         'monitoring:heartbeat',
@@ -894,11 +2158,311 @@ export function rolePermissions(role: Role): string[] {
         'scheduling:read',
         'attendance:read',
         'attendance:checkin',
+        'leave:request_own',
+        'payroll:payslips_own',
+        'payroll:requests_own',
+        'onboarding:tasks_own',
+        'assets:request_own',
         'geofence:read',
         'monitoring:heartbeat',
         'hello:read',
       ];
+    case 'AssetManager':
+      return [
+        'companies:read',
+        'auth:session',
+        'worksites:read',
+        'employees:read',
+        'assets:read',
+        'assets:manage',
+        'assets:config',
+        'assets:audit',
+        'assets:transfer',
+        'assets:approve_transfer',
+        'assets:view_value',
+        'assets:view_documents',
+        'assets:view_custodian',
+        'assets:manage_qr',
+        'assets:manage_qr_visibility',
+        'assets:export',
+        'assets:import',
+        'assets:request_own',
+      ];
+    case 'StoreKeeper':
+      return [
+        'companies:read',
+        'auth:session',
+        'worksites:read',
+        'employees:read',
+        'assets:read',
+        'assets:manage',
+        'assets:audit',
+        'assets:transfer',
+        'assets:approve_transfer',
+        'assets:view_documents',
+        'assets:view_custodian',
+        'assets:manage_qr',
+        'assets:export',
+        'assets:import',
+        'assets:request_own',
+      ];
+    case 'ProjectITAdmin':
+      return [
+        'companies:read',
+        'auth:session',
+        'worksites:read',
+        'employees:read',
+        'assets:read',
+        'assets:manage',
+        'assets:audit',
+        'assets:transfer',
+        'assets:view_documents',
+        'assets:view_custodian',
+        'assets:manage_qr',
+        'assets:export',
+        'assets:request_own',
+      ];
+    case 'DepartmentHead':
+      return [
+        'companies:read',
+        'auth:session',
+        'worksites:read',
+        'employees:read',
+        'assets:read',
+        'assets:view_value',
+        'assets:view_custodian',
+        'assets:export',
+        'assets:request_own',
+      ];
+    case 'Auditor':
+      return [
+        'companies:read',
+        'auth:session',
+        'worksites:read',
+        'employees:read',
+        'assets:read',
+        'assets:audit',
+        'assets:view_value',
+        'assets:view_documents',
+        'assets:view_custodian',
+        'assets:export',
+      ];
+    case 'User':
+    default:
+      return ['auth:session', 'companies:read'];
   }
+}
+
+export function isMenuEntryAllowedForPrincipal(params: {
+  entry: MenuEntryDescriptor;
+  moduleId: string;
+  role: Role;
+  permissions: string[];
+  enabledModules: Set<string>;
+  featureFlags: Record<string, boolean>;
+  includeHidden?: boolean;
+  pageMatrix?: Record<string, { view?: boolean }>;
+}): { allowed: boolean; reason?: 'MODULE_DISABLED' | 'FEATURE_FLAG_DISABLED' | 'FORBIDDEN'; statusCode?: number; message?: string } {
+  const { entry, moduleId, role, permissions, enabledModules, featureFlags, includeHidden, pageMatrix } = params;
+  if (entry.hidden && !includeHidden) {
+    return { allowed: false, reason: 'FORBIDDEN', statusCode: 403, message: 'Hidden utility entry' };
+  }
+  if (moduleId === 'system') {
+    if (role !== 'SuperAdmin') {
+      return { allowed: false, reason: 'FORBIDDEN', statusCode: 403, message: 'System Updates is restricted to SuperAdmin' };
+    }
+  } else if (!enabledModules.has(moduleId)) {
+    return { allowed: false, reason: 'MODULE_DISABLED', statusCode: 404, message: `Module "${moduleId}" is disabled for this company` };
+  }
+
+  if (entry.featureFlag && featureFlags[entry.featureFlag] === false) {
+    return {
+      allowed: false,
+      reason: 'FEATURE_FLAG_DISABLED',
+      statusCode: 403,
+      message: `Feature flag "${entry.featureFlag}" is disabled for this company`,
+    };
+  }
+
+  if (entry.permission === 'system:updates' && role !== 'SuperAdmin') {
+    return { allowed: false, reason: 'FORBIDDEN', statusCode: 403, message: 'SuperAdmin role required' };
+  }
+
+  if (role !== 'SuperAdmin' && pageMatrix && Object.prototype.hasOwnProperty.call(pageMatrix, entry.id)) {
+    if (pageMatrix[entry.id]?.view) {
+      return { allowed: true };
+    }
+    return {
+      allowed: false,
+      reason: 'FORBIDDEN',
+      statusCode: 403,
+      message: `Role "${role}" does not have view permission for ${entry.labelEn}`,
+    };
+  }
+
+  if (entry.defaultRoles && entry.defaultRoles.length > 0 && !entry.defaultRoles.includes(role)) {
+    return {
+      allowed: false,
+      reason: 'FORBIDDEN',
+      statusCode: 403,
+      message: `Role "${role}" does not have access to ${entry.labelEn}`,
+    };
+  }
+
+  const hasPerm = permissions.includes('*') || permissions.includes(entry.permission);
+  if (!hasPerm) {
+    return {
+      allowed: false,
+      reason: 'FORBIDDEN',
+      statusCode: 403,
+      message: `Missing required permission "${entry.permission}"`,
+    };
+  }
+
+  return { allowed: true };
+}
+
+export function filterMenuForPrincipal(params: {
+  role: Role;
+  permissions: string[];
+  company: Company | null | undefined;
+  pageMatrix?: Record<string, { view?: boolean }>;
+}): { menu: MenuEntryDescriptor[]; menuGroups: MenuGroupDTO[] } {
+  const enabledModules = new Set(params.company?.enabledModules ?? ALL_DEFAULT_MODULES);
+  const featureFlags = defaultFeatureFlagsMap(params.company?.featureFlags);
+
+  const visible: MenuEntryDescriptor[] = [];
+  for (const mod of REGISTERED_MODULES) {
+    for (const entry of mod.menuEntries) {
+      const check = isMenuEntryAllowedForPrincipal({
+        entry,
+        moduleId: mod.id,
+        role: params.role,
+        permissions: params.permissions,
+        enabledModules,
+        featureFlags,
+        includeHidden: false,
+        pageMatrix: params.pageMatrix,
+      });
+      if (check.allowed) {
+        visible.push({ ...entry, moduleId: mod.id });
+      }
+    }
+  }
+
+  visible.sort((a, b) => a.order - b.order);
+
+  const groupMap = new Map<string, MenuGroupDTO>();
+  for (const item of visible) {
+    const existing = groupMap.get(item.groupId);
+    if (!existing) {
+      groupMap.set(item.groupId, {
+        groupId: item.groupId,
+        labelEn: item.groupLabelEn,
+        labelAr: item.groupLabelAr,
+        icon: item.groupIcon,
+        order: item.groupOrder,
+        ...(item.subGroup ? { subGroup: item.subGroup, subGroupAr: item.subGroupAr } : {}),
+        items: [item],
+      });
+    } else {
+      existing.items.push(item);
+    }
+  }
+
+  const menuGroups = Array.from(groupMap.values())
+    .map((g) => ({
+      ...g,
+      items: [...g.items].sort((a, b) => a.order - b.order),
+    }))
+    .sort((a, b) => a.order - b.order);
+
+  return { menu: visible, menuGroups };
+}
+
+export function authorizeMenuRoute(params: {
+  rawPath: string;
+  role: Role;
+  permissions: string[];
+  company: Company | null | undefined;
+  pageMatrix?: Record<string, { view?: boolean }>;
+}): {
+  allowed: boolean;
+  statusCode: number;
+  code?: string;
+  error?: string;
+  canonicalPath: string;
+  redirectedFrom?: string;
+  entry?: MenuEntryDescriptor;
+} {
+  const cleanRaw = (params.rawPath || '/').split('?')[0].replace(/\/+$/, '') || '/';
+  const canonicalPath = resolveLegacyRoute(cleanRaw, params.role);
+  const redirectedFrom = cleanRaw !== canonicalPath ? cleanRaw : undefined;
+
+  const enabledModules = new Set(params.company?.enabledModules ?? ALL_DEFAULT_MODULES);
+  const featureFlags = defaultFeatureFlagsMap(params.company?.featureFlags);
+
+  let matched: { entry: MenuEntryDescriptor; moduleId: string } | null = null;
+  for (const mod of REGISTERED_MODULES) {
+    for (const entry of mod.menuEntries) {
+      if (entry.path === canonicalPath) {
+        matched = { entry: { ...entry, moduleId: mod.id }, moduleId: mod.id };
+        break;
+      }
+    }
+    if (matched) break;
+  }
+
+  // Dynamic detail & report sub-routes inside Assets
+  if (!matched && (canonicalPath.startsWith('/assets/detail/') || canonicalPath === '/assets/reports/warranty')) {
+    const assetsMod = REGISTERED_MODULES.find((m) => m.id === 'assets');
+    const regEntry = assetsMod?.menuEntries.find((e) => e.id === 'assets-list');
+    if (regEntry) {
+      matched = { entry: { ...regEntry, moduleId: 'assets' }, moduleId: 'assets' };
+    }
+  }
+
+  if (!matched) {
+    return {
+      allowed: false,
+      statusCode: 404,
+      code: 'ROUTE_NOT_FOUND',
+      error: `Route "${canonicalPath}" is not registered`,
+      canonicalPath,
+      redirectedFrom,
+    };
+  }
+
+  const check = isMenuEntryAllowedForPrincipal({
+    entry: matched.entry,
+    moduleId: matched.moduleId,
+    role: params.role,
+    permissions: params.permissions,
+    enabledModules,
+    featureFlags,
+    includeHidden: true,
+    pageMatrix: params.pageMatrix,
+  });
+
+  if (!check.allowed) {
+    return {
+      allowed: false,
+      statusCode: check.statusCode ?? 403,
+      code: check.reason ?? 'FORBIDDEN',
+      error: check.message ?? 'Access denied',
+      canonicalPath,
+      redirectedFrom,
+      entry: matched.entry,
+    };
+  }
+
+  return {
+    allowed: true,
+    statusCode: 200,
+    canonicalPath,
+    redirectedFrom,
+    entry: matched.entry,
+  };
 }
 
 const REDACTED_AUDIT_KEYS = new Set([
@@ -916,6 +2480,14 @@ const REDACTED_AUDIT_KEYS = new Set([
   'mobileencrypted',
   'dedicateddbconfigref',
   'encrypteduriref',
+  'accesskeyid',
+  'secretaccesskey',
+  'serviceaccountjson',
+  'clientsecret',
+  'encryptedsecrets',
+  'private_key',
+  'privatekey',
+  'qrtoken',
   'latitude',
   'longitude',
   'lat',
@@ -979,6 +2551,213 @@ export class MemoryStore implements DataStore {
   schemaLocks = new Map<string, SchemaLockRecord>();
   systemSchemaState: SystemSchemaState | null = null;
   systemUpdateHistory: SystemUpdateHistoryRecord[] = [];
+
+  companyRoles = new Map<string, CompanyRole[]>();
+  companyPermissionMatrices = new Map<string, CompanyPermissionMatrix>();
+  companyShifts = new Map<string, CompanyShift[]>();
+  shiftRoster = new Map<string, ShiftRosterAssignment[]>();
+  documentVaultConfigs = new Map<string, DocumentVaultConfigRecord[]>();
+  storedDocuments = new Map<string, StoredDocumentRecord[]>();
+
+  assetConfigs = new Map<string, AssetConfig>();
+  assetCategories = new Map<string, AssetCategory[]>();
+  projectLocations = new Map<string, ProjectLocation[]>();
+  contractors = new Map<string, Contractor[]>();
+  assets = new Map<string, AssetRecord[]>();
+  assetCustodies = new Map<string, AssetCustodyRecord[]>();
+  assetStatusHistory = new Map<string, AssetStatusHistoryRecord[]>();
+  assetServices = new Map<string, AssetServiceRecord[]>();
+  assetDocuments = new Map<string, AssetDocumentRecord[]>();
+  assetAuditCycles = new Map<string, AssetAuditCycle[]>();
+  assetAuditEntries = new Map<string, AssetAuditEntry[]>();
+  assetActivities = new Map<string, AssetActivityRecord[]>();
+  assetRequests = new Map<string, AssetRequestRecord[]>();
+
+  async listCompanyRoles(companyId: string): Promise<CompanyRole[]> {
+    const cid = assertCompanyId(companyId);
+    let list = this.companyRoles.get(cid);
+    if (!list) {
+      list = createSeedRolesForCompany(cid);
+      this.companyRoles.set(cid, list);
+    }
+    return list;
+  }
+  async getCompanyRoleById(companyId: string, roleId: string): Promise<CompanyRole | null> {
+    const roles = await this.listCompanyRoles(companyId);
+    return roles.find((r) => r.id === roleId) || null;
+  }
+  async createCompanyRole(role: CompanyRole): Promise<void> {
+    const roles = await this.listCompanyRoles(role.companyId);
+    roles.push(role);
+  }
+  async updateCompanyRole(role: CompanyRole): Promise<void> {
+    const roles = await this.listCompanyRoles(role.companyId);
+    const idx = roles.findIndex((r) => r.id === role.id);
+    if (idx >= 0) roles[idx] = role;
+    else roles.push(role);
+  }
+  async deleteCompanyRole(companyId: string, roleId: string): Promise<boolean> {
+    const roles = await this.listCompanyRoles(companyId);
+    const idx = roles.findIndex((r) => r.id === roleId);
+    if (idx >= 0) {
+      roles.splice(idx, 1);
+      return true;
+    }
+    return false;
+  }
+  async getCompanyPermissionMatrix(companyId: string): Promise<CompanyPermissionMatrix | null> {
+    const cid = assertCompanyId(companyId);
+    return this.companyPermissionMatrices.get(cid) || null;
+  }
+  async saveCompanyPermissionMatrix(matrix: CompanyPermissionMatrix): Promise<void> {
+    this.companyPermissionMatrices.set(assertCompanyId(matrix.companyId), matrix);
+  }
+
+  async listCompanyShifts(companyId: string): Promise<CompanyShift[]> {
+    const cid = assertCompanyId(companyId);
+    let list = this.companyShifts.get(cid);
+    if (!list) {
+      list = [
+        {
+          id: `shift-${cid}-default`,
+          companyId: cid,
+          code: 'DAY',
+          nameEn: 'General Day Shift',
+          nameAr: 'وردية العمل النهارية العامة',
+          type: 'day',
+          startLocal: '08:30',
+          endLocal: '17:00',
+          crossMidnight: false,
+          graceMinutes: 10,
+          overtimeAllowed: true,
+          effectiveFrom: '2025-01-01',
+          active: true,
+          createdAtUtc: new Date().toISOString(),
+        },
+      ];
+      this.companyShifts.set(cid, list);
+    }
+    return list;
+  }
+  async getCompanyShiftById(companyId: string, shiftId: string): Promise<CompanyShift | null> {
+    const shifts = await this.listCompanyShifts(companyId);
+    return shifts.find((s) => s.id === shiftId) || null;
+  }
+  async createCompanyShift(shift: CompanyShift): Promise<void> {
+    const shifts = await this.listCompanyShifts(shift.companyId);
+    shifts.push(shift);
+  }
+  async updateCompanyShift(shift: CompanyShift): Promise<void> {
+    const shifts = await this.listCompanyShifts(shift.companyId);
+    const idx = shifts.findIndex((s) => s.id === shift.id);
+    if (idx >= 0) shifts[idx] = shift;
+    else shifts.push(shift);
+  }
+  async deleteCompanyShift(companyId: string, shiftId: string): Promise<boolean> {
+    const shifts = await this.listCompanyShifts(companyId);
+    const idx = shifts.findIndex((s) => s.id === shiftId);
+    if (idx >= 0) {
+      shifts.splice(idx, 1);
+      return true;
+    }
+    return false;
+  }
+  async listShiftRoster(companyId: string, monthStr?: string): Promise<ShiftRosterAssignment[]> {
+    const cid = assertCompanyId(companyId);
+    let list = this.shiftRoster.get(cid);
+    if (!list) {
+      list = [];
+      this.shiftRoster.set(cid, list);
+    }
+    if (monthStr) {
+      return list.filter((r) => r.workDateLocal.startsWith(monthStr));
+    }
+    return list;
+  }
+  async upsertShiftRoster(assignment: ShiftRosterAssignment): Promise<void> {
+    const list = await this.listShiftRoster(assignment.companyId);
+    const idx = list.findIndex((r) => r.employeeId === assignment.employeeId && r.workDateLocal === assignment.workDateLocal);
+    if (idx >= 0) {
+      list[idx] = assignment;
+    } else {
+      list.push(assignment);
+    }
+  }
+
+  async listDocumentVaultConfigs(companyId: string): Promise<DocumentVaultConfigRecord[]> {
+    const cid = assertCompanyId(companyId);
+    return (this.documentVaultConfigs.get(cid) ?? []).map((c) => ({ ...c }));
+  }
+
+  async getDocumentVaultConfig(companyId: string, provider: VaultProvider): Promise<DocumentVaultConfigRecord | null> {
+    const cid = assertCompanyId(companyId);
+    const hit = (this.documentVaultConfigs.get(cid) ?? []).find((c) => c.provider === provider);
+    return hit ? { ...hit } : null;
+  }
+
+  async upsertDocumentVaultConfig(record: DocumentVaultConfigRecord): Promise<void> {
+    const cid = assertCompanyId(record.companyId);
+    const list = this.documentVaultConfigs.get(cid) ?? [];
+    const idx = list.findIndex((c) => c.provider === record.provider);
+    if (idx >= 0) list[idx] = { ...record };
+    else list.push({ ...record });
+    this.documentVaultConfigs.set(cid, list);
+  }
+
+  async deleteDocumentVaultConfig(companyId: string, provider: VaultProvider): Promise<boolean> {
+    const cid = assertCompanyId(companyId);
+    const list = this.documentVaultConfigs.get(cid) ?? [];
+    const idx = list.findIndex((c) => c.provider === provider);
+    if (idx >= 0) {
+      list.splice(idx, 1);
+      this.documentVaultConfigs.set(cid, list);
+      return true;
+    }
+    return false;
+  }
+
+  async listStoredDocuments(
+    companyId: string,
+    filter?: { employeeId?: string; docType?: string },
+  ): Promise<StoredDocumentRecord[]> {
+    const cid = assertCompanyId(companyId);
+    let rows = this.storedDocuments.get(cid) ?? [];
+    if (filter?.employeeId) {
+      rows = rows.filter((r) => r.employeeId === filter.employeeId);
+    }
+    if (filter?.docType) {
+      rows = rows.filter((r) => r.docType === filter.docType);
+    }
+    return rows.map((r) => ({ ...r }));
+  }
+
+  async getStoredDocumentById(companyId: string, docId: string): Promise<StoredDocumentRecord | null> {
+    const cid = assertCompanyId(companyId);
+    const hit = (this.storedDocuments.get(cid) ?? []).find((d) => d.id === docId);
+    return hit ? { ...hit } : null;
+  }
+
+  async getStoredDocumentByLegacyFileId(companyId: string, legacyFileId: string): Promise<StoredDocumentRecord | null> {
+    const cid = assertCompanyId(companyId);
+    const hit = (this.storedDocuments.get(cid) ?? []).find((d) => d.legacyFileId === legacyFileId || d.id === legacyFileId);
+    return hit ? { ...hit } : null;
+  }
+
+  async createStoredDocument(doc: StoredDocumentRecord): Promise<void> {
+    const cid = assertCompanyId(doc.companyId);
+    const list = this.storedDocuments.get(cid) ?? [];
+    list.push({ ...doc });
+    this.storedDocuments.set(cid, list);
+  }
+
+  async updateStoredDocument(doc: StoredDocumentRecord): Promise<void> {
+    const cid = assertCompanyId(doc.companyId);
+    const list = this.storedDocuments.get(cid) ?? [];
+    const idx = list.findIndex((d) => d.id === doc.id);
+    if (idx >= 0) list[idx] = { ...doc };
+    else list.push({ ...doc });
+    this.storedDocuments.set(cid, list);
+  }
 
   constructor(companyStorageFilePath?: string) {
     this.companyStorageFilePath = companyStorageFilePath;
@@ -1295,6 +3074,8 @@ export class MemoryStore implements DataStore {
       photoProcessorName?: string;
       department?: string;
       workSiteId?: string;
+      employeeType?: 'TDC' | 'Contractor';
+      contractorId?: string | null;
       role?: Role;
       assignedProjectIds?: string[];
     },
@@ -1321,6 +3102,8 @@ export class MemoryStore implements DataStore {
       ...(patch.photoProcessorName !== undefined ? { photoProcessorName: patch.photoProcessorName } : {}),
       ...(patch.department !== undefined ? { department: patch.department } : {}),
       ...(patch.workSiteId !== undefined ? { workSiteId: patch.workSiteId } : {}),
+      ...(patch.employeeType !== undefined ? { employeeType: patch.employeeType } : {}),
+      ...(patch.contractorId !== undefined ? { contractorId: patch.contractorId || undefined } : {}),
       ...(patch.role !== undefined ? { role: patch.role } : {}),
       ...(patch.assignedProjectIds !== undefined ? { assignedProjectIds: [...patch.assignedProjectIds] } : {}),
     };
@@ -1468,6 +3251,15 @@ export class MemoryStore implements DataStore {
   }
 
   async countCollections(): Promise<Record<string, number>> {
+    let vaultConfigCount = 0;
+    for (const rows of this.documentVaultConfigs.values()) vaultConfigCount += rows.length;
+    let storedDocCount = 0;
+    for (const rows of this.storedDocuments.values()) storedDocCount += rows.length;
+    const countMapLists = <T>(m: Map<string, T[]>) => {
+      let sum = 0;
+      for (const rows of m.values()) sum += rows.length;
+      return sum;
+    };
     return {
       companies: this.companies.size,
       users: this.users.size,
@@ -1479,11 +3271,37 @@ export class MemoryStore implements DataStore {
       hello_greetings: this.helloGreetings.length,
       schema_migrations: this.schemaMigrations.size,
       update_history: this.systemUpdateHistory.length,
+      document_vault_configs: vaultConfigCount,
+      stored_documents: storedDocCount,
+      asset_configs: this.assetConfigs.size,
+      asset_categories: countMapLists(this.assetCategories),
+      project_locations: countMapLists(this.projectLocations),
+      contractors: countMapLists(this.contractors),
+      assets: countMapLists(this.assets),
+      asset_custodies: countMapLists(this.assetCustodies),
+      asset_status_history: countMapLists(this.assetStatusHistory),
+      asset_services: countMapLists(this.assetServices),
+      asset_documents: countMapLists(this.assetDocuments),
+      asset_audit_cycles: countMapLists(this.assetAuditCycles),
+      asset_audit_entries: countMapLists(this.assetAuditEntries),
+      asset_activities: countMapLists(this.assetActivities),
+      asset_requests: countMapLists(this.assetRequests),
     };
   }
 
   async exportAllCollections(companyIdFilter?: string): Promise<ExportedCollectionMap> {
     const matchCompany = (cid?: string) => !companyIdFilter || cid === companyIdFilter;
+    const flattenMapLists = <T extends object>(m: Map<string, T[]>): Record<string, unknown>[] => {
+      const out: Record<string, unknown>[] = [];
+      for (const [cid, rows] of m.entries()) {
+        if (matchCompany(cid)) {
+          for (const r of rows) out.push({ ...(r as Record<string, unknown>) });
+        }
+      }
+      return out;
+    };
+    const vaultConfigs = flattenMapLists(this.documentVaultConfigs);
+    const storedDocs = flattenMapLists(this.storedDocuments);
     return {
       companies: Array.from(this.companies.values())
         .filter((c) => !companyIdFilter || c.id === companyIdFilter)
@@ -1509,6 +3327,23 @@ export class MemoryStore implements DataStore {
       schema_migrations: companyIdFilter ? [] : Array.from(this.schemaMigrations.values()).map((m) => ({ ...m })),
       schema_state: companyIdFilter ? [] : this.systemSchemaState ? [{ ...this.systemSchemaState }] : [],
       update_history: companyIdFilter ? [] : this.systemUpdateHistory.map((h) => ({ ...h })),
+      document_vault_configs: vaultConfigs,
+      stored_documents: storedDocs,
+      asset_configs: Array.from(this.assetConfigs.entries())
+        .filter(([cid]) => matchCompany(cid))
+        .map(([, v]) => ({ ...v })),
+      asset_categories: flattenMapLists(this.assetCategories),
+      project_locations: flattenMapLists(this.projectLocations),
+      contractors: flattenMapLists(this.contractors),
+      assets: flattenMapLists(this.assets),
+      asset_custodies: flattenMapLists(this.assetCustodies),
+      asset_status_history: flattenMapLists(this.assetStatusHistory),
+      asset_services: flattenMapLists(this.assetServices),
+      asset_documents: flattenMapLists(this.assetDocuments),
+      asset_audit_cycles: flattenMapLists(this.assetAuditCycles),
+      asset_audit_entries: flattenMapLists(this.assetAuditEntries),
+      asset_activities: flattenMapLists(this.assetActivities),
+      asset_requests: flattenMapLists(this.assetRequests),
     };
   }
 
@@ -1523,6 +3358,21 @@ export class MemoryStore implements DataStore {
       this.attendance = [];
       this.auditLogs = [];
       this.helloGreetings = [];
+      this.documentVaultConfigs.clear();
+      this.storedDocuments.clear();
+      this.assetConfigs.clear();
+      this.assetCategories.clear();
+      this.projectLocations.clear();
+      this.contractors.clear();
+      this.assets.clear();
+      this.assetCustodies.clear();
+      this.assetStatusHistory.clear();
+      this.assetServices.clear();
+      this.assetDocuments.clear();
+      this.assetAuditCycles.clear();
+      this.assetAuditEntries.clear();
+      this.assetActivities.clear();
+      this.assetRequests.clear();
       return;
     }
     this.companies.delete(cid);
@@ -1541,6 +3391,21 @@ export class MemoryStore implements DataStore {
     this.attendance = this.attendance.filter((a) => a.companyId !== cid);
     this.auditLogs = this.auditLogs.filter((a) => a.companyId !== cid);
     this.helloGreetings = this.helloGreetings.filter((h) => h.companyId !== cid);
+    this.documentVaultConfigs.delete(cid);
+    this.storedDocuments.delete(cid);
+    this.assetConfigs.delete(cid);
+    this.assetCategories.delete(cid);
+    this.projectLocations.delete(cid);
+    this.contractors.delete(cid);
+    this.assets.delete(cid);
+    this.assetCustodies.delete(cid);
+    this.assetStatusHistory.delete(cid);
+    this.assetServices.delete(cid);
+    this.assetDocuments.delete(cid);
+    this.assetAuditCycles.delete(cid);
+    this.assetAuditEntries.delete(cid);
+    this.assetActivities.delete(cid);
+    this.assetRequests.delete(cid);
   }
 
   async importCollectionRecords(
@@ -1694,8 +3559,272 @@ export class MemoryStore implements DataStore {
         }
         break;
       }
+      case 'document_vault_configs': {
+        if (opts?.mode === 'replace') {
+          if (cid) this.documentVaultConfigs.delete(cid);
+          else this.documentVaultConfigs.clear();
+        }
+        for (const row of filtered) {
+          const rec = row as unknown as DocumentVaultConfigRecord;
+          if (rec.companyId && rec.provider) {
+            await this.upsertDocumentVaultConfig(rec);
+            imported++;
+          }
+        }
+        break;
+      }
+      case 'stored_documents': {
+        if (opts?.mode === 'replace') {
+          if (cid) this.storedDocuments.delete(cid);
+          else this.storedDocuments.clear();
+        }
+        for (const row of filtered) {
+          const doc = row as unknown as StoredDocumentRecord;
+          if (doc.companyId && doc.id) {
+            await this.updateStoredDocument(doc);
+            imported++;
+          }
+        }
+        break;
+      }
+      case 'asset_configs': {
+        for (const row of filtered) {
+          const cfg = row as unknown as AssetConfig;
+          if (cfg.companyId) {
+            await this.saveAssetConfig(cfg);
+            imported++;
+          }
+        }
+        break;
+      }
+      case 'asset_categories':
+      case 'project_locations':
+      case 'contractors':
+      case 'assets':
+      case 'asset_custodies':
+      case 'asset_status_history':
+      case 'asset_services':
+      case 'asset_documents':
+      case 'asset_audit_cycles':
+      case 'asset_audit_entries':
+      case 'asset_activities':
+      case 'asset_requests': {
+        for (const row of filtered) {
+          if (!row.companyId) continue;
+          if (collectionName === 'asset_categories') await this.upsertAssetCategory(row as unknown as AssetCategory);
+          else if (collectionName === 'project_locations') await this.upsertProjectLocation(row as unknown as ProjectLocation);
+          else if (collectionName === 'contractors') await this.upsertContractor(row as unknown as Contractor);
+          else if (collectionName === 'assets') await this.upsertAsset(row as unknown as AssetRecord);
+          else if (collectionName === 'asset_custodies') await this.upsertAssetCustody(row as unknown as AssetCustodyRecord);
+          else if (collectionName === 'asset_status_history') await this.appendAssetStatusHistory(row as unknown as AssetStatusHistoryRecord);
+          else if (collectionName === 'asset_services') await this.upsertAssetService(row as unknown as AssetServiceRecord);
+          else if (collectionName === 'asset_documents') await this.upsertAssetDocument(row as unknown as AssetDocumentRecord);
+          else if (collectionName === 'asset_audit_cycles') await this.upsertAssetAuditCycle(row as unknown as AssetAuditCycle);
+          else if (collectionName === 'asset_audit_entries') await this.upsertAssetAuditEntry(row as unknown as AssetAuditEntry);
+          else if (collectionName === 'asset_activities') await this.appendAssetActivity(row as unknown as AssetActivityRecord);
+          else if (collectionName === 'asset_requests') await this.upsertAssetRequest(row as unknown as AssetRequestRecord);
+          imported++;
+        }
+        break;
+      }
     }
     return imported;
+  }
+
+  // --- Assets Module Persistence ---
+  private upsertInList<T extends { id: string; companyId: string }>(map: Map<string, T[]>, item: T): void {
+    const cid = assertCompanyId(item.companyId);
+    const list = map.get(cid) ?? [];
+    const idx = list.findIndex((r) => r.id === item.id);
+    if (idx >= 0) list[idx] = { ...item };
+    else list.push({ ...item });
+    map.set(cid, list);
+  }
+
+  private deleteFromList<T extends { id: string }>(map: Map<string, T[]>, companyId: string, id: string): boolean {
+    const cid = assertCompanyId(companyId);
+    const list = map.get(cid);
+    if (!list) return false;
+    const idx = list.findIndex((r) => r.id === id);
+    if (idx < 0) return false;
+    list.splice(idx, 1);
+    return true;
+  }
+
+  async getAssetConfig(companyId: string): Promise<AssetConfig | null> {
+    const cid = assertCompanyId(companyId);
+    const cfg = this.assetConfigs.get(cid);
+    return cfg ? { ...cfg } : null;
+  }
+
+  async saveAssetConfig(config: AssetConfig): Promise<void> {
+    const cid = assertCompanyId(config.companyId);
+    this.assetConfigs.set(cid, { ...config });
+  }
+
+  async listAssetCategories(companyId: string): Promise<AssetCategory[]> {
+    const cid = assertCompanyId(companyId);
+    return [...(this.assetCategories.get(cid) ?? [])];
+  }
+
+  async upsertAssetCategory(cat: AssetCategory): Promise<void> {
+    this.upsertInList(this.assetCategories, cat);
+  }
+
+  async deleteAssetCategory(companyId: string, categoryId: string): Promise<boolean> {
+    return this.deleteFromList(this.assetCategories, companyId, categoryId);
+  }
+
+  async listProjectLocations(companyId: string, projectId?: string): Promise<ProjectLocation[]> {
+    const cid = assertCompanyId(companyId);
+    const rows = this.projectLocations.get(cid) ?? [];
+    return projectId ? rows.filter((r) => r.projectId === projectId) : [...rows];
+  }
+
+  async upsertProjectLocation(loc: ProjectLocation): Promise<void> {
+    this.upsertInList(this.projectLocations, loc);
+  }
+
+  async deleteProjectLocation(companyId: string, locationId: string): Promise<boolean> {
+    return this.deleteFromList(this.projectLocations, companyId, locationId);
+  }
+
+  async listContractors(companyId: string): Promise<Contractor[]> {
+    const cid = assertCompanyId(companyId);
+    return [...(this.contractors.get(cid) ?? [])];
+  }
+
+  async upsertContractor(contractor: Contractor): Promise<void> {
+    this.upsertInList(this.contractors, contractor);
+  }
+
+  async deleteContractor(companyId: string, contractorId: string): Promise<boolean> {
+    return this.deleteFromList(this.contractors, companyId, contractorId);
+  }
+
+  async listAssets(companyId: string): Promise<AssetRecord[]> {
+    const cid = assertCompanyId(companyId);
+    return [...(this.assets.get(cid) ?? [])];
+  }
+
+  async getAssetById(companyId: string, assetId: string): Promise<AssetRecord | null> {
+    const cid = assertCompanyId(companyId);
+    return (this.assets.get(cid) ?? []).find((a) => a.id === assetId) ?? null;
+  }
+
+  async findAssetByQrToken(qrToken: string): Promise<AssetRecord | null> {
+    const tok = String(qrToken || '').trim();
+    if (!tok) return null;
+    for (const rows of this.assets.values()) {
+      const hit = rows.find((a) => a.qrToken === tok);
+      if (hit) return { ...hit };
+    }
+    return null;
+  }
+
+  async upsertAsset(asset: AssetRecord): Promise<void> {
+    this.upsertInList(this.assets, asset);
+  }
+
+  async deleteAsset(companyId: string, assetId: string): Promise<boolean> {
+    return this.deleteFromList(this.assets, companyId, assetId);
+  }
+
+  async listAssetCustodies(companyId: string, assetId?: string): Promise<AssetCustodyRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const rows = this.assetCustodies.get(cid) ?? [];
+    return assetId ? rows.filter((r) => r.assetId === assetId) : [...rows];
+  }
+
+  async upsertAssetCustody(custody: AssetCustodyRecord): Promise<void> {
+    this.upsertInList(this.assetCustodies, custody);
+  }
+
+  async listAssetStatusHistory(companyId: string, assetId?: string): Promise<AssetStatusHistoryRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const rows = this.assetStatusHistory.get(cid) ?? [];
+    return (assetId ? rows.filter((r) => r.assetId === assetId) : [...rows]).sort((a, b) =>
+      b.changedAtUtc.localeCompare(a.changedAtUtc),
+    );
+  }
+
+  async appendAssetStatusHistory(rec: AssetStatusHistoryRecord): Promise<void> {
+    this.upsertInList(this.assetStatusHistory, rec);
+  }
+
+  async listAssetServices(companyId: string, assetId?: string): Promise<AssetServiceRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const rows = this.assetServices.get(cid) ?? [];
+    return (assetId ? rows.filter((r) => r.assetId === assetId) : [...rows]).sort((a, b) =>
+      b.serviceDate.localeCompare(a.serviceDate),
+    );
+  }
+
+  async upsertAssetService(svc: AssetServiceRecord): Promise<void> {
+    this.upsertInList(this.assetServices, svc);
+  }
+
+  async deleteAssetService(companyId: string, serviceId: string): Promise<boolean> {
+    return this.deleteFromList(this.assetServices, companyId, serviceId);
+  }
+
+  async listAssetDocuments(companyId: string, assetId?: string): Promise<AssetDocumentRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const rows = this.assetDocuments.get(cid) ?? [];
+    return (assetId ? rows.filter((r) => r.assetId === assetId) : [...rows]).sort((a, b) =>
+      b.uploadedAtUtc.localeCompare(a.uploadedAtUtc),
+    );
+  }
+
+  async upsertAssetDocument(doc: AssetDocumentRecord): Promise<void> {
+    this.upsertInList(this.assetDocuments, doc);
+  }
+
+  async deleteAssetDocument(companyId: string, docId: string): Promise<boolean> {
+    return this.deleteFromList(this.assetDocuments, companyId, docId);
+  }
+
+  async listAssetAuditCycles(companyId: string): Promise<AssetAuditCycle[]> {
+    const cid = assertCompanyId(companyId);
+    return [...(this.assetAuditCycles.get(cid) ?? [])].sort((a, b) => b.createdAtUtc.localeCompare(a.createdAtUtc));
+  }
+
+  async upsertAssetAuditCycle(cycle: AssetAuditCycle): Promise<void> {
+    this.upsertInList(this.assetAuditCycles, cycle);
+  }
+
+  async listAssetAuditEntries(companyId: string, cycleId?: string): Promise<AssetAuditEntry[]> {
+    const cid = assertCompanyId(companyId);
+    const rows = this.assetAuditEntries.get(cid) ?? [];
+    return cycleId ? rows.filter((r) => r.cycleId === cycleId) : [...rows];
+  }
+
+  async upsertAssetAuditEntry(entry: AssetAuditEntry): Promise<void> {
+    this.upsertInList(this.assetAuditEntries, entry);
+  }
+
+  async listAssetActivities(companyId: string, assetId?: string): Promise<AssetActivityRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const rows = this.assetActivities.get(cid) ?? [];
+    return (assetId ? rows.filter((r) => r.assetId === assetId) : [...rows]).sort((a, b) =>
+      b.createdAtUtc.localeCompare(a.createdAtUtc),
+    );
+  }
+
+  async appendAssetActivity(act: AssetActivityRecord): Promise<void> {
+    const cid = assertCompanyId(act.companyId);
+    const list = this.assetActivities.get(cid) ?? [];
+    list.unshift({ ...act });
+    this.assetActivities.set(cid, list);
+  }
+
+  async listAssetRequests(companyId: string): Promise<AssetRequestRecord[]> {
+    const cid = assertCompanyId(companyId);
+    return [...(this.assetRequests.get(cid) ?? [])].sort((a, b) => b.createdAtUtc.localeCompare(a.createdAtUtc));
+  }
+
+  async upsertAssetRequest(req: AssetRequestRecord): Promise<void> {
+    this.upsertInList(this.assetRequests, req);
   }
 }
 

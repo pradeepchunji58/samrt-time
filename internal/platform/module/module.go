@@ -19,12 +19,20 @@ type Permission struct {
 }
 
 type MenuEntry struct {
-	ID         string `json:"id"`
-	LabelEN    string `json:"labelEn"`
-	LabelAR    string `json:"labelAr"`
-	Path       string `json:"path"`
-	Permission string `json:"permission"`
-	Order      int    `json:"order"`
+	ID           string `json:"id"`
+	GroupID      string `json:"groupId,omitempty"`
+	GroupLabelEN string `json:"groupLabelEn,omitempty"`
+	GroupLabelAR string `json:"groupLabelAr,omitempty"`
+	GroupOrder   int    `json:"groupOrder,omitempty"`
+	SubGroup     string `json:"subGroup,omitempty"`
+	LabelEN      string `json:"labelEn"`
+	LabelAR      string `json:"labelAr"`
+	Icon         string `json:"icon,omitempty"`
+	Path         string `json:"path"`
+	Permission   string `json:"permission"`
+	FeatureFlag  string `json:"featureFlag,omitempty"`
+	Status       string `json:"status,omitempty"`
+	Order        int    `json:"order"`
 }
 
 type SettingField struct {

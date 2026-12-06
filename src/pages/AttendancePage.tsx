@@ -30,6 +30,7 @@ interface Props {
   workSites?: WorkSite[];
   records: AttendanceRecord[];
   loading: boolean;
+  initialViewMode?: 'approvals' | 'field' | 'raw' | 'timeline';
   onRefresh: () => void;
 }
 
@@ -41,9 +42,9 @@ const APPROVAL_STATES: DailyApprovalState[] = [
   'Returned',
 ];
 
-export function AttendancePage({ lang, user, company, workSites = [], records, loading, onRefresh }: Props) {
+export function AttendancePage({ lang, user, company, workSites = [], records, loading, initialViewMode, onRefresh }: Props) {
   const t = translations[lang];
-  const [viewMode, setViewMode] = useState<'approvals' | 'field' | 'raw' | 'timeline'>('approvals');
+  const [viewMode, setViewMode] = useState<'approvals' | 'field' | 'raw' | 'timeline'>(initialViewMode || 'approvals');
   const [filter, setFilter] = useState<'all' | 'pending' | 'remote'>('all');
   const [busyId, setBusyId] = useState<string | null>(null);
 
@@ -138,6 +139,10 @@ export function AttendancePage({ lang, user, company, workSites = [], records, l
       setTimelineLoading(false);
     }
   }, [yearMonth]);
+
+  useEffect(() => {
+    if (initialViewMode) setViewMode(initialViewMode);
+  }, [initialViewMode]);
 
   useEffect(() => {
     if (viewMode === 'approvals') void loadApprovals();
@@ -583,8 +588,11 @@ export function AttendancePage({ lang, user, company, workSites = [], records, l
       header: t.mode,
       render: (r) => (
         <div>
-          <div>{r.source || (r.mode === 'remote_no_biometric' ? 'mobile' : 'web')} · {r.mode === 'remote_no_biometric' ? t.remoteNoBiometric : t.officeGeofence}</div>
+          <div>{r.sourceLabel || r.source || (r.mode === 'remote_no_biometric' ? 'mobile' : 'web')} · {r.mode === 'remote_no_biometric' ? t.remoteNoBiometric : t.officeGeofence}</div>
           {r.remoteNote && <div className={styles.moduleMeta}>{r.remoteNote}</div>}
+          {r.supersededAtUtc && (
+            <div className={styles.moduleMeta}>[Replaced]</div>
+          )}
         </div>
       ),
     },
@@ -606,13 +614,15 @@ export function AttendancePage({ lang, user, company, workSites = [], records, l
       render: (r) => (
         <StatusText
           tone={
-            r.approvalStatus === 'approved' || r.approvalStatus === 'auto_verified'
-              ? 'success'
-              : r.approvalStatus === 'rejected'
-                ? 'danger'
-                : 'warning'
+            r.supersededAtUtc
+              ? 'neutral'
+              : r.approvalStatus === 'approved' || r.approvalStatus === 'auto_verified'
+                ? 'success'
+                : r.approvalStatus === 'rejected'
+                  ? 'danger'
+                  : 'warning'
           }
-          label={r.approvalStatus.replace('_', ' ')}
+          label={r.supersededAtUtc ? 'replaced' : r.approvalStatus.replace('_', ' ')}
         />
       ),
     },

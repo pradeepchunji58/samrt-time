@@ -15,7 +15,11 @@ import {
   type AuditQueryParams,
   type CheckedZoneSnapshot,
   type Company,
+  type CompanyPermissionMatrix,
+  type CompanyRole,
+  type CompanyShift,
   type DataStore,
+  type DocumentVaultConfigRecord,
   type EmailSettings,
   type EmployeeRecord,
   type ExportedCollectionMap,
@@ -24,14 +28,33 @@ import {
   type Role,
   type SchemaMigrationRecord,
   type ShiftConfig,
+  type ShiftRosterAssignment,
   type SignInPolicy,
+  type StoredDocumentRecord,
   type SystemSchemaState,
   type SystemUpdateHistoryRecord,
   type ThemePreference,
   type User,
+  type VaultProvider,
   type WizardDraftPayload,
   type WorkSite,
 } from './store.ts';
+import type {
+  AssetActivityRecord,
+  AssetAuditCycle,
+  AssetAuditEntry,
+  AssetCategory,
+  AssetConfig,
+  AssetCustodyRecord,
+  AssetDocumentRecord,
+  AssetRecord,
+  AssetRequestRecord,
+  AssetServiceRecord,
+  AssetStatusHistoryRecord,
+  Contractor,
+  ProjectLocation,
+} from './modules/assets.ts';
+import { createSeedRolesForCompany } from './modules/rbac.ts';
 
 export interface MysqlConnectionParams {
   host: string;
@@ -99,6 +122,10 @@ export class MysqlStore implements DataStore {
   readonly adapterName = 'mysql';
   readonly databaseName: string;
   private pool: Pool;
+  private companyRoles = new Map<string, CompanyRole[]>();
+  private companyPermissionMatrices = new Map<string, CompanyPermissionMatrix>();
+  private companyShifts = new Map<string, CompanyShift[]>();
+  private shiftRoster = new Map<string, ShiftRosterAssignment[]>();
 
   private constructor(pool: Pool, databaseName: string) {
     this.pool = pool;
@@ -354,6 +381,143 @@ export class MysqlStore implements DataStore {
         notes TEXT NULL,
         KEY idx_uh_started (started_at_utc)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS document_vault_configs (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        company_id VARCHAR(64) NOT NULL,
+        provider VARCHAR(32) NOT NULL,
+        is_active TINYINT(1) NOT NULL DEFAULT 0,
+        payload_json JSON NOT NULL,
+        updated_at_utc DATETIME(3) NOT NULL,
+        UNIQUE KEY uniq_vault_comp_prov (company_id, provider)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS stored_documents (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        company_id VARCHAR(64) NOT NULL,
+        employee_id VARCHAR(64) NOT NULL,
+        legacy_file_id VARCHAR(128) NULL,
+        doc_type VARCHAR(64) NOT NULL,
+        provider VARCHAR(32) NOT NULL,
+        payload_json JSON NOT NULL,
+        uploaded_at_utc DATETIME(3) NOT NULL,
+        KEY idx_sdoc_comp_emp (company_id, employee_id),
+        KEY idx_sdoc_legacy (company_id, legacy_file_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS asset_configs (
+        company_id VARCHAR(64) NOT NULL PRIMARY KEY,
+        payload_json JSON NOT NULL,
+        updated_at_utc DATETIME(3) NOT NULL
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS asset_categories (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        company_id VARCHAR(64) NOT NULL,
+        code VARCHAR(32) NOT NULL,
+        payload_json JSON NOT NULL,
+        KEY idx_acat_comp (company_id, code)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS project_locations (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        company_id VARCHAR(64) NOT NULL,
+        project_id VARCHAR(64) NOT NULL,
+        payload_json JSON NOT NULL,
+        KEY idx_ploc_comp_proj (company_id, project_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS contractors (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        company_id VARCHAR(64) NOT NULL,
+        payload_json JSON NOT NULL,
+        KEY idx_contr_comp (company_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS assets (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        company_id VARCHAR(64) NOT NULL,
+        tag VARCHAR(128) NOT NULL,
+        qr_token VARCHAR(128) NULL,
+        project_id VARCHAR(64) NULL,
+        status VARCHAR(32) NOT NULL,
+        payload_json JSON NOT NULL,
+        UNIQUE KEY uniq_asset_comp_tag (company_id, tag),
+        UNIQUE KEY uniq_asset_qr (qr_token),
+        KEY idx_asset_proj_status (company_id, project_id, status)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS asset_custodies (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        company_id VARCHAR(64) NOT NULL,
+        asset_id VARCHAR(64) NOT NULL,
+        active TINYINT(1) NOT NULL DEFAULT 1,
+        payload_json JSON NOT NULL,
+        KEY idx_acust_comp_asset (company_id, asset_id, active)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS asset_status_history (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        company_id VARCHAR(64) NOT NULL,
+        asset_id VARCHAR(64) NOT NULL,
+        changed_at_utc DATETIME(3) NOT NULL,
+        payload_json JSON NOT NULL,
+        KEY idx_ash_comp_asset (company_id, asset_id, changed_at_utc)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS asset_services (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        company_id VARCHAR(64) NOT NULL,
+        asset_id VARCHAR(64) NOT NULL,
+        service_date VARCHAR(32) NOT NULL,
+        payload_json JSON NOT NULL,
+        KEY idx_asvc_comp_asset (company_id, asset_id, service_date)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS asset_documents (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        company_id VARCHAR(64) NOT NULL,
+        asset_id VARCHAR(64) NOT NULL,
+        uploaded_at_utc DATETIME(3) NOT NULL,
+        payload_json JSON NOT NULL,
+        KEY idx_adoc_comp_asset (company_id, asset_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS asset_audit_cycles (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        company_id VARCHAR(64) NOT NULL,
+        status VARCHAR(32) NOT NULL,
+        created_at_utc DATETIME(3) NOT NULL,
+        payload_json JSON NOT NULL,
+        KEY idx_aaudc_comp (company_id, status)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS asset_audit_entries (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        company_id VARCHAR(64) NOT NULL,
+        cycle_id VARCHAR(64) NOT NULL,
+        asset_id VARCHAR(64) NOT NULL,
+        payload_json JSON NOT NULL,
+        KEY idx_aaude_comp_cycle (company_id, cycle_id, asset_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS asset_activities (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        company_id VARCHAR(64) NOT NULL,
+        asset_id VARCHAR(64) NULL,
+        created_at_utc DATETIME(3) NOT NULL,
+        payload_json JSON NOT NULL,
+        KEY idx_aact_comp_asset (company_id, asset_id, created_at_utc)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS asset_requests (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        company_id VARCHAR(64) NOT NULL,
+        requester_employee_id VARCHAR(64) NOT NULL,
+        created_at_utc DATETIME(3) NOT NULL,
+        payload_json JSON NOT NULL,
+        KEY idx_areq_comp_emp (company_id, requester_employee_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
     ];
 
     for (const sql of statements) {
@@ -367,6 +531,8 @@ export class MysqlStore implements DataStore {
       'ALTER TABLE employees ADD COLUMN full_name_ar VARCHAR(255) NULL',
       'ALTER TABLE employees ADD COLUMN job_title VARCHAR(191) NULL',
       'ALTER TABLE employees ADD COLUMN photo_file_id VARCHAR(64) NULL',
+      'ALTER TABLE employees ADD COLUMN employee_type VARCHAR(24) NULL',
+      'ALTER TABLE employees ADD COLUMN contractor_id VARCHAR(64) NULL',
       'ALTER TABLE worksites ADD COLUMN code VARCHAR(64) NULL',
       'ALTER TABLE worksites ADD COLUMN name_ar VARCHAR(191) NULL',
       'ALTER TABLE worksites ADD COLUMN address VARCHAR(512) NULL',
@@ -827,10 +993,18 @@ export class MysqlStore implements DataStore {
         toMysqlUtc(emp.createdAtUtc),
       ],
     );
-    if (emp.fullNameAr || emp.jobTitle || emp.photoFileId) {
+    if (emp.fullNameAr || emp.jobTitle || emp.photoFileId || emp.employeeType || emp.contractorId) {
       await this.pool.query(
-        'UPDATE employees SET full_name_ar = ?, job_title = ?, photo_file_id = ? WHERE id = ? AND company_id = ?',
-        [emp.fullNameAr ?? null, emp.jobTitle ?? null, emp.photoFileId ?? null, emp.id, cid],
+        'UPDATE employees SET full_name_ar = ?, job_title = ?, photo_file_id = ?, employee_type = ?, contractor_id = ? WHERE id = ? AND company_id = ?',
+        [
+          emp.fullNameAr ?? null,
+          emp.jobTitle ?? null,
+          emp.photoFileId ?? null,
+          emp.employeeType ?? null,
+          emp.contractorId ?? null,
+          emp.id,
+          cid,
+        ],
       );
     }
   }
@@ -871,6 +1045,14 @@ export class MysqlStore implements DataStore {
     if (patch.role !== undefined) {
       fields.push('role = ?');
       args.push(patch.role);
+    }
+    if (patch.employeeType !== undefined) {
+      fields.push('employee_type = ?');
+      args.push(patch.employeeType);
+    }
+    if (patch.contractorId !== undefined) {
+      fields.push('contractor_id = ?');
+      args.push(patch.contractorId);
     }
     if (fields.length > 0) {
       args.push(id, cid);
@@ -1268,6 +1450,21 @@ export class MysqlStore implements DataStore {
       ['hello_greetings', 'hello_greetings'],
       ['schema_migrations', 'schema_migrations'],
       ['update_history', 'update_history'],
+      ['document_vault_configs', 'document_vault_configs'],
+      ['stored_documents', 'stored_documents'],
+      ['asset_configs', 'asset_configs'],
+      ['asset_categories', 'asset_categories'],
+      ['project_locations', 'project_locations'],
+      ['contractors', 'contractors'],
+      ['assets', 'assets'],
+      ['asset_custodies', 'asset_custodies'],
+      ['asset_status_history', 'asset_status_history'],
+      ['asset_services', 'asset_services'],
+      ['asset_documents', 'asset_documents'],
+      ['asset_audit_cycles', 'asset_audit_cycles'],
+      ['asset_audit_entries', 'asset_audit_entries'],
+      ['asset_activities', 'asset_activities'],
+      ['asset_requests', 'asset_requests'],
     ];
     const out: Record<string, number> = {};
     for (const [key, tbl] of tables) {
@@ -1303,6 +1500,21 @@ export class MysqlStore implements DataStore {
       companyIdFilter ? 'SELECT * FROM hello_greetings WHERE company_id = ?' : 'SELECT * FROM hello_greetings',
       companyIdFilter ? [companyIdFilter] : [],
     );
+    const [vaultRows] = await this.pool.query<RowDataPacket[]>(
+      companyIdFilter ? 'SELECT * FROM document_vault_configs WHERE company_id = ?' : 'SELECT * FROM document_vault_configs',
+      companyIdFilter ? [companyIdFilter] : [],
+    );
+    const [sdocRows] = await this.pool.query<RowDataPacket[]>(
+      companyIdFilter ? 'SELECT * FROM stored_documents WHERE company_id = ?' : 'SELECT * FROM stored_documents',
+      companyIdFilter ? [companyIdFilter] : [],
+    );
+    const readAssetTbl = async (tbl: string): Promise<Record<string, unknown>[]> => {
+      const [rows] = await this.pool.query<RowDataPacket[]>(
+        companyIdFilter ? `SELECT payload_json FROM ${tbl} WHERE company_id = ?` : `SELECT payload_json FROM ${tbl}`,
+        companyIdFilter ? [companyIdFilter] : [],
+      );
+      return rows.map((r) => parseJsonField<Record<string, unknown>>(r.payload_json, {}));
+    };
     const st = companyIdFilter ? null : await this.getSystemSchemaState();
     return {
       companies: companies.map((c) => ({ ...c })),
@@ -1321,12 +1533,42 @@ export class MysqlStore implements DataStore {
       schema_migrations: companyIdFilter ? [] : (await this.listSchemaMigrations()).map((m) => ({ ...m })),
       schema_state: st ? [{ ...st }] : [],
       update_history: companyIdFilter ? [] : (await this.listSystemUpdateHistory()).map((h) => ({ ...h })),
+      document_vault_configs: vaultRows.map((r) => parseJsonField<Record<string, unknown>>(r.payload_json, {})),
+      stored_documents: sdocRows.map((r) => parseJsonField<Record<string, unknown>>(r.payload_json, {})),
+      asset_configs: await readAssetTbl('asset_configs'),
+      asset_categories: await readAssetTbl('asset_categories'),
+      project_locations: await readAssetTbl('project_locations'),
+      contractors: await readAssetTbl('contractors'),
+      assets: await readAssetTbl('assets'),
+      asset_custodies: await readAssetTbl('asset_custodies'),
+      asset_status_history: await readAssetTbl('asset_status_history'),
+      asset_services: await readAssetTbl('asset_services'),
+      asset_documents: await readAssetTbl('asset_documents'),
+      asset_audit_cycles: await readAssetTbl('asset_audit_cycles'),
+      asset_audit_entries: await readAssetTbl('asset_audit_entries'),
+      asset_activities: await readAssetTbl('asset_activities'),
+      asset_requests: await readAssetTbl('asset_requests'),
     };
   }
 
   async clearCollections(opts?: { companyIdFilter?: string }): Promise<void> {
     const cid = opts?.companyIdFilter;
     const pairs: Array<[string, string]> = [
+      ['asset_requests', 'company_id'],
+      ['asset_activities', 'company_id'],
+      ['asset_audit_entries', 'company_id'],
+      ['asset_audit_cycles', 'company_id'],
+      ['asset_documents', 'company_id'],
+      ['asset_services', 'company_id'],
+      ['asset_status_history', 'company_id'],
+      ['asset_custodies', 'company_id'],
+      ['assets', 'company_id'],
+      ['contractors', 'company_id'],
+      ['project_locations', 'company_id'],
+      ['asset_categories', 'company_id'],
+      ['asset_configs', 'company_id'],
+      ['stored_documents', 'company_id'],
+      ['document_vault_configs', 'company_id'],
       ['hello_greetings', 'company_id'],
       ['audit_logs', 'company_id'],
       ['attendance_records', 'company_id'],
@@ -1343,6 +1585,236 @@ export class MysqlStore implements DataStore {
         await this.pool.query(`DELETE FROM ${tbl}`);
       }
     }
+    if (cid) {
+      this.companyRoles.delete(cid);
+      this.companyPermissionMatrices.delete(cid);
+      this.companyShifts.delete(cid);
+      this.shiftRoster.delete(cid);
+    } else {
+      this.companyRoles.clear();
+      this.companyPermissionMatrices.clear();
+      this.companyShifts.clear();
+      this.shiftRoster.clear();
+    }
+  }
+
+  async listCompanyRoles(companyId: string): Promise<CompanyRole[]> {
+    const cid = assertCompanyId(companyId);
+    let list = this.companyRoles.get(cid);
+    if (!list) {
+      list = createSeedRolesForCompany(cid);
+      this.companyRoles.set(cid, list);
+    }
+    return list;
+  }
+  async getCompanyRoleById(companyId: string, roleId: string): Promise<CompanyRole | null> {
+    const roles = await this.listCompanyRoles(companyId);
+    return roles.find((r) => r.id === roleId) || null;
+  }
+  async createCompanyRole(role: CompanyRole): Promise<void> {
+    const roles = await this.listCompanyRoles(role.companyId);
+    roles.push(role);
+  }
+  async updateCompanyRole(role: CompanyRole): Promise<void> {
+    const roles = await this.listCompanyRoles(role.companyId);
+    const idx = roles.findIndex((r) => r.id === role.id);
+    if (idx >= 0) roles[idx] = role;
+    else roles.push(role);
+  }
+  async deleteCompanyRole(companyId: string, roleId: string): Promise<boolean> {
+    const roles = await this.listCompanyRoles(companyId);
+    const idx = roles.findIndex((r) => r.id === roleId);
+    if (idx >= 0) {
+      roles.splice(idx, 1);
+      return true;
+    }
+    return false;
+  }
+  async getCompanyPermissionMatrix(companyId: string): Promise<CompanyPermissionMatrix | null> {
+    const cid = assertCompanyId(companyId);
+    return this.companyPermissionMatrices.get(cid) || null;
+  }
+  async saveCompanyPermissionMatrix(matrix: CompanyPermissionMatrix): Promise<void> {
+    this.companyPermissionMatrices.set(assertCompanyId(matrix.companyId), matrix);
+  }
+
+  async listCompanyShifts(companyId: string): Promise<CompanyShift[]> {
+    const cid = assertCompanyId(companyId);
+    let list = this.companyShifts.get(cid);
+    if (!list) {
+      list = [
+        {
+          id: `shift-${cid}-default`,
+          companyId: cid,
+          code: 'DAY',
+          nameEn: 'General Day Shift',
+          nameAr: 'وردية العمل النهارية العامة',
+          type: 'day',
+          startLocal: '08:30',
+          endLocal: '17:00',
+          crossMidnight: false,
+          graceMinutes: 10,
+          overtimeAllowed: true,
+          effectiveFrom: '2025-01-01',
+          active: true,
+          createdAtUtc: new Date().toISOString(),
+        },
+      ];
+      this.companyShifts.set(cid, list);
+    }
+    return list;
+  }
+  async getCompanyShiftById(companyId: string, shiftId: string): Promise<CompanyShift | null> {
+    const shifts = await this.listCompanyShifts(companyId);
+    return shifts.find((s) => s.id === shiftId) || null;
+  }
+  async createCompanyShift(shift: CompanyShift): Promise<void> {
+    const shifts = await this.listCompanyShifts(shift.companyId);
+    shifts.push(shift);
+  }
+  async updateCompanyShift(shift: CompanyShift): Promise<void> {
+    const shifts = await this.listCompanyShifts(shift.companyId);
+    const idx = shifts.findIndex((s) => s.id === shift.id);
+    if (idx >= 0) shifts[idx] = shift;
+    else shifts.push(shift);
+  }
+  async deleteCompanyShift(companyId: string, shiftId: string): Promise<boolean> {
+    const shifts = await this.listCompanyShifts(companyId);
+    const idx = shifts.findIndex((s) => s.id === shiftId);
+    if (idx >= 0) {
+      shifts.splice(idx, 1);
+      return true;
+    }
+    return false;
+  }
+
+  async listShiftRoster(companyId: string, monthStr?: string): Promise<ShiftRosterAssignment[]> {
+    const cid = assertCompanyId(companyId);
+    let list = this.shiftRoster.get(cid);
+    if (!list) {
+      list = [];
+      this.shiftRoster.set(cid, list);
+    }
+    if (monthStr) {
+      return list.filter((r) => r.workDateLocal.startsWith(monthStr));
+    }
+    return list;
+  }
+  async upsertShiftRoster(assignment: ShiftRosterAssignment): Promise<void> {
+    const list = await this.listShiftRoster(assignment.companyId);
+    const idx = list.findIndex((r) => r.employeeId === assignment.employeeId && r.workDateLocal === assignment.workDateLocal);
+    if (idx >= 0) {
+      list[idx] = assignment;
+    } else {
+      list.push(assignment);
+    }
+  }
+
+  async listDocumentVaultConfigs(companyId: string): Promise<DocumentVaultConfigRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT payload_json FROM document_vault_configs WHERE company_id = ?',
+      [cid],
+    );
+    return rows.map((r) => parseJsonField<DocumentVaultConfigRecord>(r.payload_json, {} as DocumentVaultConfigRecord));
+  }
+
+  async getDocumentVaultConfig(companyId: string, provider: VaultProvider): Promise<DocumentVaultConfigRecord | null> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT payload_json FROM document_vault_configs WHERE company_id = ? AND provider = ? LIMIT 1',
+      [cid, provider],
+    );
+    return rows[0] ? parseJsonField<DocumentVaultConfigRecord>(rows[0].payload_json, {} as DocumentVaultConfigRecord) : null;
+  }
+
+  async upsertDocumentVaultConfig(record: DocumentVaultConfigRecord): Promise<void> {
+    const cid = assertCompanyId(record.companyId);
+    await this.pool.query(
+      `INSERT INTO document_vault_configs (id, company_id, provider, is_active, payload_json, updated_at_utc)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         id = VALUES(id),
+         is_active = VALUES(is_active),
+         payload_json = VALUES(payload_json),
+         updated_at_utc = VALUES(updated_at_utc)`,
+      [record.id, cid, record.provider, record.isActive ? 1 : 0, JSON.stringify(record), new Date(record.updatedAtUtc)],
+    );
+  }
+
+  async deleteDocumentVaultConfig(companyId: string, provider: VaultProvider): Promise<boolean> {
+    const cid = assertCompanyId(companyId);
+    const [res] = await this.pool.query<RowDataPacket[]>(
+      'DELETE FROM document_vault_configs WHERE company_id = ? AND provider = ?',
+      [cid, provider],
+    );
+    const result = res as unknown as { affectedRows?: number };
+    return Boolean(result?.affectedRows && result.affectedRows > 0);
+  }
+
+  async listStoredDocuments(
+    companyId: string,
+    filter?: { employeeId?: string; docType?: string },
+  ): Promise<StoredDocumentRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const conds = ['company_id = ?'];
+    const args: unknown[] = [cid];
+    if (filter?.employeeId) {
+      conds.push('employee_id = ?');
+      args.push(filter.employeeId);
+    }
+    if (filter?.docType) {
+      conds.push('doc_type = ?');
+      args.push(filter.docType);
+    }
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      `SELECT payload_json FROM stored_documents WHERE ${conds.join(' AND ')}`,
+      args,
+    );
+    return rows.map((r) => parseJsonField<StoredDocumentRecord>(r.payload_json, {} as StoredDocumentRecord));
+  }
+
+  async getStoredDocumentById(companyId: string, docId: string): Promise<StoredDocumentRecord | null> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT payload_json FROM stored_documents WHERE company_id = ? AND id = ? LIMIT 1',
+      [cid, docId],
+    );
+    return rows[0] ? parseJsonField<StoredDocumentRecord>(rows[0].payload_json, {} as StoredDocumentRecord) : null;
+  }
+
+  async getStoredDocumentByLegacyFileId(companyId: string, legacyFileId: string): Promise<StoredDocumentRecord | null> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT payload_json FROM stored_documents WHERE company_id = ? AND (legacy_file_id = ? OR id = ?) LIMIT 1',
+      [cid, legacyFileId, legacyFileId],
+    );
+    return rows[0] ? parseJsonField<StoredDocumentRecord>(rows[0].payload_json, {} as StoredDocumentRecord) : null;
+  }
+
+  async createStoredDocument(doc: StoredDocumentRecord): Promise<void> {
+    await this.updateStoredDocument(doc);
+  }
+
+  async updateStoredDocument(doc: StoredDocumentRecord): Promise<void> {
+    const cid = assertCompanyId(doc.companyId);
+    await this.pool.query(
+      `INSERT INTO stored_documents (id, company_id, employee_id, legacy_file_id, doc_type, provider, payload_json, uploaded_at_utc)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         provider = VALUES(provider),
+         payload_json = VALUES(payload_json)`,
+      [
+        doc.id,
+        cid,
+        doc.employeeId,
+        doc.legacyFileId ?? null,
+        doc.docType,
+        doc.provider,
+        JSON.stringify(doc),
+        new Date(doc.uploadedAtUtc),
+      ],
+    );
   }
 
   async importCollectionRecords(
@@ -1394,9 +1866,375 @@ export class MysqlStore implements DataStore {
       } else if (collectionName === 'update_history') {
         await this.appendSystemUpdateHistory(r as unknown as SystemUpdateHistoryRecord);
         count++;
+      } else if (collectionName === 'document_vault_configs') {
+        await this.upsertDocumentVaultConfig(r as unknown as DocumentVaultConfigRecord);
+        count++;
+      } else if (collectionName === 'stored_documents') {
+        await this.updateStoredDocument(r as unknown as StoredDocumentRecord);
+        count++;
+      } else if (collectionName === 'asset_configs') {
+        await this.saveAssetConfig(r as unknown as AssetConfig);
+        count++;
+      } else if (collectionName === 'asset_categories') {
+        await this.upsertAssetCategory(r as unknown as AssetCategory);
+        count++;
+      } else if (collectionName === 'project_locations') {
+        await this.upsertProjectLocation(r as unknown as ProjectLocation);
+        count++;
+      } else if (collectionName === 'contractors') {
+        await this.upsertContractor(r as unknown as Contractor);
+        count++;
+      } else if (collectionName === 'assets') {
+        await this.upsertAsset(r as unknown as AssetRecord);
+        count++;
+      } else if (collectionName === 'asset_custodies') {
+        await this.upsertAssetCustody(r as unknown as AssetCustodyRecord);
+        count++;
+      } else if (collectionName === 'asset_status_history') {
+        await this.appendAssetStatusHistory(r as unknown as AssetStatusHistoryRecord);
+        count++;
+      } else if (collectionName === 'asset_services') {
+        await this.upsertAssetService(r as unknown as AssetServiceRecord);
+        count++;
+      } else if (collectionName === 'asset_documents') {
+        await this.upsertAssetDocument(r as unknown as AssetDocumentRecord);
+        count++;
+      } else if (collectionName === 'asset_audit_cycles') {
+        await this.upsertAssetAuditCycle(r as unknown as AssetAuditCycle);
+        count++;
+      } else if (collectionName === 'asset_audit_entries') {
+        await this.upsertAssetAuditEntry(r as unknown as AssetAuditEntry);
+        count++;
+      } else if (collectionName === 'asset_activities') {
+        await this.appendAssetActivity(r as unknown as AssetActivityRecord);
+        count++;
+      } else if (collectionName === 'asset_requests') {
+        await this.upsertAssetRequest(r as unknown as AssetRequestRecord);
+        count++;
       }
     }
     return count;
+  }
+
+  async getAssetConfig(companyId: string): Promise<AssetConfig | null> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT payload_json FROM asset_configs WHERE company_id = ? LIMIT 1',
+      [cid],
+    );
+    return rows[0] ? parseJsonField<AssetConfig>(rows[0].payload_json, {} as AssetConfig) : null;
+  }
+
+  async saveAssetConfig(config: AssetConfig): Promise<void> {
+    const cid = assertCompanyId(config.companyId);
+    await this.pool.query(
+      `INSERT INTO asset_configs (company_id, payload_json, updated_at_utc) VALUES (?, ?, ?)
+       ON DUPLICATE KEY UPDATE payload_json = VALUES(payload_json), updated_at_utc = VALUES(updated_at_utc)`,
+      [cid, JSON.stringify(config), toMysqlUtc(config.updatedAtUtc || new Date())],
+    );
+  }
+
+  async listAssetCategories(companyId: string): Promise<AssetCategory[]> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT payload_json FROM asset_categories WHERE company_id = ?',
+      [cid],
+    );
+    return rows.map((r) => parseJsonField<AssetCategory>(r.payload_json, {} as AssetCategory));
+  }
+
+  async upsertAssetCategory(cat: AssetCategory): Promise<void> {
+    const cid = assertCompanyId(cat.companyId);
+    await this.pool.query(
+      `INSERT INTO asset_categories (id, company_id, code, payload_json) VALUES (?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE code = VALUES(code), payload_json = VALUES(payload_json)`,
+      [cat.id, cid, cat.code, JSON.stringify(cat)],
+    );
+  }
+
+  async deleteAssetCategory(companyId: string, categoryId: string): Promise<boolean> {
+    const cid = assertCompanyId(companyId);
+    const [res] = await this.pool.query<mysql.ResultSetHeader>(
+      'DELETE FROM asset_categories WHERE id = ? AND company_id = ?',
+      [categoryId, cid],
+    );
+    return (res.affectedRows ?? 0) > 0;
+  }
+
+  async listProjectLocations(companyId: string, projectId?: string): Promise<ProjectLocation[]> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      projectId
+        ? 'SELECT payload_json FROM project_locations WHERE company_id = ? AND project_id = ?'
+        : 'SELECT payload_json FROM project_locations WHERE company_id = ?',
+      projectId ? [cid, projectId] : [cid],
+    );
+    return rows.map((r) => parseJsonField<ProjectLocation>(r.payload_json, {} as ProjectLocation));
+  }
+
+  async upsertProjectLocation(loc: ProjectLocation): Promise<void> {
+    const cid = assertCompanyId(loc.companyId);
+    await this.pool.query(
+      `INSERT INTO project_locations (id, company_id, project_id, payload_json) VALUES (?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE project_id = VALUES(project_id), payload_json = VALUES(payload_json)`,
+      [loc.id, cid, loc.projectId, JSON.stringify(loc)],
+    );
+  }
+
+  async deleteProjectLocation(companyId: string, locationId: string): Promise<boolean> {
+    const cid = assertCompanyId(companyId);
+    const [res] = await this.pool.query<mysql.ResultSetHeader>(
+      'DELETE FROM project_locations WHERE id = ? AND company_id = ?',
+      [locationId, cid],
+    );
+    return (res.affectedRows ?? 0) > 0;
+  }
+
+  async listContractors(companyId: string): Promise<Contractor[]> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT payload_json FROM contractors WHERE company_id = ?',
+      [cid],
+    );
+    return rows.map((r) => parseJsonField<Contractor>(r.payload_json, {} as Contractor));
+  }
+
+  async upsertContractor(contractor: Contractor): Promise<void> {
+    const cid = assertCompanyId(contractor.companyId);
+    await this.pool.query(
+      `INSERT INTO contractors (id, company_id, payload_json) VALUES (?, ?, ?)
+       ON DUPLICATE KEY UPDATE payload_json = VALUES(payload_json)`,
+      [contractor.id, cid, JSON.stringify(contractor)],
+    );
+  }
+
+  async deleteContractor(companyId: string, contractorId: string): Promise<boolean> {
+    const cid = assertCompanyId(companyId);
+    const [res] = await this.pool.query<mysql.ResultSetHeader>(
+      'DELETE FROM contractors WHERE id = ? AND company_id = ?',
+      [contractorId, cid],
+    );
+    return (res.affectedRows ?? 0) > 0;
+  }
+
+  async listAssets(companyId: string): Promise<AssetRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT payload_json FROM assets WHERE company_id = ?',
+      [cid],
+    );
+    return rows.map((r) => parseJsonField<AssetRecord>(r.payload_json, {} as AssetRecord));
+  }
+
+  async getAssetById(companyId: string, assetId: string): Promise<AssetRecord | null> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT payload_json FROM assets WHERE id = ? AND company_id = ? LIMIT 1',
+      [assetId, cid],
+    );
+    return rows[0] ? parseJsonField<AssetRecord>(rows[0].payload_json, {} as AssetRecord) : null;
+  }
+
+  async findAssetByQrToken(qrToken: string): Promise<AssetRecord | null> {
+    const tok = String(qrToken || '').trim();
+    if (!tok) return null;
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT payload_json FROM assets WHERE qr_token = ? LIMIT 1',
+      [tok],
+    );
+    return rows[0] ? parseJsonField<AssetRecord>(rows[0].payload_json, {} as AssetRecord) : null;
+  }
+
+  async upsertAsset(asset: AssetRecord): Promise<void> {
+    const cid = assertCompanyId(asset.companyId);
+    await this.pool.query(
+      `INSERT INTO assets (id, company_id, tag, qr_token, project_id, status, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE tag = VALUES(tag), qr_token = VALUES(qr_token), project_id = VALUES(project_id), status = VALUES(status), payload_json = VALUES(payload_json)`,
+      [asset.id, cid, asset.tag, asset.qrToken ?? null, asset.projectId ?? null, asset.status, JSON.stringify(asset)],
+    );
+  }
+
+  async deleteAsset(companyId: string, assetId: string): Promise<boolean> {
+    const cid = assertCompanyId(companyId);
+    const [res] = await this.pool.query<mysql.ResultSetHeader>(
+      'DELETE FROM assets WHERE id = ? AND company_id = ?',
+      [assetId, cid],
+    );
+    return (res.affectedRows ?? 0) > 0;
+  }
+
+  async listAssetCustodies(companyId: string, assetId?: string): Promise<AssetCustodyRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      assetId
+        ? 'SELECT payload_json FROM asset_custodies WHERE company_id = ? AND asset_id = ?'
+        : 'SELECT payload_json FROM asset_custodies WHERE company_id = ?',
+      assetId ? [cid, assetId] : [cid],
+    );
+    return rows.map((r) => parseJsonField<AssetCustodyRecord>(r.payload_json, {} as AssetCustodyRecord));
+  }
+
+  async upsertAssetCustody(custody: AssetCustodyRecord): Promise<void> {
+    const cid = assertCompanyId(custody.companyId);
+    await this.pool.query(
+      `INSERT INTO asset_custodies (id, company_id, asset_id, active, payload_json) VALUES (?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE active = VALUES(active), payload_json = VALUES(payload_json)`,
+      [custody.id, cid, custody.assetId, custody.active ? 1 : 0, JSON.stringify(custody)],
+    );
+  }
+
+  async listAssetStatusHistory(companyId: string, assetId?: string): Promise<AssetStatusHistoryRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      assetId
+        ? 'SELECT payload_json FROM asset_status_history WHERE company_id = ? AND asset_id = ? ORDER BY changed_at_utc DESC'
+        : 'SELECT payload_json FROM asset_status_history WHERE company_id = ? ORDER BY changed_at_utc DESC',
+      assetId ? [cid, assetId] : [cid],
+    );
+    return rows.map((r) => parseJsonField<AssetStatusHistoryRecord>(r.payload_json, {} as AssetStatusHistoryRecord));
+  }
+
+  async appendAssetStatusHistory(rec: AssetStatusHistoryRecord): Promise<void> {
+    const cid = assertCompanyId(rec.companyId);
+    await this.pool.query(
+      `INSERT INTO asset_status_history (id, company_id, asset_id, changed_at_utc, payload_json) VALUES (?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE payload_json = VALUES(payload_json)`,
+      [rec.id, cid, rec.assetId, toMysqlUtc(rec.changedAtUtc), JSON.stringify(rec)],
+    );
+  }
+
+  async listAssetServices(companyId: string, assetId?: string): Promise<AssetServiceRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      assetId
+        ? 'SELECT payload_json FROM asset_services WHERE company_id = ? AND asset_id = ? ORDER BY service_date DESC'
+        : 'SELECT payload_json FROM asset_services WHERE company_id = ? ORDER BY service_date DESC',
+      assetId ? [cid, assetId] : [cid],
+    );
+    return rows.map((r) => parseJsonField<AssetServiceRecord>(r.payload_json, {} as AssetServiceRecord));
+  }
+
+  async upsertAssetService(svc: AssetServiceRecord): Promise<void> {
+    const cid = assertCompanyId(svc.companyId);
+    await this.pool.query(
+      `INSERT INTO asset_services (id, company_id, asset_id, service_date, payload_json) VALUES (?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE service_date = VALUES(service_date), payload_json = VALUES(payload_json)`,
+      [svc.id, cid, svc.assetId, svc.serviceDate, JSON.stringify(svc)],
+    );
+  }
+
+  async deleteAssetService(companyId: string, serviceId: string): Promise<boolean> {
+    const cid = assertCompanyId(companyId);
+    const [res] = await this.pool.query<mysql.ResultSetHeader>(
+      'DELETE FROM asset_services WHERE id = ? AND company_id = ?',
+      [serviceId, cid],
+    );
+    return (res.affectedRows ?? 0) > 0;
+  }
+
+  async listAssetDocuments(companyId: string, assetId?: string): Promise<AssetDocumentRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      assetId
+        ? 'SELECT payload_json FROM asset_documents WHERE company_id = ? AND asset_id = ? ORDER BY uploaded_at_utc DESC'
+        : 'SELECT payload_json FROM asset_documents WHERE company_id = ? ORDER BY uploaded_at_utc DESC',
+      assetId ? [cid, assetId] : [cid],
+    );
+    return rows.map((r) => parseJsonField<AssetDocumentRecord>(r.payload_json, {} as AssetDocumentRecord));
+  }
+
+  async upsertAssetDocument(doc: AssetDocumentRecord): Promise<void> {
+    const cid = assertCompanyId(doc.companyId);
+    await this.pool.query(
+      `INSERT INTO asset_documents (id, company_id, asset_id, uploaded_at_utc, payload_json) VALUES (?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE payload_json = VALUES(payload_json)`,
+      [doc.id, cid, doc.assetId, toMysqlUtc(doc.uploadedAtUtc), JSON.stringify(doc)],
+    );
+  }
+
+  async deleteAssetDocument(companyId: string, docId: string): Promise<boolean> {
+    const cid = assertCompanyId(companyId);
+    const [res] = await this.pool.query<mysql.ResultSetHeader>(
+      'DELETE FROM asset_documents WHERE id = ? AND company_id = ?',
+      [docId, cid],
+    );
+    return (res.affectedRows ?? 0) > 0;
+  }
+
+  async listAssetAuditCycles(companyId: string): Promise<AssetAuditCycle[]> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT payload_json FROM asset_audit_cycles WHERE company_id = ? ORDER BY created_at_utc DESC',
+      [cid],
+    );
+    return rows.map((r) => parseJsonField<AssetAuditCycle>(r.payload_json, {} as AssetAuditCycle));
+  }
+
+  async upsertAssetAuditCycle(cycle: AssetAuditCycle): Promise<void> {
+    const cid = assertCompanyId(cycle.companyId);
+    await this.pool.query(
+      `INSERT INTO asset_audit_cycles (id, company_id, status, created_at_utc, payload_json) VALUES (?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE status = VALUES(status), payload_json = VALUES(payload_json)`,
+      [cycle.id, cid, cycle.status, toMysqlUtc(cycle.createdAtUtc), JSON.stringify(cycle)],
+    );
+  }
+
+  async listAssetAuditEntries(companyId: string, cycleId?: string): Promise<AssetAuditEntry[]> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      cycleId
+        ? 'SELECT payload_json FROM asset_audit_entries WHERE company_id = ? AND cycle_id = ?'
+        : 'SELECT payload_json FROM asset_audit_entries WHERE company_id = ?',
+      cycleId ? [cid, cycleId] : [cid],
+    );
+    return rows.map((r) => parseJsonField<AssetAuditEntry>(r.payload_json, {} as AssetAuditEntry));
+  }
+
+  async upsertAssetAuditEntry(entry: AssetAuditEntry): Promise<void> {
+    const cid = assertCompanyId(entry.companyId);
+    await this.pool.query(
+      `INSERT INTO asset_audit_entries (id, company_id, cycle_id, asset_id, payload_json) VALUES (?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE payload_json = VALUES(payload_json)`,
+      [entry.id, cid, entry.cycleId, entry.assetId, JSON.stringify(entry)],
+    );
+  }
+
+  async listAssetActivities(companyId: string, assetId?: string): Promise<AssetActivityRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      assetId
+        ? 'SELECT payload_json FROM asset_activities WHERE company_id = ? AND asset_id = ? ORDER BY created_at_utc DESC'
+        : 'SELECT payload_json FROM asset_activities WHERE company_id = ? ORDER BY created_at_utc DESC',
+      assetId ? [cid, assetId] : [cid],
+    );
+    return rows.map((r) => parseJsonField<AssetActivityRecord>(r.payload_json, {} as AssetActivityRecord));
+  }
+
+  async appendAssetActivity(act: AssetActivityRecord): Promise<void> {
+    const cid = assertCompanyId(act.companyId);
+    await this.pool.query(
+      `INSERT INTO asset_activities (id, company_id, asset_id, created_at_utc, payload_json) VALUES (?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE payload_json = VALUES(payload_json)`,
+      [act.id, cid, act.assetId ?? null, toMysqlUtc(act.createdAtUtc), JSON.stringify(act)],
+    );
+  }
+
+  async listAssetRequests(companyId: string): Promise<AssetRequestRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT payload_json FROM asset_requests WHERE company_id = ? ORDER BY created_at_utc DESC',
+      [cid],
+    );
+    return rows.map((r) => parseJsonField<AssetRequestRecord>(r.payload_json, {} as AssetRequestRecord));
+  }
+
+  async upsertAssetRequest(req: AssetRequestRecord): Promise<void> {
+    const cid = assertCompanyId(req.companyId);
+    await this.pool.query(
+      `INSERT INTO asset_requests (id, company_id, requester_employee_id, created_at_utc, payload_json) VALUES (?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE payload_json = VALUES(payload_json)`,
+      [req.id, cid, req.requesterEmployeeId, toMysqlUtc(req.createdAtUtc), JSON.stringify(req)],
+    );
   }
 }
 
@@ -1560,6 +2398,8 @@ function toEmployee(r: RowDataPacket): EmployeeRecord {
     ...(r.job_title ? { jobTitle: String(r.job_title) } : {}),
     ...(r.photo_file_id ? { photoFileId: String(r.photo_file_id) } : {}),
     workSiteId: String(r.work_site_id),
+    ...(r.employee_type === 'Contractor' ? { employeeType: 'Contractor' } : r.employee_type === 'TDC' ? { employeeType: 'TDC' } : {}),
+    ...(r.contractor_id ? { contractorId: String(r.contractor_id) } : {}),
     nationalIdEncrypted: String(r.national_id_encrypted),
     nationalIdHash: String(r.national_id_hash),
     nationalIdMasked: String(r.national_id_masked),

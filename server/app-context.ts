@@ -13,6 +13,13 @@ import { ResilientImageProcessor, type ImageProcessor } from './modules/photo-pi
 import { buildBuiltinMigrations, MigrationRunner, type MigrationDefinition } from './modules/migrations.ts';
 import { BackupManager, LocalBackupStorage } from './modules/backup.ts';
 import { UpdateManager } from './modules/updates.ts';
+import { DocumentVaultService } from './modules/document-vault.ts';
+import {
+  defaultAssetCategoriesSeed,
+  defaultAssetConfig,
+  generateQrToken,
+  newAssetId,
+} from './modules/assets.ts';
 
 export interface AppContext {
   getStore: () => DataStore;
@@ -34,6 +41,7 @@ export interface AppContext {
   migrations: MigrationRunner;
   backups: BackupManager;
   updates: UpdateManager;
+  documentVault: DocumentVaultService;
 }
 
 export function createAppContext(
@@ -91,8 +99,7 @@ export function createAppContext(
     publicKeyPem: options?.releasePublicKeyPem,
     stagingDir: options?.stagingDir,
   });
-
-  return {
+  const ctx: AppContext = {
     getStore,
     cipher,
     sessions,
@@ -112,7 +119,14 @@ export function createAppContext(
     migrations,
     backups,
     updates,
+    documentVault: undefined as unknown as DocumentVaultService,
   };
+  ctx.documentVault = new DocumentVaultService({
+    getStore,
+    localFileStorage: () => ctx.fileStorage,
+  });
+
+  return ctx;
 }
 
 export async function seedModuleSampleData(ctx: AppContext): Promise<void> {
@@ -229,6 +243,281 @@ export async function seedModuleSampleData(ctx: AppContext): Promise<void> {
             'punch',
           );
         }
+      }
+    }
+
+    // Seed sample Assets module data on primary demo company when empty
+    if (company.isDemo || company.slug === 'demo') {
+      const existingAssets = await store.listAssets(company.id);
+      if (existingAssets.length === 0) {
+        const nowIso = new Date().toISOString();
+        const cfg = (await store.getAssetConfig(company.id)) ?? defaultAssetConfig(company.id);
+        await store.upsertAssetConfig(cfg);
+
+        const existingCats = await store.listAssetCategories(company.id);
+        const cats = existingCats.length > 0 ? existingCats : defaultAssetCategoriesSeed(company.id);
+        if (existingCats.length === 0) {
+          for (const cat of cats) await store.createAssetCategory(cat);
+        }
+
+        const existingLocs = await store.listProjectLocations(company.id);
+        const locs = [...existingLocs];
+        if (existingLocs.length === 0 && sites.length > 0) {
+          for (const ws of sites) {
+            const locSite = {
+              id: newAssetId('loc'),
+              companyId: company.id,
+              projectId: ws.id,
+              nameEn: `${ws.name} Main Site`,
+              nameAr: `${ws.nameAr || ws.name} - الموقع الرئيسي`,
+              kind: 'site' as const,
+              address: ws.address || 'Project main site gate',
+              active: true,
+              createdAtUtc: nowIso,
+              updatedAtUtc: nowIso,
+            };
+            const locCamp = {
+              id: newAssetId('loc'),
+              companyId: company.id,
+              projectId: ws.id,
+              nameEn: `${ws.name} Accommodation Camp`,
+              nameAr: `${ws.nameAr || ws.name} - سكن العاملين`,
+              kind: 'camp' as const,
+              address: 'Camp sector B',
+              active: true,
+              createdAtUtc: nowIso,
+              updatedAtUtc: nowIso,
+            };
+            await store.createProjectLocation(locSite);
+            await store.createProjectLocation(locCamp);
+            locs.push(locSite, locCamp);
+          }
+        }
+
+        const existingContractors = await store.listContractors(company.id);
+        let contractorId = existingContractors[0]?.id;
+        if (existingContractors.length === 0) {
+          const c1 = {
+            id: newAssetId('ctr'),
+            companyId: company.id,
+            nameEn: 'Al-Futtaim MEP Contracting',
+            nameAr: 'الفطيم للمقاولات الكهروميكانيكية',
+            contactName: 'Eng. Tariq Mansour',
+            contactPhone: '+966504448899',
+            notes: 'MEP subcontractor site crew',
+            active: true,
+            createdAtUtc: nowIso,
+            updatedAtUtc: nowIso,
+          };
+          const c2 = {
+            id: newAssetId('ctr'),
+            companyId: company.id,
+            nameEn: 'Sahara Telecom Subcontract',
+            nameAr: 'الصحراء للاتصالات والمقاولات',
+            contactName: 'Khalid Al-Qahtani',
+            contactPhone: '+966552211334',
+            notes: 'Fiber & network installation partner',
+            active: true,
+            createdAtUtc: nowIso,
+            updatedAtUtc: nowIso,
+          };
+          await store.createContractor(c1);
+          await store.createContractor(c2);
+          contractorId = c1.id;
+        }
+
+        const emps = await store.listEmployees(company.id, '', '');
+        const primaryEmp = emps.find((e) => e.role !== 'SuperAdmin') ?? emps[0];
+        const primarySite = sites[0];
+        const primaryLoc = locs.find((l) => l.projectId === primarySite?.id);
+        const catLaptop = cats.find((c) => c.code === 'LAP') ?? cats[0];
+        const catMonitor = cats.find((c) => c.code === 'MON') ?? cats[0];
+        const catRouter = cats.find((c) => c.code === 'RTR') ?? cats[0];
+        const catPhone = cats.find((c) => c.code === 'PHN') ?? cats[0];
+        const soonDate = new Date(Date.now() + 18 * 86400_000).toISOString().slice(0, 10);
+        const yearAgo = new Date(Date.now() - 365 * 86400_000).toISOString().slice(0, 10);
+        const nextYear = new Date(Date.now() + 365 * 86400_000).toISOString().slice(0, 10);
+
+        const assetLaptop = {
+          id: newAssetId('ast'),
+          companyId: company.id,
+          assetTag: `${company.code}-2026-0001`,
+          description: 'Dell Latitude 5440 Engineering Workstation',
+          categoryId: catLaptop.id,
+          assetClass: 'Movable' as const,
+          brand: 'Dell',
+          model: 'Latitude 5440',
+          serialNumber: 'DL-5440-99102',
+          oemSerialNumber: 'OEM-DL-7781',
+          specifications: { processor: 'Intel Core i7-1365U', ram: '32 GB', storage: '1 TB NVMe', os: 'Windows 11 Pro' },
+          condition: 'Good' as const,
+          status: primaryEmp ? ('Deployed' as const) : ('In store' as const),
+          purchaseDate: yearAgo,
+          purchaseValue: 5400,
+          additionalCost: 350,
+          vendor: 'Jarir Business Solutions',
+          invoiceNumber: 'INV-2026-8812',
+          oracleReference: 'ORA-FA-10421',
+          warrantyStart: yearAgo,
+          warrantyExpiry: soonDate,
+          projectId: primarySite?.id,
+          locationId: primaryLoc?.id,
+          notes: 'Primary CAD & attendance management laptop',
+          qrToken: generateQrToken(),
+          qrEnabled: true,
+          qrGeneratedAtUtc: nowIso,
+          hasCustodyHistory: Boolean(primaryEmp),
+          createdBy: 'system',
+          createdByName: 'System Seed',
+          createdAtUtc: nowIso,
+          lastChangedBy: 'system',
+          lastChangedByName: 'System Seed',
+          lastChangedAtUtc: nowIso,
+        };
+        const assetMonitor = {
+          id: newAssetId('ast'),
+          companyId: company.id,
+          assetTag: `${company.code}-2026-0002`,
+          description: 'Dell UltraSharp 27" 4K Display',
+          categoryId: catMonitor.id,
+          assetClass: 'Movable' as const,
+          brand: 'Dell',
+          model: 'U2723QE',
+          serialNumber: 'MON-2723-4421',
+          specifications: { resolution: '3840x2160', size: '27 inch' },
+          condition: 'Good' as const,
+          status: 'In store' as const,
+          purchaseDate: yearAgo,
+          purchaseValue: 2200,
+          additionalCost: 0,
+          vendor: 'Jarir Business Solutions',
+          invoiceNumber: 'INV-2026-8813',
+          oracleReference: 'ORA-FA-10422',
+          warrantyStart: yearAgo,
+          warrantyExpiry: nextYear,
+          notes: 'Ready in central IT store',
+          qrToken: generateQrToken(),
+          qrEnabled: true,
+          qrGeneratedAtUtc: nowIso,
+          hasCustodyHistory: false,
+          createdBy: 'system',
+          createdByName: 'System Seed',
+          createdAtUtc: nowIso,
+          lastChangedBy: 'system',
+          lastChangedByName: 'System Seed',
+          lastChangedAtUtc: nowIso,
+        };
+        const assetRouter = {
+          id: newAssetId('ast'),
+          companyId: company.id,
+          assetTag: `${company.code}-2026-0003`,
+          description: 'Cisco Catalyst Cellular Site Router',
+          categoryId: catRouter.id,
+          assetClass: 'Fixed' as const,
+          brand: 'Cisco',
+          model: 'IR1101',
+          serialNumber: 'CSC-1101-3310',
+          specifications: { ports: '4x GE + 5G LTE', firmware: 'IOS XE 17.9' },
+          condition: 'Fair' as const,
+          status: 'Under repair' as const,
+          purchaseDate: yearAgo,
+          purchaseValue: 6800,
+          additionalCost: 480,
+          vendor: 'STC Enterprise',
+          oracleReference: 'ORA-FA-10429',
+          warrantyStart: yearAgo,
+          warrantyExpiry: nextYear,
+          projectId: primarySite?.id,
+          locationId: primaryLoc?.id,
+          notes: 'Antenna SMA module replacement in progress',
+          qrToken: generateQrToken(),
+          qrEnabled: true,
+          qrGeneratedAtUtc: nowIso,
+          hasCustodyHistory: true,
+          createdBy: 'system',
+          createdByName: 'System Seed',
+          createdAtUtc: nowIso,
+          lastChangedBy: 'system',
+          lastChangedByName: 'System Seed',
+          lastChangedAtUtc: nowIso,
+        };
+        const assetPhone = {
+          id: newAssetId('ast'),
+          companyId: company.id,
+          assetTag: `${company.code}-2026-0004`,
+          description: 'Samsung Galaxy Tab Active4 Pro Field Rugged',
+          categoryId: catPhone.id,
+          assetClass: 'Movable' as const,
+          brand: 'Samsung',
+          model: 'SM-T636B',
+          serialNumber: 'SAM-TAB-7721',
+          specifications: { storage: '128 GB', os: 'Android 14' },
+          condition: 'Good' as const,
+          status: 'In store' as const,
+          purchaseDate: yearAgo,
+          purchaseValue: 2950,
+          additionalCost: 0,
+          vendor: 'Extra Corporate',
+          invoiceNumber: 'INV-2026-9001',
+          warrantyStart: yearAgo,
+          warrantyExpiry: nextYear,
+          notes: 'Site attendance kiosk & QR audit scanner unit',
+          qrToken: generateQrToken(),
+          qrEnabled: true,
+          qrGeneratedAtUtc: nowIso,
+          hasCustodyHistory: false,
+          createdBy: 'system',
+          createdByName: 'System Seed',
+          createdAtUtc: nowIso,
+          lastChangedBy: 'system',
+          lastChangedByName: 'System Seed',
+          lastChangedAtUtc: nowIso,
+        };
+
+        for (const ast of [assetLaptop, assetMonitor, assetRouter, assetPhone]) {
+          await store.createAsset(ast);
+        }
+
+        if (primaryEmp) {
+          await store.createAssetCustody({
+            id: newAssetId('cus'),
+            companyId: company.id,
+            handoverNumber: `HO-${company.code}-2026-0001`,
+            assetId: assetLaptop.id,
+            assetTag: assetLaptop.assetTag,
+            primaryEmployeeId: primaryEmp.id,
+            primaryEmployeeName: primaryEmp.fullName,
+            primaryEmployeeCode: primaryEmp.employeeCode,
+            ...(contractorId ? { secondaryContractorId: contractorId, secondaryType: 'contractor' as const, secondaryName: 'Al-Futtaim MEP Contracting' } : {}),
+            projectId: primarySite?.id,
+            locationId: primaryLoc?.id,
+            deployedAtUtc: nowIso,
+            deployedByUserId: 'system',
+            deployedByName: 'System Seed',
+            status: 'Active',
+            notes: 'Initial engineering workstation handover',
+            createdAtUtc: nowIso,
+          });
+        }
+
+        await store.createAssetService({
+          id: newAssetId('srv'),
+          companyId: company.id,
+          assetId: assetRouter.id,
+          assetTag: assetRouter.assetTag,
+          serviceDate: new Date().toISOString().slice(0, 10),
+          vendor: 'Cisco Authorized Service Center',
+          issueDescription: 'Intermittent 5G antenna signal drop at remote gate',
+          resolutionNotes: 'Replaced high-gain external SMA antenna assembly',
+          serviceCost: 280,
+          spareParts: [{ name: '5G MIMO External Antenna', qty: 1, unitCost: 200, totalCost: 200 }],
+          sparePartsTotalCost: 200,
+          totalCost: 480,
+          statusAfterService: 'Under repair',
+          createdBy: 'system',
+          createdByName: 'System Seed',
+          createdAtUtc: nowIso,
+        });
       }
     }
   }

@@ -24,6 +24,8 @@ import { createMobileRouter } from './server/routes/mobile-router.ts';
 import { createCompanyRouter } from './server/routes/company-router.ts';
 import { createWorkSiteRouter } from './server/routes/worksite-router.ts';
 import { createSystemRouter } from './server/routes/system-router.ts';
+import { createAssetsRouter } from './server/routes/assets-router.ts';
+import { resolveEffectiveRbac, syncRolesAndMatrixWithCatalog } from './server/modules/rbac.ts';
 import { evaluateStartupGate } from './server/modules/migrations.ts';
 import { getCodeVersion } from './server/version.ts';
 import { MongoStore } from './server/mongo-store.ts';
@@ -60,8 +62,29 @@ import {
   type WizardDraftPayload,
 } from './server/store.ts';
 
-const PORT = Number(process.env.PORT || 3000);
+function readCliArg(flag: string): string | undefined {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i += 1) {
+    const cur = args[i];
+    if (cur === flag && i + 1 < args.length) return args[i + 1];
+    if (cur.startsWith(`${flag}=`)) return cur.slice(flag.length + 1);
+  }
+  return undefined;
+}
+
 const IS_PROD = process.env.NODE_ENV === 'production';
+const CLI_PORT = Number(readCliArg('--port'));
+const ENV_PORT = Number(process.env.PORT);
+const DEFAULT_DEV_PORT = Number(process.env.DEFAULT_APP_PORT || 3000);
+const PORT =
+  Number.isInteger(CLI_PORT) && CLI_PORT > 0 && CLI_PORT <= 65535
+    ? CLI_PORT
+    : !IS_PROD && process.env.NGINX_PORT && String(ENV_PORT) === String(process.env.NGINX_PORT)
+      ? DEFAULT_DEV_PORT
+      : Number.isInteger(ENV_PORT) && ENV_PORT > 0 && ENV_PORT <= 65535
+        ? ENV_PORT
+        : DEFAULT_DEV_PORT;
+const HOST = readCliArg('--host') || process.env.HOST || '0.0.0.0';
 
 const DATA_ENC_KEY = loadOrCreateServerKey(process.env.DATA_ENCRYPTION_KEY, '.smart-attendance.key');
 const SEARCH_HASH_KEY = loadOrCreateServerKey(process.env.SEARCH_HASH_KEY, '.smart-attendance.hash.key');
@@ -330,7 +353,7 @@ function createSessionMiddleware(
             }
             // For SuperAdmin with a stale X-Company-ID (e.g. after DB switch/restart), keep valid directUser.companyId
           }
-          req.principal = {
+          const principal: NonNullable<RequestWithAuth['principal']> = {
             sessionId: `direct:${directUser.id}`,
             scope: 'workspace',
             userId: directUser.id,
@@ -343,6 +366,8 @@ function createSessionMiddleware(
             permissions: rolePermissions(directUser.role),
             mustChangePassword: false,
           };
+          await hydratePrincipalRbac(storeRef.current, principal);
+          req.principal = principal;
           next();
           return;
         }
@@ -433,7 +458,7 @@ function createSessionMiddleware(
       }
     }
 
-    req.principal = {
+    const principal: NonNullable<RequestWithAuth['principal']> = {
       sessionId: sess.id,
       scope: sess.scope,
       invitationId: sess.invitationId,
@@ -447,8 +472,52 @@ function createSessionMiddleware(
       permissions: sess.permissions,
       mustChangePassword: sess.mustChangePassword,
     };
+    if (sess.scope === 'workspace') {
+      await hydratePrincipalRbac(storeRef.current, principal);
+    }
+    req.principal = principal;
     next();
   });
+}
+
+async function hydratePrincipalRbac(
+  store: DataStore,
+  principal: NonNullable<RequestWithAuth['principal']>,
+): Promise<void> {
+  if (principal.role === 'SuperAdmin') {
+    principal.permissions = ['*'];
+    principal.projectScope = 'all';
+    return;
+  }
+  const [roles, existingMatrix, company] = await Promise.all([
+    store.listCompanyRoles(principal.activeCompanyId),
+    store.getCompanyPermissionMatrix(principal.activeCompanyId),
+    store.getCompanyById(principal.activeCompanyId),
+  ]);
+  if (!roles || roles.length === 0 || !existingMatrix) {
+    if (roles && roles.length > 0) {
+      const matched = roles.find((r) => r.key === principal.role);
+      if (matched) principal.projectScope = matched.projectScope;
+    }
+    return;
+  }
+  const sync = syncRolesAndMatrixWithCatalog({
+    companyId: principal.activeCompanyId,
+    roles,
+    matrix: existingMatrix,
+    modules: REGISTERED_MODULES,
+    legacyRolePermissionsFn: rolePermissions,
+  });
+  const effective = resolveEffectiveRbac({
+    principalRole: principal.role,
+    companyRoles: sync.roles,
+    matrix: sync.matrix,
+    modules: REGISTERED_MODULES,
+    company,
+  });
+  principal.permissions = effective.permissions;
+  principal.projectScope = effective.projectScope;
+  principal.pageMatrix = effective.pageMatrix;
 }
 
 function requirePermission(perm: string): express.RequestHandler {
@@ -1116,6 +1185,7 @@ async function startServer() {
   );
 
   app.use('/api/v1', rateLimit, verifyCsrf);
+  app.use('/api/companies/:companyId/document-vault', rateLimit, verifyCsrf);
 
   app.get('/api/v1/health', (_req, res) => {
     res.json({
@@ -1725,21 +1795,19 @@ async function startServer() {
               ? `/api/v1/employees/photos/${encodeURIComponent(emp.photoFileId)}`
               : null;
 
-      const enabled = new Set(company?.enabledModules ?? []);
-      const flags = company?.featureFlags ?? {};
-      const menu = REGISTERED_MODULES
-        .filter((m) => (m.id === 'system' ? p.role === 'SuperAdmin' : enabled.has(m.id)))
-        .flatMap((m) => m.menuEntries)
-        .filter((entry) => {
-          if (entry.permission === 'system:updates') {
-            return p.role === 'SuperAdmin';
-          }
-          if (entry.id === 'scheduling' && flags.scheduling === false) {
-            return false;
-          }
-          return p.permissions.includes('*') || p.permissions.includes(entry.permission);
-        })
-        .sort((a, b) => a.order - b.order);
+      const {
+        filterMenuForPrincipal,
+        authorizeMenuRoute,
+        LEGACY_ROUTE_REDIRECTS,
+      } = await import('./server/store.ts');
+      const { defaultFeatureFlagsMap } = await import('./server/version.ts');
+      const flags = defaultFeatureFlagsMap(company?.featureFlags);
+      const { menu, menuGroups } = filterMenuForPrincipal({
+        role: p.role,
+        permissions: p.permissions,
+        company,
+        pageMatrix: p.pageMatrix,
+      });
 
       res.json({
         user: {
@@ -1748,8 +1816,10 @@ async function startServer() {
           email: p.email,
           fullName: p.fullName,
           role: p.role,
+          projectScope: p.projectScope,
           assignedProjectIds: p.assignedProjectIds ?? emp?.assignedProjectIds ?? userRecord?.assignedProjectIds,
           permissions: p.permissions,
+          pageMatrix: p.pageMatrix,
           mustChangePassword: p.mustChangePassword,
           themePreference: userRecord?.themePreference ?? 'system',
           processedPhotoUrl,
@@ -1758,7 +1828,45 @@ async function startServer() {
           featureFlags: flags,
         },
         featureFlags: flags,
+        hideSoonBadges: Boolean(company?.hideSoonBadges),
         menu,
+        menuGroups,
+        legacyRedirects: LEGACY_ROUTE_REDIRECTS,
+        authorizeRouteSupported: typeof authorizeMenuRoute === 'function',
+      });
+    }),
+  );
+
+  app.get(
+    '/api/v1/menu/authorize',
+    authMiddleware,
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const rawPath = String(req.query.path || '/');
+      const company = await storeRef.current.getCompanyById(p.activeCompanyId);
+      const { authorizeMenuRoute } = await import('./server/store.ts');
+      const result = authorizeMenuRoute({
+        rawPath,
+        role: p.role,
+        permissions: p.permissions,
+        company,
+        pageMatrix: p.pageMatrix,
+      });
+      if (!result.allowed) {
+        res.status(result.statusCode).json({
+          allowed: false,
+          code: result.code,
+          error: result.error,
+          canonicalPath: result.canonicalPath,
+          redirectedFrom: result.redirectedFrom,
+        });
+        return;
+      }
+      res.json({
+        allowed: true,
+        canonicalPath: result.canonicalPath,
+        redirectedFrom: result.redirectedFrom,
+        entry: result.entry,
       });
     }),
   );
@@ -2078,16 +2186,21 @@ async function startServer() {
     }),
   );
 
-  app.use(
-    '/api/v1',
-    createCompanyRouter({
-      ctx,
-      authMiddleware,
-      requirePermission,
-      asyncHandler,
-      getStore: () => storeRef.current,
-    }),
-  );
+  const companyRouter = createCompanyRouter({
+    ctx,
+    authMiddleware,
+    requirePermission,
+    asyncHandler,
+    getStore: () => storeRef.current,
+  });
+  app.use('/api/v1', companyRouter);
+  app.use('/api', (req, res, next) => {
+    if (/^\/companies\/[^/]+\/document-vault(\/|$)/.test(req.path)) {
+      companyRouter(req, res, next);
+      return;
+    }
+    next();
+  });
 
   app.get(
     '/api/v1/companies/:companyId/template',
@@ -2268,6 +2381,8 @@ async function startServer() {
           fullNameAr: e.fullNameAr,
           email: e.email,
           role: e.role,
+          employeeType: e.employeeType ?? 'TDC',
+          contractorId: e.contractorId ?? null,
           assignedProjectIds: e.assignedProjectIds,
           department: e.department,
           workSiteId: e.workSiteId,
@@ -2302,7 +2417,7 @@ async function startServer() {
     requirePermission('employees:write'),
     asyncHandler(async (req, res) => {
       const cid = req.principal!.activeCompanyId;
-      const { fullName, email, employeeCode, role, assignedProjectIds, department, workSiteId, nationalId, mobile, consentAccepted, consentVersion, password } = req.body ?? {};
+      const { fullName, email, employeeCode, role, employeeType, contractorId, assignedProjectIds, department, workSiteId, nationalId, mobile, consentAccepted, consentVersion, password } = req.body ?? {};
       if (!consentAccepted || typeof fullName !== 'string' || !fullName.trim() || typeof nationalId !== 'string' || !nationalId.trim() || typeof mobile !== 'string' || !mobile.trim() || typeof email !== 'string' || !email.includes('@')) {
         res.status(400).json({ error: 'Full name, email, national ID, mobile, and consent confirmation are required', code: 'INVALID_EMPLOYEE' });
         return;
@@ -2313,18 +2428,40 @@ async function startServer() {
         res.status(409).json({ error: 'Employee with this national ID or email already exists in company', code: 'DUPLICATE_EMPLOYEE' });
         return;
       }
-      const company = await storeRef.current.getCompanyById(cid);
+      const [company, companyRoles] = await Promise.all([
+        storeRef.current.getCompanyById(cid),
+        storeRef.current.listCompanyRoles(cid),
+      ]);
+      const activeRoleKeys = new Set(companyRoles.filter((r) => r.active).map((r) => r.key));
+      const builtinRoleKeys = new Set([
+        'CompanyAdmin',
+        'ProjectAdmin',
+        'ProjectManager',
+        'HR',
+        'Manager',
+        'Employee',
+        'AssetManager',
+        'StoreKeeper',
+        'ProjectITAdmin',
+        'DepartmentHead',
+        'Auditor',
+      ]);
       const now = new Date();
       const nowIso = now.toISOString();
       const retentionUntilUtc = new Date(now.getTime() + (company?.retentionDays || 365) * 86400_000).toISOString();
       const assignedRole: Role = (
-        ['CompanyAdmin', 'ProjectAdmin', 'ProjectManager', 'HR', 'Manager', 'Employee'].includes(role) ? role : 'Employee'
+        typeof role === 'string' && (activeRoleKeys.has(role) || builtinRoleKeys.has(role)) ? role : 'Employee'
       ) as Role;
+      const resolvedEmpType: 'TDC' | 'Contractor' = employeeType === 'Contractor' ? 'Contractor' : 'TDC';
+      const resolvedContractorId =
+        resolvedEmpType === 'Contractor' && typeof contractorId === 'string' && contractorId.trim()
+          ? contractorId.trim()
+          : undefined;
       const cleanCode = typeof employeeCode === 'string' && employeeCode.trim() ? employeeCode.trim().toUpperCase() : undefined;
       const primarySiteId = typeof workSiteId === 'string' ? workSiteId : '';
       const cleanAssignedProjects = Array.isArray(assignedProjectIds)
         ? Array.from(new Set(assignedProjectIds.map(String).filter(Boolean)))
-        : (assignedRole === 'ProjectAdmin' || assignedRole === 'ProjectManager') && primarySiteId
+        : (assignedRole === 'ProjectAdmin' || assignedRole === 'ProjectManager' || assignedRole === 'ProjectITAdmin' || assignedRole === 'StoreKeeper' || assignedRole === 'DepartmentHead') && primarySiteId
           ? [primarySiteId]
           : undefined;
 
@@ -2358,6 +2495,8 @@ async function startServer() {
         fullName: fullName.trim(),
         email: cleanEmail,
         role: assignedRole,
+        employeeType: resolvedEmpType,
+        ...(resolvedContractorId ? { contractorId: resolvedContractorId } : {}),
         ...(cleanAssignedProjects ? { assignedProjectIds: cleanAssignedProjects } : {}),
         department: typeof department === 'string' && department.trim() ? department.trim() : 'Operations',
         workSiteId: primarySiteId,
@@ -2392,6 +2531,8 @@ async function startServer() {
         fullName: emp.fullName,
         email: emp.email,
         role: emp.role,
+        employeeType: emp.employeeType,
+        contractorId: emp.contractorId ?? null,
         assignedProjectIds: emp.assignedProjectIds,
         department: emp.department,
         workSiteId: emp.workSiteId,
@@ -2729,6 +2870,19 @@ async function startServer() {
 
   app.use(
     '/api/v1',
+    createAssetsRouter({
+      ctx,
+      authMiddleware,
+      optionalSessionMiddleware,
+      requireModule: (moduleId: string) => requireModule(storeRef, moduleId),
+      requirePermission,
+      asyncHandler,
+      getStore: () => storeRef.current,
+    }),
+  );
+
+  app.use(
+    '/api/v1',
     createModulesRouter(ctx, {
       authMiddleware,
       onboardingMiddleware,
@@ -2746,12 +2900,34 @@ async function startServer() {
     res.status(500).json({ error: message, code: 'INTERNAL_ERROR', requestId: res.getHeader('X-Request-ID') });
   });
 
+  let viteInstance: Awaited<ReturnType<typeof createViteServer>> | null = null;
   if (!IS_PROD) {
-    const vite = await createViteServer({
-      server: { middlewareMode: true, allowedHosts: true },
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
+    const viteReady = createViteServer({
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        ...(hmrDisabled ? { hmr: false, ws: false, watch: null } : {}),
+      },
       appType: 'spa',
+    })
+      .then((v) => {
+        viteInstance = v;
+        return v;
+      })
+      .catch((err) => {
+        console.error('Vite dev server failed to initialize:', err);
+        process.exit(1);
+      });
+    app.use((req, res, next) => {
+      if (viteInstance) {
+        viteInstance.middlewares(req, res, next);
+        return;
+      }
+      viteReady
+        .then((v) => v.middlewares(req, res, next))
+        .catch(next);
     });
-    app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
@@ -2765,11 +2941,30 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, HOST, () => {
     console.log(
-      `Smart Attendance server listening on http://0.0.0.0:${PORT} (adapter=${storeRef.current.adapterName}, db=${storeRef.current.databaseName})`,
+      `Smart Attendance server listening on http://${HOST}:${PORT} (adapter=${storeRef.current.adapterName}, db=${storeRef.current.databaseName})`,
     );
   });
+
+  httpServer.on('error', (err) => {
+    console.error(`HTTP server failed to bind ${HOST}:${PORT}:`, err);
+    process.exit(1);
+  });
+
+  const shutdown = (signal: string) => {
+    console.log(`Received ${signal}, shutting down Smart Attendance server...`);
+    httpServer.close(() => {
+      if (viteInstance) {
+        void viteInstance.close().finally(() => process.exit(0));
+      } else {
+        process.exit(0);
+      }
+    });
+    setTimeout(() => process.exit(0), 2000).unref();
+  };
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
 }
 
 startServer().catch((err) => {

@@ -29,6 +29,7 @@ import {
   STANDARD_CHIN_CROP_RATIONALE,
   type PhotoAdjustments,
 } from '../modules/photo-pipeline.ts';
+import { VaultProviderError } from '../modules/document-vault.ts';
 import {
   FIELD_ACTIVITY_CATEGORIES,
   StandardPunchSource,
@@ -1821,14 +1822,22 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
         res.status(404).json({ error: 'No saved original photo found', code: 'ORIGINAL_PHOTO_NOT_FOUND' });
         return;
       }
-      const origMeta = ctx.fileStorage.getMeta(emp.originalPhotoFileId);
-      if (!origMeta || origMeta.companyId !== cid) {
-        res.status(404).json({ error: 'Original photo missing from storage', code: 'ORIGINAL_PHOTO_NOT_FOUND' });
-        return;
+      try {
+        const origDoc = await ctx.documentVault.readDocumentBytesByFileId(cid, emp.originalPhotoFileId);
+        if (!origDoc) {
+          res.status(404).json({ error: 'Original photo missing from storage', code: 'ORIGINAL_PHOTO_NOT_FOUND' });
+          return;
+        }
+        buffer = origDoc.buffer;
+        cleanMime = origDoc.mimeType;
+        originalName = origDoc.originalName;
+      } catch (err) {
+        if (err instanceof VaultProviderError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code, provider: err.provider });
+          return;
+        }
+        buffer = null;
       }
-      buffer = await ctx.fileStorage.get(origMeta).catch(() => null);
-      cleanMime = origMeta.mimeType;
-      originalName = origMeta.originalName;
     } else {
       const rawData =
         typeof b.dataBase64 === 'string'
@@ -1913,18 +1922,43 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
       return;
     }
 
+    const useDocumentVault = Boolean(company.featureFlags?.documentVault);
     const nowIso = new Date().toISOString();
     let originalFileId = emp.originalPhotoFileId;
     if (!reuseOriginal) {
-      const origMeta = await ctx.fileStorage.put({
-        companyId: cid,
-        ownerInvitationId: `employee:${p.userId}`,
-        purpose: 'onboarding',
-        originalName,
-        mimeType: cleanMime,
-        buffer: outcome.originalBuffer,
-      });
-      originalFileId = origMeta.id;
+      if (useDocumentVault) {
+        try {
+          const origDoc = await ctx.documentVault.storeUploadedDocument({
+            company,
+            employeeId: p.userId,
+            docType: 'profile_photo_original',
+            originalName,
+            mimeType: cleanMime,
+            buffer: outcome.originalBuffer,
+            uploaderUserId: p.userId,
+            imagesOnly: true,
+            skipValidationForSystemProcessed: true,
+          });
+          originalFileId = origDoc.id;
+        } catch (err) {
+          if (err instanceof VaultProviderError) {
+            res.status(err.statusCode).json({ error: err.message, code: err.code, provider: err.provider });
+            return;
+          }
+          res.status(502).json({ error: err instanceof Error ? err.message : 'Photo upload failed', code: 'PROVIDER_ERROR' });
+          return;
+        }
+      } else {
+        const origMeta = await ctx.fileStorage.put({
+          companyId: cid,
+          ownerInvitationId: `employee:${p.userId}`,
+          purpose: 'onboarding',
+          originalName,
+          mimeType: cleanMime,
+          buffer: outcome.originalBuffer,
+        });
+        originalFileId = origMeta.id;
+      }
     }
 
     if (outcome.status === 'needs_review' || !outcome.processedBuffer) {
@@ -1953,28 +1987,54 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
       return;
     }
 
-    const procMeta = await ctx.fileStorage.put({
-      companyId: cid,
-      ownerInvitationId: `employee:${p.userId}`,
-      purpose: 'onboarding',
-      originalName: 'processed-portrait.jpg',
-      mimeType: 'image/jpeg',
-      buffer: outcome.processedBuffer,
-    });
+    let procFileId = '';
+    if (useDocumentVault) {
+      try {
+        const procDoc = await ctx.documentVault.storeUploadedDocument({
+          company,
+          employeeId: p.userId,
+          docType: 'profile_photo',
+          originalName: 'processed-portrait.jpg',
+          mimeType: 'image/jpeg',
+          buffer: outcome.processedBuffer,
+          uploaderUserId: p.userId,
+          imagesOnly: true,
+          skipValidationForSystemProcessed: true,
+        });
+        procFileId = procDoc.id;
+      } catch (err) {
+        if (err instanceof VaultProviderError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code, provider: err.provider });
+          return;
+        }
+        res.status(502).json({ error: err instanceof Error ? err.message : 'Photo upload failed', code: 'PROVIDER_ERROR' });
+        return;
+      }
+    } else {
+      const procMeta = await ctx.fileStorage.put({
+        companyId: cid,
+        ownerInvitationId: `employee:${p.userId}`,
+        purpose: 'onboarding',
+        originalName: 'processed-portrait.jpg',
+        mimeType: 'image/jpeg',
+        buffer: outcome.processedBuffer,
+      });
+      procFileId = procMeta.id;
+    }
     const requiresHr = Boolean(ps.requireHrApproval);
     const nextPhotoStatus = requiresHr ? ('pending_hr' as const) : ('approved' as const);
     const updated = await store.updateEmployeeProfile(cid, emp.id, {
       originalPhotoFileId: originalFileId,
       ...(requiresHr
         ? {
-            pendingPhotoFileId: procMeta.id,
+            pendingPhotoFileId: procFileId,
             photoStatus: nextPhotoStatus,
             photoReviewComment: 'Awaiting optional HR approval',
           }
         : {
-            processedPhotoFileId: procMeta.id,
+            processedPhotoFileId: procFileId,
             pendingPhotoFileId: '',
-            photoFileId: procMeta.id,
+            photoFileId: procFileId,
             photoStatus: nextPhotoStatus,
             photoReviewComment: 'Approved standard portrait (600x750 on white)',
           }),
@@ -1984,7 +2044,7 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
       photoProcessorName: outcome.processorName,
     });
     if (!requiresHr) {
-      profile.photoFileId = procMeta.id;
+      profile.photoFileId = procFileId;
       profile.updatedAtUtc = nowIso;
       ctx.mobile.updateProfile(cid, p.userId, profile);
     }
@@ -2045,31 +2105,65 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
       }
       const buf = Buffer.from(rawB64, 'base64');
       try {
-        const stored = await ctx.fileStorage.put({
-          companyId: company.id,
-          ownerInvitationId: `employee:${p.userId}`,
-          purpose: 'onboarding',
-          originalName: typeof originalName === 'string' && originalName.trim() ? originalName.trim() : `${cleanKind}.bin`,
-          mimeType: cleanMime,
-          buffer: buf,
-        });
-        const url = `/api/v1/mobile/files/${encodeURIComponent(stored.id)}`;
+        let storedSummary: {
+          id: string;
+          originalName: string;
+          mimeType: string;
+          sizeBytes: number;
+          createdAtUtc: string;
+        };
+        if (company.featureFlags?.documentVault) {
+          const rec = await ctx.documentVault.storeUploadedDocument({
+            company,
+            employeeId: p.userId,
+            docType: cleanKind,
+            originalName: typeof originalName === 'string' && originalName.trim() ? originalName.trim() : `${cleanKind}.bin`,
+            mimeType: cleanMime,
+            buffer: buf,
+            uploaderUserId: p.userId,
+            imagesOnly: cleanKind === 'photo',
+          });
+          storedSummary = {
+            id: rec.id,
+            originalName: rec.originalName,
+            mimeType: rec.mimeType,
+            sizeBytes: rec.sizeBytes,
+            createdAtUtc: rec.uploadedAtUtc,
+          };
+        } else {
+          const stored = await ctx.fileStorage.put({
+            companyId: company.id,
+            ownerInvitationId: `employee:${p.userId}`,
+            purpose: 'onboarding',
+            originalName: typeof originalName === 'string' && originalName.trim() ? originalName.trim() : `${cleanKind}.bin`,
+            mimeType: cleanMime,
+            buffer: buf,
+          });
+          storedSummary = {
+            id: stored.id,
+            originalName: stored.originalName,
+            mimeType: stored.mimeType,
+            sizeBytes: stored.sizeBytes,
+            createdAtUtc: stored.createdAtUtc,
+          };
+        }
+        const url = `/api/v1/mobile/files/${encodeURIComponent(storedSummary.id)}`;
         const docEntry: MobileProfileDocument = {
-          id: stored.id,
+          id: storedSummary.id,
           kind: cleanKind,
-          fileId: stored.id,
-          fileName: stored.originalName,
-          mimeType: stored.mimeType,
-          sizeBytes: stored.sizeBytes,
+          fileId: storedSummary.id,
+          fileName: storedSummary.originalName,
+          mimeType: storedSummary.mimeType,
+          sizeBytes: storedSummary.sizeBytes,
           url,
-          uploadedAtUtc: stored.createdAtUtc,
+          uploadedAtUtc: storedSummary.createdAtUtc,
         };
         profile.documents = profile.documents.filter((d) => d.kind !== cleanKind);
         profile.documents.push(docEntry);
         if (cleanKind === 'photo') {
-          profile.photoFileId = stored.id;
+          profile.photoFileId = storedSummary.id;
         } else if (cleanKind === 'id_document') {
-          profile.idDocumentFileId = stored.id;
+          profile.idDocumentFileId = storedSummary.id;
         }
         profile.updatedAtUtc = new Date().toISOString();
         ctx.mobile.updateProfile(company.id, p.userId, profile);
@@ -2080,8 +2174,8 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
           actorRole: p.role,
           action: 'mobile.profile_document_uploaded',
           targetType: 'mobile_profile',
-          targetId: stored.id,
-          summary: `Uploaded mobile profile ${cleanKind} (${stored.mimeType}, ${stored.sizeBytes} bytes)`,
+          targetId: storedSummary.id,
+          summary: `Uploaded mobile profile ${cleanKind} (${storedSummary.mimeType}, ${storedSummary.sizeBytes} bytes)`,
         });
 
         res.status(201).json({
@@ -2090,6 +2184,10 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
           submissionStatus: profile.submissionStatus,
         });
       } catch (err) {
+        if (err instanceof VaultProviderError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code, provider: err.provider });
+          return;
+        }
         const msg = err instanceof Error ? err.message : 'Document upload rejected';
         const status = /Unsupported file type/i.test(msg)
           ? 415
@@ -2210,12 +2308,16 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
         res.send(PLACEHOLDER_PORTRAIT_SVG);
         return;
       }
+      const store = ctx.getStore();
       const meta = ctx.fileStorage.getMeta(fileId);
-      if (!meta || meta.companyId !== p.activeCompanyId) {
+      const storedDoc =
+        (await store.getStoredDocumentById(p.activeCompanyId, fileId)) ??
+        (await store.getStoredDocumentByLegacyFileId(p.activeCompanyId, fileId));
+      if ((!meta || meta.companyId !== p.activeCompanyId) && !storedDoc) {
         res.status(404).json({ error: 'File not found', code: 'NOT_FOUND' });
         return;
       }
-      const employees = await ctx.getStore().listEmployees(p.activeCompanyId, '', '');
+      const employees = await store.listEmployees(p.activeCompanyId, '', '');
       const ownerOfOriginal = employees.find(
         (e) =>
           e.originalPhotoFileId === fileId &&
@@ -2228,7 +2330,13 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
         res.status(403).json({ error: 'Original uploaded photo is private', code: 'FORBIDDEN' });
         return;
       }
-      const isOwner = meta.ownerInvitationId === `employee:${p.userId}`;
+      const callerEmp = employees.find((e) => e.userId === p.userId);
+      const isOwner =
+        (meta && meta.ownerInvitationId === `employee:${p.userId}`) ||
+        Boolean(
+          storedDoc &&
+            (storedDoc.employeeId === p.userId || (callerEmp && storedDoc.employeeId === callerEmp.id)),
+        );
       const ownerOfProcessed = employees.find(
         (e) => e.processedPhotoFileId === fileId || e.photoFileId === fileId,
       );
@@ -2236,10 +2344,22 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
         res.status(403).json({ error: 'Forbidden to access this employee document', code: 'FORBIDDEN' });
         return;
       }
-      const data = await ctx.fileStorage.get(meta);
-      res.setHeader('Content-Type', meta.mimeType);
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.send(data);
+      try {
+        const doc = await ctx.documentVault.readDocumentBytesByFileId(p.activeCompanyId, fileId);
+        if (!doc) {
+          res.status(404).json({ error: 'File bytes unavailable', code: 'NOT_FOUND' });
+          return;
+        }
+        res.setHeader('Content-Type', doc.mimeType);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.send(doc.buffer);
+      } catch (err) {
+        if (err instanceof VaultProviderError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code, provider: err.provider });
+          return;
+        }
+        res.status(502).json({ error: 'File bytes unavailable', code: 'PROVIDER_ERROR' });
+      }
     }),
   );
 

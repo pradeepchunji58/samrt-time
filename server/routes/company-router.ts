@@ -1,16 +1,37 @@
 import express from 'express';
 import { processAndStoreCompanyLogo, LogoValidationError, MAX_COMPANY_LOGO_BYTES } from '../modules/company-logo.ts';
+import { uuidv7 } from '../crypto.ts';
 import type { AppContext } from '../app-context.ts';
+import {
+  buildDefaultMatrixCells,
+  buildMatrixPagesFromModules,
+  createSeedRolesForCompany,
+  emptyPageActions,
+  isLockoutProtectedCell,
+  newCompanyRoleId,
+  normalizePageActionsWithToggleRules,
+  syncRolesAndMatrixWithCatalog,
+  type CompanyRole,
+  type PageActionPermissions,
+} from '../modules/rbac.ts';
+import {
+  VaultProviderError,
+  type VaultProvider,
+} from '../modules/document-vault.ts';
 import {
   DEFAULT_APP_NAME,
   DEFAULT_WORK_SITE_LABEL,
   defaultOnboardingConfig,
   DEMO_COMPANY_CODE,
+  REGISTERED_MODULES,
+  rolePermissions,
   isValidCompanyCode,
   normalizeCompanyCode,
   sanitizeCompanyForClient,
   type Company,
+  type CompanyShift,
   type DataStore,
+  type ShiftRosterAssignment,
 } from '../store.ts';
 import type { RequestWithAuth } from './modules-router.ts';
 
@@ -25,6 +46,7 @@ export interface CompanyRouterDeps {
 }
 
 const VALID_WEEKDAYS = new Set(['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT']);
+const VALID_VAULT_PROVIDERS = new Set<VaultProvider>(['builtin', 'r2', 'google_drive', 'onedrive']);
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PHONE_RE = /^[+\d\s()-]{5,32}$/;
 
@@ -50,6 +72,8 @@ function sanitizeProfileSnapshot(c: Company) {
     logoVersion: c.logoVersion ?? 0,
     photoSettings: c.photoSettings ?? null,
     attendanceWorkflow: c.attendanceWorkflow ?? null,
+    hideSoonBadges: Boolean(c.hideSoonBadges),
+    allowFutureBulkAttendance: Boolean(c.allowFutureBulkAttendance),
   };
 }
 
@@ -260,6 +284,8 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
         onboardingConfig,
         photoSettings,
         attendanceWorkflow,
+        hideSoonBadges,
+        allowFutureBulkAttendance,
         reason,
       } = body;
 
@@ -615,6 +641,12 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
           fieldActivityApprover: nextApprover,
         };
       }
+      if (hideSoonBadges !== undefined) {
+        existing.hideSoonBadges = Boolean(hideSoonBadges);
+      }
+      if (allowFutureBulkAttendance !== undefined) {
+        existing.allowFutureBulkAttendance = Boolean(allowFutureBulkAttendance);
+      }
 
       existing.updatedAtUtc = new Date().toISOString();
       await store.updateCompany(existing);
@@ -768,6 +800,698 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
       });
 
       res.json(sanitizeCompanyForClient(existing));
+    }),
+  );
+
+  // --- Task N3: Roles & Permissions API ---
+  router.get(
+    '/company/roles-permissions',
+    authMiddleware,
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const store = resolveStore();
+      let roles = await store.listCompanyRoles(cid);
+      if (!roles || roles.length === 0) {
+        roles = createSeedRolesForCompany(cid);
+        for (const r of roles) await store.createCompanyRole(r);
+      }
+      const existingMatrix = await store.getCompanyPermissionMatrix(cid);
+      const sync = syncRolesAndMatrixWithCatalog({
+        companyId: cid,
+        roles,
+        matrix: existingMatrix,
+        modules: REGISTERED_MODULES,
+        legacyRolePermissionsFn: rolePermissions,
+      });
+      for (const mr of sync.missingRoles) {
+        await store.createCompanyRole(mr);
+      }
+      if (sync.matrixChanged) {
+        await store.saveCompanyPermissionMatrix(sync.matrix);
+      }
+      roles = sync.roles;
+      const matrix = sync.matrix;
+      const pages = buildMatrixPagesFromModules(REGISTERED_MODULES);
+      const employees = await store.listEmployees(cid, '', '');
+      const rolesWithCounts = roles.map((r) => ({
+        ...r,
+        accountsCount: employees.filter((e) => e.role === r.key).length,
+      }));
+      res.json({ roles: rolesWithCounts, pages, cells: matrix.cells, permissionVersion: matrix.permissionVersion });
+    }),
+  );
+
+  router.post(
+    '/company/roles',
+    authMiddleware,
+    requirePermission('companies:settings'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const b = req.body ?? {};
+      const store = resolveStore();
+      const key = String(b.key || b.nameEn || '').trim().replace(/\s+/g, '');
+      const nameEn = String(b.nameEn || '').trim();
+      if (!key || !nameEn) {
+        res.status(400).json({ error: 'Role name and key are required', code: 'INVALID_ROLE' });
+        return;
+      }
+      const existingRoles = await store.listCompanyRoles(cid);
+      if (existingRoles.some((r) => r.key.toLowerCase() === key.toLowerCase())) {
+        res.status(409).json({ error: `Role key "${key}" already exists`, code: 'DUPLICATE_ROLE_KEY' });
+        return;
+      }
+      const nowIso = new Date().toISOString();
+      const newRole: CompanyRole = {
+        id: newCompanyRoleId(cid),
+        companyId: cid,
+        key,
+        nameEn,
+        nameAr: String(b.nameAr || '').trim(),
+        description: String(b.description || '').trim(),
+        color: b.color || 'indigo',
+        icon: b.icon || 'shield',
+        isSystem: false,
+        isBuiltIn: false,
+        projectScope: b.projectScope === 'all' ? 'all' : 'assigned',
+        active: true,
+        version: 1,
+        lastChangedAtUtc: nowIso,
+        lastChangedBy: p.userId,
+        lastChangedByName: p.fullName,
+        createdAtUtc: nowIso,
+      };
+      await store.createCompanyRole(newRole);
+
+      const copyFromRoleKey = typeof b.copyFromRoleKey === 'string' ? b.copyFromRoleKey.trim() : '';
+      const existingMatrix = await store.getCompanyPermissionMatrix(cid);
+      const sync = syncRolesAndMatrixWithCatalog({
+        companyId: cid,
+        roles: [...existingRoles, newRole],
+        matrix: existingMatrix,
+        modules: REGISTERED_MODULES,
+        legacyRolePermissionsFn: rolePermissions,
+      });
+      const matrix = sync.matrix;
+      const pages = buildMatrixPagesFromModules(REGISTERED_MODULES);
+      const clonedCells: Record<string, PageActionPermissions> = {};
+      const sourceCells = copyFromRoleKey ? matrix.cells[copyFromRoleKey] : undefined;
+      for (const pg of pages) {
+        if (pg.superAdminOnly) {
+          clonedCells[pg.pageId] = emptyPageActions(pg.extraActions);
+        } else if (sourceCells?.[pg.pageId]) {
+          clonedCells[pg.pageId] = {
+            view: Boolean(sourceCells[pg.pageId].view),
+            add: Boolean(sourceCells[pg.pageId].add),
+            edit: Boolean(sourceCells[pg.pageId].edit),
+            delete: Boolean(sourceCells[pg.pageId].delete),
+            extras: { ...(sourceCells[pg.pageId].extras ?? {}) },
+          };
+        } else {
+          clonedCells[pg.pageId] = emptyPageActions(pg.extraActions);
+        }
+      }
+      matrix.cells[newRole.key] = clonedCells;
+      matrix.version += 1;
+      matrix.permissionVersion += 1;
+      matrix.updatedAtUtc = nowIso;
+      matrix.updatedBy = p.userId;
+      matrix.updatedByName = p.fullName;
+      await store.saveCompanyPermissionMatrix(matrix);
+
+      res.status(201).json(newRole);
+    }),
+  );
+
+  router.put(
+    '/company/roles/:roleId',
+    authMiddleware,
+    requirePermission('companies:settings'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const roleId = String(req.params.roleId || '');
+      const store = resolveStore();
+      const existing = await store.getCompanyRoleById(cid, roleId);
+      if (!existing) {
+        res.status(404).json({ error: 'Role not found', code: 'NOT_FOUND' });
+        return;
+      }
+      const b = req.body ?? {};
+      const updated: CompanyRole = {
+        ...existing,
+        nameEn: typeof b.nameEn === 'string' ? b.nameEn.trim() : existing.nameEn,
+        nameAr: typeof b.nameAr === 'string' ? b.nameAr.trim() : existing.nameAr,
+        description: typeof b.description === 'string' ? b.description.trim() : existing.description,
+        color: b.color || existing.color,
+        icon: b.icon || existing.icon,
+        projectScope: b.projectScope || existing.projectScope,
+        version: existing.version + 1,
+        lastChangedAtUtc: new Date().toISOString(),
+        lastChangedBy: p.userId,
+        lastChangedByName: p.fullName,
+      };
+      await store.updateCompanyRole(updated);
+      res.json(updated);
+    }),
+  );
+
+  router.patch(
+    '/company/roles/:roleId/toggle',
+    authMiddleware,
+    requirePermission('companies:settings'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const roleId = String(req.params.roleId || '');
+      const active = Boolean(req.body?.active);
+      const store = resolveStore();
+      const existing = await store.getCompanyRoleById(cid, roleId);
+      if (!existing) {
+        res.status(404).json({ error: 'Role not found', code: 'NOT_FOUND' });
+        return;
+      }
+      const updated: CompanyRole = {
+        ...existing,
+        active,
+        version: existing.version + 1,
+        lastChangedAtUtc: new Date().toISOString(),
+        lastChangedBy: p.userId,
+        lastChangedByName: p.fullName,
+      };
+      await store.updateCompanyRole(updated);
+      res.json(updated);
+    }),
+  );
+
+  router.delete(
+    '/company/roles/:roleId',
+    authMiddleware,
+    requirePermission('companies:settings'),
+    asyncHandler(async (req, res) => {
+      const cid = req.principal!.activeCompanyId;
+      const roleId = String(req.params.roleId || '');
+      const store = resolveStore();
+      const role = await store.getCompanyRoleById(cid, roleId);
+      if (!role) {
+        res.status(404).json({ error: 'Role not found', code: 'NOT_FOUND' });
+        return;
+      }
+      if (role.isBuiltIn) {
+        res.status(400).json({ error: 'Cannot delete built-in system role', code: 'BUILTIN_ROLE' });
+        return;
+      }
+      const employees = await store.listEmployees(cid, '', '');
+      const count = employees.filter((e) => e.role === role.key).length;
+      if (count > 0) {
+        res.status(400).json({ error: 'Cannot delete role with assigned accounts', code: 'ROLE_IN_USE' });
+        return;
+      }
+      await store.deleteCompanyRole(cid, roleId);
+      res.status(204).end();
+    }),
+  );
+
+  router.get(
+    '/company/roles/:roleId/users',
+    authMiddleware,
+    asyncHandler(async (req, res) => {
+      const cid = req.principal!.activeCompanyId;
+      const roleId = String(req.params.roleId || '');
+      const store = resolveStore();
+      const role = await store.getCompanyRoleById(cid, roleId);
+      if (!role) {
+        res.status(404).json({ error: 'Role not found', code: 'NOT_FOUND' });
+        return;
+      }
+      const employees = await store.listEmployees(cid, '', '');
+      const matched = employees.filter((e) => e.role === role.key).map((e) => ({
+        userId: e.userId,
+        fullName: e.fullName,
+        email: e.email,
+        employeeCode: e.employeeCode,
+      }));
+      res.json({ users: matched });
+    }),
+  );
+
+  router.put(
+    '/company/permissions/cell',
+    authMiddleware,
+    requirePermission('companies:settings'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const { roleKey, pageId, patch } = req.body ?? {};
+      const store = resolveStore();
+      let matrix = await store.getCompanyPermissionMatrix(cid);
+      if (!matrix) {
+        const roles = await store.listCompanyRoles(cid);
+        const cells = buildDefaultMatrixCells({
+          roleKeys: roles.map((r) => r.key),
+          modules: REGISTERED_MODULES,
+          legacyRolePermissionsFn: rolePermissions,
+        });
+        matrix = {
+          id: `matrix-${cid}`,
+          companyId: cid,
+          version: 1,
+          permissionVersion: 1,
+          cells,
+          updatedAtUtc: new Date().toISOString(),
+        };
+      }
+      const pages = buildMatrixPagesFromModules(REGISTERED_MODULES);
+      const pageDef = pages.find((pg) => pg.pageId === pageId);
+      const prevCell = matrix.cells[roleKey]?.[pageId] || { view: false, add: false, edit: false, delete: false, extras: {} };
+      const nextCell = normalizePageActionsWithToggleRules(prevCell, patch, pageDef?.extraActions ?? []);
+      const lockoutErr = isLockoutProtectedCell(roleKey, pageId, nextCell);
+      if (lockoutErr) {
+        res.status(400).json({ error: lockoutErr, code: 'LOCKOUT_PROTECTION' });
+        return;
+      }
+      if (!matrix.cells[roleKey]) matrix.cells[roleKey] = {};
+      matrix.cells[roleKey][pageId] = nextCell;
+      matrix.permissionVersion = (matrix.permissionVersion || 1) + 1;
+      matrix.updatedAtUtc = new Date().toISOString();
+      matrix.updatedBy = p.userId;
+      matrix.updatedByName = p.fullName;
+      await store.saveCompanyPermissionMatrix(matrix);
+      res.json({ ok: true, permissionVersion: matrix.permissionVersion, cell: nextCell });
+    }),
+  );
+
+  // --- Task N4: Shifts & Roster API ---
+  router.get(
+    '/company/shifts',
+    authMiddleware,
+    asyncHandler(async (req, res) => {
+      const cid = req.principal!.activeCompanyId;
+      const store = resolveStore();
+      const shifts = await store.listCompanyShifts(cid);
+      res.json({ items: shifts });
+    }),
+  );
+
+  router.post(
+    '/company/shifts',
+    authMiddleware,
+    requirePermission('scheduling:write'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const b = req.body ?? {};
+      const store = resolveStore();
+      const shift: CompanyShift = {
+        id: `shift-${uuidv7()}`,
+        companyId: cid,
+        code: String(b.code || '').trim().toUpperCase() || 'SHIFT',
+        nameEn: String(b.nameEn || '').trim(),
+        nameAr: String(b.nameAr || '').trim(),
+        type: b.type === 'night' || b.type === 'flexible' ? b.type : 'day',
+        startLocal: String(b.startLocal || '08:30'),
+        endLocal: String(b.endLocal || '17:00'),
+        crossMidnight: b.type === 'night' || Boolean(b.crossMidnight),
+        graceMinutes: Number(b.graceMinutes) || 10,
+        overtimeAllowed: b.overtimeAllowed !== false,
+        effectiveFrom: String(b.effectiveFrom || new Date().toISOString().slice(0, 10)),
+        workSiteId: typeof b.workSiteId === 'string' && b.workSiteId.trim() ? b.workSiteId.trim() : undefined,
+        active: true,
+        createdAtUtc: new Date().toISOString(),
+      };
+      await store.createCompanyShift(shift);
+      await store.appendAudit({
+        companyId: cid,
+        actorUserId: p.userId,
+        actorRole: p.role,
+        action: 'shifts.created',
+        targetType: 'shift',
+        targetId: shift.id,
+        summary: `Created working shift "${shift.nameEn}" (${shift.startLocal} - ${shift.endLocal})`,
+      });
+      res.status(201).json(shift);
+    }),
+  );
+
+  router.put(
+    '/company/shifts/:shiftId',
+    authMiddleware,
+    requirePermission('scheduling:write'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const shiftId = String(req.params.shiftId || '');
+      const store = resolveStore();
+      const existing = await store.getCompanyShiftById(cid, shiftId);
+      if (!existing) {
+        res.status(404).json({ error: 'Shift not found', code: 'NOT_FOUND' });
+        return;
+      }
+      const b = req.body ?? {};
+      const updated: CompanyShift = {
+        ...existing,
+        code: typeof b.code === 'string' ? b.code.trim().toUpperCase() : existing.code,
+        nameEn: typeof b.nameEn === 'string' ? b.nameEn.trim() : existing.nameEn,
+        nameAr: typeof b.nameAr === 'string' ? b.nameAr.trim() : existing.nameAr,
+        type: b.type || existing.type,
+        startLocal: typeof b.startLocal === 'string' ? b.startLocal : existing.startLocal,
+        endLocal: typeof b.endLocal === 'string' ? b.endLocal : existing.endLocal,
+        crossMidnight: b.crossMidnight !== undefined ? Boolean(b.crossMidnight) : existing.crossMidnight,
+        graceMinutes: b.graceMinutes !== undefined ? Number(b.graceMinutes) : existing.graceMinutes,
+        overtimeAllowed: b.overtimeAllowed !== undefined ? Boolean(b.overtimeAllowed) : existing.overtimeAllowed,
+        workSiteId: b.workSiteId !== undefined ? (b.workSiteId ? String(b.workSiteId) : undefined) : existing.workSiteId,
+        updatedAtUtc: new Date().toISOString(),
+      };
+      await store.updateCompanyShift(updated);
+      await store.appendAudit({
+        companyId: cid,
+        actorUserId: p.userId,
+        actorRole: p.role,
+        action: 'shifts.updated',
+        targetType: 'shift',
+        targetId: updated.id,
+        summary: `Updated working shift "${updated.nameEn}"`,
+      });
+      res.json(updated);
+    }),
+  );
+
+  router.delete(
+    '/company/shifts/:shiftId',
+    authMiddleware,
+    requirePermission('scheduling:write'),
+    asyncHandler(async (req, res) => {
+      const cid = req.principal!.activeCompanyId;
+      const shiftId = String(req.params.shiftId || '');
+      const store = resolveStore();
+      const ok = await store.deleteCompanyShift(cid, shiftId);
+      if (!ok) {
+        res.status(404).json({ error: 'Shift not found', code: 'NOT_FOUND' });
+        return;
+      }
+      res.status(204).end();
+    }),
+  );
+
+  router.get(
+    '/company/roster',
+    authMiddleware,
+    asyncHandler(async (req, res) => {
+      const cid = req.principal!.activeCompanyId;
+      const month = typeof req.query.month === 'string' ? req.query.month : new Date().toISOString().slice(0, 7);
+      const store = resolveStore();
+      const assignments = await store.listShiftRoster(cid, month);
+      const map: Record<string, Record<string, string>> = {};
+      for (const a of assignments) {
+        if (!map[a.employeeId]) map[a.employeeId] = {};
+        map[a.employeeId][a.workDateLocal] = a.shiftCode;
+      }
+      res.json({ month, assignments: map });
+    }),
+  );
+
+  router.post(
+    '/company/roster',
+    authMiddleware,
+    requirePermission('scheduling:write'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const { employeeId, workDateLocal, shiftCode } = req.body ?? {};
+      const store = resolveStore();
+      const employees = await store.listEmployees(cid, '', '');
+      const emp = employees.find((e) => e.id === employeeId || e.userId === employeeId);
+      if (!emp) {
+        res.status(404).json({ error: 'Employee not found', code: 'NOT_FOUND' });
+        return;
+      }
+      const assignment: ShiftRosterAssignment = {
+        id: `roster-${emp.id}-${workDateLocal}`,
+        companyId: cid,
+        employeeId: emp.id,
+        employeeName: emp.fullName,
+        shiftId: shiftCode,
+        shiftCode: String(shiftCode || 'MORNING'),
+        workDateLocal: String(workDateLocal),
+        status: 'published',
+        assignedBy: p.userId,
+        assignedByName: p.fullName,
+        updatedAtUtc: new Date().toISOString(),
+      };
+      await store.upsertShiftRoster(assignment);
+      res.json(assignment);
+    }),
+  );
+
+  router.post(
+    '/company/roster/publish',
+    authMiddleware,
+    requirePermission('scheduling:write'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const month = String(req.body?.month || new Date().toISOString().slice(0, 7));
+      const store = resolveStore();
+      const assignments = await store.listShiftRoster(cid, month);
+      for (const a of assignments) {
+        await store.upsertShiftRoster({ ...a, status: 'published', updatedAtUtc: new Date().toISOString() });
+      }
+      await store.appendAudit({
+        companyId: cid,
+        actorUserId: p.userId,
+        actorRole: p.role,
+        action: 'roster.published',
+        targetType: 'roster',
+        targetId: month,
+        summary: `Published shift roster for month ${month} (${assignments.length} assignments)`,
+      });
+      res.json({ ok: true, publishedCount: assignments.length });
+    }),
+  );
+
+  // =========================================================================
+  // TASK R10: Per-company Document Vault (R2, Google Drive, OneDrive)
+  // =========================================================================
+
+  async function requireVaultAccess(
+    req: RequestWithAuth,
+    res: express.Response,
+    companyId: string,
+  ): Promise<Company | null> {
+    const p = req.principal!;
+    if (p.role !== 'SuperAdmin' && p.role !== 'CompanyAdmin') {
+      res.status(403).json({
+        error: 'Only SuperAdmin or CompanyAdmin can manage Document Vault settings',
+        code: 'FORBIDDEN',
+      });
+      return null;
+    }
+    if (p.role === 'CompanyAdmin' && p.companyId !== companyId) {
+      res.status(403).json({
+        error: 'Cannot manage Document Vault settings for another company',
+        code: 'TENANT_FORBIDDEN',
+      });
+      return null;
+    }
+    const company = await resolveStore().getCompanyById(companyId);
+    if (!company) {
+      res.status(404).json({ error: 'Company not found', code: 'NOT_FOUND' });
+      return null;
+    }
+    if (!company.featureFlags?.documentVault) {
+      res.status(403).json({
+        error: 'Document Vault feature flag is disabled for this company',
+        code: 'FEATURE_FLAG_DISABLED',
+      });
+      return null;
+    }
+    return company;
+  }
+
+  function parseVaultProviderParam(raw: string, res: express.Response): VaultProvider | null {
+    const clean = String(raw || '').trim().toLowerCase() as VaultProvider;
+    if (!VALID_VAULT_PROVIDERS.has(clean)) {
+      res.status(400).json({
+        error: 'Unsupported Document Vault provider. Expected builtin, r2, google_drive, or onedrive.',
+        code: 'VALIDATION_ERROR',
+      });
+      return null;
+    }
+    return clean;
+  }
+
+  function sendVaultError(res: express.Response, err: unknown): void {
+    if (err instanceof VaultProviderError) {
+      res.status(err.statusCode).json({
+        error: err.message,
+        code: err.code,
+        provider: err.provider,
+      });
+      return;
+    }
+    const message = err instanceof Error ? err.message : 'Document Vault operation failed';
+    res.status(500).json({ error: message, code: 'VAULT_ERROR' });
+  }
+
+  router.get(
+    '/companies/:companyId/document-vault',
+    authMiddleware,
+    requirePermission('companies:settings'),
+    asyncHandler(async (req, res) => {
+      const companyId = String(req.params.companyId || '');
+      const company = await requireVaultAccess(req, res, companyId);
+      if (!company) return;
+      try {
+        const overview = await ctx.documentVault.getOverview(company);
+        const migration = ctx.documentVault.getMigrationStatus(company.id, overview.activeProvider);
+        res.json({ ...overview, migration });
+      } catch (err) {
+        sendVaultError(res, err);
+      }
+    }),
+  );
+
+  router.put(
+    '/companies/:companyId/document-vault/:provider',
+    authMiddleware,
+    requirePermission('companies:settings'),
+    asyncHandler(async (req, res) => {
+      const companyId = String(req.params.companyId || '');
+      const company = await requireVaultAccess(req, res, companyId);
+      if (!company) return;
+      const provider = parseVaultProviderParam(String(req.params.provider || ''), res);
+      if (!provider) return;
+      const p = req.principal!;
+      try {
+        const summary = await ctx.documentVault.saveProviderConfig({
+          company,
+          provider,
+          body: (req.body ?? {}) as Record<string, unknown>,
+          actorUserId: p.userId,
+          actorRole: p.role,
+          actorName: p.fullName,
+        });
+        const overview = await ctx.documentVault.getOverview(company);
+        const migration = ctx.documentVault.getMigrationStatus(company.id, overview.activeProvider);
+        res.json({ provider: summary, overview: { ...overview, migration } });
+      } catch (err) {
+        sendVaultError(res, err);
+      }
+    }),
+  );
+
+  router.post(
+    '/companies/:companyId/document-vault/:provider/test',
+    authMiddleware,
+    requirePermission('companies:settings'),
+    asyncHandler(async (req, res) => {
+      const companyId = String(req.params.companyId || '');
+      const company = await requireVaultAccess(req, res, companyId);
+      if (!company) return;
+      const provider = parseVaultProviderParam(String(req.params.provider || ''), res);
+      if (!provider) return;
+      const p = req.principal!;
+      try {
+        const result = await ctx.documentVault.testProviderConnection({
+          company,
+          provider,
+          actorUserId: p.userId,
+          actorRole: p.role,
+          actorName: p.fullName,
+        });
+        const overview = await ctx.documentVault.getOverview(company);
+        const migration = ctx.documentVault.getMigrationStatus(company.id, overview.activeProvider);
+        res.status(result.ok ? 200 : 422).json({
+          ...result,
+          overview: { ...overview, migration },
+        });
+      } catch (err) {
+        sendVaultError(res, err);
+      }
+    }),
+  );
+
+  router.post(
+    '/companies/:companyId/document-vault/:provider/activate',
+    authMiddleware,
+    requirePermission('companies:settings'),
+    asyncHandler(async (req, res) => {
+      const companyId = String(req.params.companyId || '');
+      const company = await requireVaultAccess(req, res, companyId);
+      if (!company) return;
+      const provider = parseVaultProviderParam(String(req.params.provider || ''), res);
+      if (!provider) return;
+      const p = req.principal!;
+      try {
+        const overview = await ctx.documentVault.activateProvider({
+          company,
+          provider,
+          actorUserId: p.userId,
+          actorRole: p.role,
+          actorName: p.fullName,
+        });
+        const migration = ctx.documentVault.getMigrationStatus(company.id, overview.activeProvider);
+        res.json({ ...overview, migration });
+      } catch (err) {
+        sendVaultError(res, err);
+      }
+    }),
+  );
+
+  router.delete(
+    '/companies/:companyId/document-vault/:provider',
+    authMiddleware,
+    requirePermission('companies:settings'),
+    asyncHandler(async (req, res) => {
+      const companyId = String(req.params.companyId || '');
+      const company = await requireVaultAccess(req, res, companyId);
+      if (!company) return;
+      const provider = parseVaultProviderParam(String(req.params.provider || ''), res);
+      if (!provider) return;
+      const p = req.principal!;
+      try {
+        const overview = await ctx.documentVault.clearProviderConfig({
+          company,
+          provider,
+          actorUserId: p.userId,
+          actorRole: p.role,
+        });
+        const migration = ctx.documentVault.getMigrationStatus(company.id, overview.activeProvider);
+        res.json({ ...overview, migration });
+      } catch (err) {
+        sendVaultError(res, err);
+      }
+    }),
+  );
+
+  router.get(
+    '/companies/:companyId/document-vault/migration/status',
+    authMiddleware,
+    requirePermission('companies:settings'),
+    asyncHandler(async (req, res) => {
+      const companyId = String(req.params.companyId || '');
+      const company = await requireVaultAccess(req, res, companyId);
+      if (!company) return;
+      const overview = await ctx.documentVault.getOverview(company);
+      res.json(ctx.documentVault.getMigrationStatus(company.id, overview.activeProvider));
+    }),
+  );
+
+  router.post(
+    '/companies/:companyId/document-vault/migration/start',
+    authMiddleware,
+    requirePermission('companies:settings'),
+    asyncHandler(async (req, res) => {
+      const companyId = String(req.params.companyId || '');
+      const company = await requireVaultAccess(req, res, companyId);
+      if (!company) return;
+      try {
+        const job = await ctx.documentVault.startMigrationStub(company, req.principal!.fullName);
+        res.status(202).json(job);
+      } catch (err) {
+        sendVaultError(res, err);
+      }
     }),
   );
 
