@@ -418,6 +418,7 @@ export const api = {
       appealTwoStageApproval?: boolean;
       allowedPunchSources?: Array<'web' | 'mobile' | 'qr'>;
       allowFutureBulkAttendance?: boolean;
+      allowEmulatorPunches?: boolean;
       hideSoonBadges?: boolean;
       reason?: string;
     },
@@ -1871,4 +1872,90 @@ export const api = {
     request<import('../types/api').OnboardingDashboardDTO>(
       `/onboarding/dashboard${workSiteId ? `?workSiteId=${encodeURIComponent(workSiteId)}` : ''}`,
     ),
+
+  // TASK D5: Data Connections & MongoDB <-> PostgreSQL NDJSON Migration
+  getDataConnections: () =>
+    request<import('../types/api').DataConnectionsResponseDTO>('/system/data-connections'),
+  saveDataConnection: (
+    service: 'database' | 'redis' | 'google_sheets',
+    body: Record<string, unknown>,
+  ) =>
+    request<{
+      ok: boolean;
+      activeAdapter?: import('../types/api').DbAdapterKind;
+      activeDatabase?: string;
+      config: import('../types/api').PublicServerConfigStatus;
+      cacheStats?: import('../types/api').CacheStatsDTO;
+    }>(`/system/data-connections/${service}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  testDataConnection: (
+    service: 'database' | 'redis' | 'google_sheets',
+    body: Record<string, unknown> = {},
+  ) =>
+    request<{
+      ok: boolean;
+      status: import('../types/api').ConnectionHealthState;
+      latencyMs: number | null;
+      testedAtUtc: string;
+      message: string;
+      config: import('../types/api').PublicServerConfigStatus;
+      cacheStats?: import('../types/api').CacheStatsDTO;
+    }>(`/system/data-connections/${service}/test`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  clearDataConnection: (service: 'database' | 'redis' | 'google_sheets') =>
+    request<{
+      ok: boolean;
+      activeAdapter?: import('../types/api').DbAdapterKind;
+      config: import('../types/api').PublicServerConfigStatus;
+      cacheStats?: import('../types/api').CacheStatsDTO;
+    }>(`/system/data-connections/${service}`, {
+      method: 'DELETE',
+    }),
+  dryRunDataMigration: (body: {
+    direction: 'mongo_to_postgres' | 'postgres_to_mongo';
+    useActiveAsSource?: boolean;
+    companyId?: string;
+  }) =>
+    request<{
+      direction: 'mongo_to_postgres' | 'postgres_to_mongo';
+      report: import('../types/api').DataMigrationReport;
+    }>('/system/data-connections/migrate/dry-run', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  executeDataMigration: (
+    reauthToken: string,
+    body: {
+      direction: 'mongo_to_postgres' | 'postgres_to_mongo';
+      companyId?: string;
+    },
+  ) =>
+    request<{
+      direction: 'mongo_to_postgres' | 'postgres_to_mongo';
+      report: import('../types/api').DataMigrationReport;
+    }>('/system/data-connections/migrate/execute', {
+      method: 'POST',
+      headers: { 'X-Reauth-Token': reauthToken },
+      body: JSON.stringify(body),
+    }),
+
+  // TASK D4: Mobile Emulator Portal Helpers
+  getMobileEmulatorContext: (companyCode?: string) =>
+    request<import('../types/api').MobileEmulatorContextDTO>(
+      `/mobile/emulator/context${companyCode ? `?companyCode=${encodeURIComponent(companyCode)}` : ''}`,
+    ),
+  mobileEmulatorDemoLogin: (body: {
+    companyCode?: string;
+    userId: string;
+    platform: 'android' | 'ios';
+    deviceId?: string;
+  }) =>
+    request<import('../types/api').MobileEmulatorDemoLoginResponse>('/mobile/emulator/demo-login', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 };

@@ -198,6 +198,7 @@ export const PAGE_MUTATION_PERMISSION_MAP: Record<
   'settings-email': { edit: 'companies:settings' },
   'settings-roles': { add: 'roles:add', edit: 'roles:edit', delete: 'roles:delete' },
   'settings-document-vault': { add: 'companies:settings', edit: 'companies:settings', delete: 'companies:settings' },
+  'settings-mobile-emulator': {},
 };
 
 export interface BuiltinRoleSeed {

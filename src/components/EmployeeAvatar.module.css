@@ -37,6 +37,13 @@
   color: var(--color-text-muted);
 }
 
+.initialsFallback {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--color-text);
+  letter-spacing: -0.5px;
+}
+
 .reviewDot {
   position: absolute;
   bottom: 2px;

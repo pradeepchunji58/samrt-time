@@ -1574,6 +1574,7 @@ function companyToDoc(c: Company): StringIdDoc & Record<string, unknown> {
     ...(c.attendanceWorkflow ? { attendanceWorkflow: c.attendanceWorkflow } : {}),
     ...(c.featureFlags ? { featureFlags: c.featureFlags } : {}),
     allowFutureBulkAttendance: Boolean(c.allowFutureBulkAttendance),
+    allowEmulatorPunches: c.allowEmulatorPunches !== undefined ? Boolean(c.allowEmulatorPunches) : Boolean(c.isDemo),
     earlyCheckoutReasonMode: c.earlyCheckoutReasonMode || 'never',
     appealMaxDaysBack: c.appealMaxDaysBack ?? 7,
     appealTwoStageApproval: Boolean(c.appealTwoStageApproval),
@@ -1673,6 +1674,8 @@ function toCompany(d: Record<string, unknown>): Company {
       d.featureFlags && typeof d.featureFlags === 'object' ? (d.featureFlags as Record<string, boolean>) : undefined,
     ),
     allowFutureBulkAttendance: Boolean(d.allowFutureBulkAttendance),
+    allowEmulatorPunches:
+      d.allowEmulatorPunches !== undefined ? Boolean(d.allowEmulatorPunches) : Boolean(d.isDemo),
     earlyCheckoutReasonMode:
       d.earlyCheckoutReasonMode === 'always' || d.earlyCheckoutReasonMode === 'early_only'
         ? (d.earlyCheckoutReasonMode as EarlyCheckoutReasonMode)

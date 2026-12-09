@@ -31,6 +31,7 @@ import { evaluateStartupGate } from './server/modules/migrations.ts';
 import { getCodeVersion } from './server/version.ts';
 import { MongoStore } from './server/mongo-store.ts';
 import { MysqlStore } from './server/mysql-store.ts';
+import { PostgresStore, testPostgresConnection } from './server/postgres-store.ts';
 import {
   isBlockedExternalHost,
   loadOrCreateServerKey,
@@ -708,6 +709,7 @@ function defaultWizardDraft(): WizardDraftPayload {
 
 function normalizeAdapterKind(raw: unknown): DbAdapterKind {
   const clean = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (clean === 'postgres' || clean === 'postgresql') return 'postgres';
   if (clean === 'mongo' || clean === 'mysql') return clean;
   return 'memory';
 }
@@ -851,10 +853,39 @@ async function testDatabaseConnectivity(params: {
   mysqlDatabase?: string;
   mysqlUser?: string;
   mysqlPassword?: string;
-}): Promise<{ ok: boolean; message: string }> {
-  const cleanAdapter = (params.adapter || 'memory').trim().toLowerCase();
+  mysqlTls?: boolean;
+  postgresUri?: string;
+  postgresHost?: string;
+  postgresPort?: number;
+  postgresDatabase?: string;
+  postgresUser?: string;
+  postgresPassword?: string;
+  postgresTls?: boolean;
+}): Promise<{ ok: boolean; message: string; latencyMs?: number }> {
+  const startedAt = Date.now();
+  const cleanAdapter = normalizeAdapterKind(params.adapter);
   if (cleanAdapter === 'memory') {
-    return { ok: true, message: 'In-memory persistence ready (development fallback)' };
+    return { ok: true, message: 'In-memory persistence ready (development fallback)', latencyMs: Date.now() - startedAt };
+  }
+  if (cleanAdapter === 'postgres') {
+    const pgRes = await testPostgresConnection({
+      uri: params.postgresUri,
+      host: params.postgresHost,
+      port: params.postgresPort,
+      database: params.postgresDatabase,
+      user: params.postgresUser,
+      password: params.postgresPassword,
+      tls: params.postgresTls,
+    });
+    return {
+      ok: pgRes.ok,
+      message: pgRes.ok
+        ? pgRes.serverVersion
+          ? `Connected to ${pgRes.serverVersion}`
+          : 'PostgreSQL connection OK'
+        : pgRes.error || 'PostgreSQL connection failed',
+      latencyMs: pgRes.latencyMs,
+    };
   }
   if (cleanAdapter === 'mysql') {
     const host = (params.mysqlHost || '').trim();
@@ -873,6 +904,7 @@ async function testDatabaseConnectivity(params: {
         database,
         user,
         password,
+        ...(params.mysqlTls ? { ssl: { rejectUnauthorized: false } } : {}),
         connectTimeout: 6000,
         timezone: 'Z',
       });
@@ -881,11 +913,13 @@ async function testDatabaseConnectivity(params: {
       return {
         ok: true,
         message: `Connected and pinged MySQL database "${database}" on ${host}:${port}${ver}`,
+        latencyMs: Date.now() - startedAt,
       };
     } catch (err) {
       return {
         ok: false,
         message: `MySQL connection failed (${host}:${port}/${database}): ${err instanceof Error ? err.message : String(err)}`,
+        latencyMs: Date.now() - startedAt,
       };
     } finally {
       if (conn) {
@@ -909,9 +943,17 @@ async function testDatabaseConnectivity(params: {
     client = new MongoClient(mongoUri, { serverSelectionTimeoutMS: 6000 });
     await client.connect();
     await client.db(mongoDb).command({ ping: 1 });
-    return { ok: true, message: `Connected and pinged MongoDB database "${mongoDb}"` };
+    return {
+      ok: true,
+      message: `Connected and pinged MongoDB database "${mongoDb}"`,
+      latencyMs: Date.now() - startedAt,
+    };
   } catch (err) {
-    return { ok: false, message: `MongoDB connection failed: ${err instanceof Error ? err.message : String(err)}` };
+    return {
+      ok: false,
+      message: `MongoDB connection failed: ${err instanceof Error ? err.message : String(err)}`,
+      latencyMs: Date.now() - startedAt,
+    };
   } finally {
     if (client) {
       await client.close().catch(() => undefined);
@@ -1045,14 +1087,24 @@ async function applyCompanyAndSites(store: DataStore, draft: WizardDraftPayload)
 async function createDataStore(): Promise<DataStore> {
   const mongoCfg = serverCfg.getDecryptedMongoConfig();
   const mysqlCfg = serverCfg.getDecryptedMysqlConfig();
-  const requestedAdapter = (
+  const pgCfg = serverCfg.getDecryptedPostgresConfig();
+  const requestedAdapter = normalizeAdapterKind(
     process.env.DB_ADAPTER ||
-    mongoCfg.adapter ||
-    (mysqlCfg.host ? 'mysql' : mongoCfg.mongoUri ? 'mongo' : 'memory')
-  )
-    .trim()
-    .toLowerCase();
+      mongoCfg.adapter ||
+      (pgCfg.uri || pgCfg.host ? 'postgres' : mysqlCfg.host ? 'mysql' : mongoCfg.mongoUri ? 'mongo' : 'memory'),
+  );
   const dbName = mongoCfg.mongoDb || 'smart_attendance';
+
+  if (requestedAdapter === 'postgres' && (pgCfg.uri || (pgCfg.host && pgCfg.user))) {
+    try {
+      const store = await PostgresStore.connect(pgCfg);
+      console.log(`Connected to PostgreSQL database "${store.databaseName}"`);
+      return store;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`PostgreSQL connection failed (${message}); falling back to in-memory store`);
+    }
+  }
 
   if (requestedAdapter === 'mysql' && mysqlCfg.host && mysqlCfg.user) {
     try {
@@ -1080,7 +1132,9 @@ async function createDataStore(): Promise<DataStore> {
 
 async function startServer() {
   const storeRef: StoreRef = { current: new MemoryStore() };
-  const ctx = createAppContext(() => storeRef.current, cipher);
+  const ctx = createAppContext(() => storeRef.current, cipher, {
+    serverConfig: serverCfg,
+  });
   const tenantResolver = new StaticTenantResolver(() => storeRef.current, cipher);
 
   const strictSchemaGate = process.env.STRICT_SCHEMA_GATE === 'true';
@@ -1093,6 +1147,11 @@ async function startServer() {
   let initError: Error | null = null;
 
   const initReady = (async () => {
+    const redisCfg = serverCfg.getDecryptedRedisConfig();
+    if (redisCfg) {
+      await ctx.cache.reconfigure(redisCfg).catch(() => undefined);
+      ctx.realtimePublisher.reconfigure(redisCfg);
+    }
     const realStore = await createDataStore();
     storeRef.current = realStore;
     await seedBootstrapFromEnv(storeRef.current, cipher);
@@ -2011,7 +2070,247 @@ async function startServer() {
     res.json({ items: REGISTERED_MODULES });
   });
 
-  // --- SuperAdmin Live Database Engine & Connection Endpoints (MongoDB / MySQL / In-Memory) ---
+  async function testDatabaseDelegate(body: Record<string, unknown>) {
+    const decryptedMongo = serverCfg.getDecryptedMongoConfig();
+    const decryptedMysql = serverCfg.getDecryptedMysqlConfig();
+    const decryptedPg = serverCfg.getDecryptedPostgresConfig();
+    const effectiveUri =
+      typeof body.mongoUri === 'string' && body.mongoUri.trim() ? body.mongoUri.trim() : decryptedMongo.mongoUri;
+    const effectiveDb =
+      typeof body.mongoDb === 'string' && body.mongoDb.trim() ? body.mongoDb.trim() : decryptedMongo.mongoDb;
+    const effectiveMysqlPassword =
+      typeof body.mysqlPassword === 'string' && body.mysqlPassword.length > 0
+        ? body.mysqlPassword
+        : decryptedMysql.password;
+    const effectivePgPassword =
+      typeof body.postgresPassword === 'string' && body.postgresPassword.length > 0
+        ? body.postgresPassword
+        : decryptedPg.password;
+
+    return testDatabaseConnectivity({
+      adapter: String(body.adapter || serverCfg.status().dbAdapter || 'memory'),
+      mongoUri: effectiveUri,
+      mongoDb: effectiveDb,
+      mysqlHost:
+        typeof body.mysqlHost === 'string' && body.mysqlHost.trim() ? body.mysqlHost.trim() : decryptedMysql.host,
+      mysqlPort: typeof body.mysqlPort === 'number' && body.mysqlPort > 0 ? body.mysqlPort : decryptedMysql.port,
+      mysqlDatabase:
+        typeof body.mysqlDatabase === 'string' && body.mysqlDatabase.trim()
+          ? body.mysqlDatabase.trim()
+          : decryptedMysql.database,
+      mysqlUser:
+        typeof body.mysqlUser === 'string' && body.mysqlUser.trim() ? body.mysqlUser.trim() : decryptedMysql.user,
+      mysqlPassword: effectiveMysqlPassword,
+      mysqlTls: typeof body.mysqlTls === 'boolean' ? body.mysqlTls : decryptedMysql.tls,
+      postgresUri:
+        typeof body.postgresUri === 'string' && body.postgresUri.trim() ? body.postgresUri.trim() : decryptedPg.uri,
+      postgresHost:
+        typeof body.postgresHost === 'string' && body.postgresHost.trim() ? body.postgresHost.trim() : decryptedPg.host,
+      postgresPort:
+        typeof body.postgresPort === 'number' && body.postgresPort > 0 ? body.postgresPort : decryptedPg.port,
+      postgresDatabase:
+        typeof body.postgresDatabase === 'string' && body.postgresDatabase.trim()
+          ? body.postgresDatabase.trim()
+          : decryptedPg.database,
+      postgresUser:
+        typeof body.postgresUser === 'string' && body.postgresUser.trim() ? body.postgresUser.trim() : decryptedPg.user,
+      postgresPassword: effectivePgPassword,
+      postgresTls: typeof body.postgresTls === 'boolean' ? body.postgresTls : decryptedPg.tls,
+    });
+  }
+
+  async function applyDatabaseConnection(
+    body: Record<string, unknown>,
+    actor: { userId: string; sessionId: string; email: string; role: string; activeCompanyId: string },
+  ): Promise<{ adapter: DbAdapterKind; databaseName: string; activeCompanyId?: string }> {
+    const targetAdapter = normalizeAdapterKind(body.adapter);
+    const decryptedMongo = serverCfg.getDecryptedMongoConfig();
+    const decryptedMysql = serverCfg.getDecryptedMysqlConfig();
+    const decryptedPg = serverCfg.getDecryptedPostgresConfig();
+
+    const rawMongoUri = typeof body.mongoUri === 'string' ? body.mongoUri.trim() : '';
+    const effMongoDb =
+      typeof body.mongoDb === 'string' && body.mongoDb.trim() ? body.mongoDb.trim() : decryptedMongo.mongoDb;
+    const effMongoUri = rawMongoUri || decryptedMongo.mongoUri;
+
+    const effMysqlHost =
+      typeof body.mysqlHost === 'string' && body.mysqlHost.trim() ? body.mysqlHost.trim() : decryptedMysql.host;
+    const effMysqlPort =
+      typeof body.mysqlPort === 'number' && body.mysqlPort > 0 && body.mysqlPort <= 65535
+        ? body.mysqlPort
+        : decryptedMysql.port;
+    const effMysqlDatabase =
+      typeof body.mysqlDatabase === 'string' && body.mysqlDatabase.trim()
+        ? body.mysqlDatabase.trim()
+        : decryptedMysql.database;
+    const effMysqlUser =
+      typeof body.mysqlUser === 'string' && body.mysqlUser.trim() ? body.mysqlUser.trim() : decryptedMysql.user;
+    const rawMysqlPwd = typeof body.mysqlPassword === 'string' ? body.mysqlPassword : '';
+    const effMysqlPwd = rawMysqlPwd || decryptedMysql.password;
+    const effMysqlTls = typeof body.mysqlTls === 'boolean' ? body.mysqlTls : Boolean(decryptedMysql.tls);
+
+    const rawPgUri = typeof body.postgresUri === 'string' ? body.postgresUri.trim() : '';
+    const effPgUri = rawPgUri || decryptedPg.uri;
+    const effPgHost =
+      typeof body.postgresHost === 'string' && body.postgresHost.trim() ? body.postgresHost.trim() : decryptedPg.host;
+    const effPgPort =
+      typeof body.postgresPort === 'number' && body.postgresPort > 0 && body.postgresPort <= 65535
+        ? body.postgresPort
+        : decryptedPg.port;
+    const effPgDb =
+      typeof body.postgresDatabase === 'string' && body.postgresDatabase.trim()
+        ? body.postgresDatabase.trim()
+        : decryptedPg.database;
+    const effPgUser =
+      typeof body.postgresUser === 'string' && body.postgresUser.trim() ? body.postgresUser.trim() : decryptedPg.user;
+    const rawPgPwd = typeof body.postgresPassword === 'string' ? body.postgresPassword : '';
+    const effPgPwd = rawPgPwd || decryptedPg.password;
+    const effPgTls = typeof body.postgresTls === 'boolean' ? body.postgresTls : Boolean(decryptedPg.tls);
+
+    let nextStore: DataStore;
+    if (targetAdapter === 'mongo') {
+      if (!effMongoUri) {
+        throw Object.assign(new Error('MongoDB URI is required for MongoDB adapter'), { code: 'DB_URI_REQUIRED' });
+      }
+      nextStore = await MongoStore.connect(effMongoUri, effMongoDb);
+    } else if (targetAdapter === 'mysql') {
+      if (!effMysqlHost || !effMysqlUser || !effMysqlDatabase) {
+        throw Object.assign(new Error('MySQL host, database name, and username are required'), {
+          code: 'DB_CONFIG_REQUIRED',
+        });
+      }
+      nextStore = await MysqlStore.connect({
+        host: effMysqlHost,
+        port: effMysqlPort,
+        database: effMysqlDatabase,
+        user: effMysqlUser,
+        password: effMysqlPwd,
+      });
+    } else if (targetAdapter === 'postgres') {
+      if (!effPgUri && (!effPgHost || !effPgUser || !effPgDb)) {
+        throw Object.assign(new Error('PostgreSQL connection URI or host, database, and user are required'), {
+          code: 'DB_CONFIG_REQUIRED',
+        });
+      }
+      nextStore = await PostgresStore.connect({
+        uri: effPgUri || undefined,
+        host: effPgHost,
+        port: effPgPort,
+        database: effPgDb,
+        user: effPgUser,
+        password: effPgPwd,
+        tls: effPgTls,
+      });
+    } else {
+      nextStore = new MemoryStore('./data/companies.json');
+    }
+
+    serverCfg.saveDatabaseConfig({
+      adapter: targetAdapter,
+      mongoDb: effMongoDb,
+      mongoUri: rawMongoUri || undefined,
+      mysqlHost: effMysqlHost,
+      mysqlPort: effMysqlPort,
+      mysqlDatabase: effMysqlDatabase,
+      mysqlUser: effMysqlUser,
+      mysqlPassword: rawMysqlPwd || undefined,
+      mysqlTls: effMysqlTls,
+      postgresUri: rawPgUri || undefined,
+      postgresHost: effPgHost,
+      postgresPort: effPgPort,
+      postgresDatabase: effPgDb,
+      postgresUser: effPgUser,
+      postgresPassword: rawPgPwd || undefined,
+      postgresTls: effPgTls,
+    });
+
+    const prevActiveCompany = await storeRef.current.getCompanyById(actor.activeCompanyId).catch(() => null);
+    const prevAdapter = storeRef.current.adapterName;
+    const prevStore = storeRef.current;
+    storeRef.current = nextStore;
+    await prevStore.close().catch(() => undefined);
+
+    await seedBootstrapFromEnv(storeRef.current, cipher);
+    if (!SETUP_WIZARD_ENABLED) {
+      await ensureDefaultAdminSeed(storeRef.current, cipher);
+    }
+    await seedModuleSampleData(ctx);
+    const targetCodeVersion = ctx.updates.getActiveCodeVersion();
+    if (storeRef.current.adapterName === 'memory' && !strictSchemaGate) {
+      await ctx.migrations.runUp({
+        executedBy: 'system:ephemeral-init',
+        targetVersion: targetCodeVersion,
+      });
+    }
+    const postSwitchGate = await evaluateStartupGate({
+      store: storeRef.current,
+      runner: ctx.migrations,
+      codeVersion: targetCodeVersion,
+      isProduction: IS_PROD,
+      strictGate: strictSchemaGate,
+      autoBaselineInNonProd: !IS_PROD && !strictSchemaGate,
+    });
+    if (postSwitchGate.status === 'refuse_start') {
+      console.warn(`[DB SWITCH GATE WARNING] ${postSwitchGate.message}`);
+    }
+    invalidateGateCache();
+
+    const companies = await storeRef.current.listCompanies();
+    for (const c of companies) {
+      await ctx.cache.invalidateCompany(c.id).catch(() => undefined);
+    }
+    const matchedCompany =
+      (prevActiveCompany?.slug ? companies.find((c) => c.slug === prevActiveCompany.slug) : undefined) ||
+      companies.find((c) => c.isDemo || c.slug === 'demo') ||
+      companies[0];
+    const nextActiveCompanyId = matchedCompany?.id || '';
+    const validCompanyIds = new Set(companies.map((c) => c.id));
+    const matchedCallerUser =
+      (await storeRef.current.findUserByEmail(actor.email)) ??
+      (await storeRef.current.findUserByEmployeeCode('ADMIN'));
+
+    if (nextActiveCompanyId) {
+      ctx.sessions.remapAllWorkspaceSessions((s) => {
+        if (s.id === actor.sessionId) {
+          return {
+            userId: matchedCallerUser?.id ?? s.userId,
+            companyId: nextActiveCompanyId,
+            activeCompanyId: nextActiveCompanyId,
+          };
+        }
+        if (!validCompanyIds.has(s.companyId) || !validCompanyIds.has(s.activeCompanyId)) {
+          return s.role === 'SuperAdmin'
+            ? { companyId: nextActiveCompanyId, activeCompanyId: nextActiveCompanyId }
+            : 'revoke';
+        }
+        return null;
+      });
+    }
+
+    if (nextActiveCompanyId) {
+      await storeRef.current
+        .appendAudit({
+          companyId: nextActiveCompanyId,
+          actorUserId: matchedCallerUser?.id || actor.userId,
+          actorRole: actor.role as Role,
+          action: 'system.database_switched',
+          targetType: 'database',
+          targetId: targetAdapter,
+          summary: `Switched active database adapter from ${prevAdapter} to ${nextStore.adapterName} (${nextStore.databaseName})`,
+          before: { adapter: prevAdapter },
+          after: { adapter: nextStore.adapterName, database: nextStore.databaseName },
+        })
+        .catch(() => undefined);
+    }
+
+    return {
+      adapter: nextStore.adapterName as DbAdapterKind,
+      databaseName: nextStore.databaseName,
+      activeCompanyId: nextActiveCompanyId || undefined,
+    };
+  }
+
+  // --- SuperAdmin Live Database Engine & Connection Endpoints (MongoDB / MySQL / PostgreSQL / In-Memory) ---
   app.get(
     '/api/v1/system/database',
     authMiddleware,
@@ -2030,25 +2329,7 @@ async function startServer() {
     authMiddleware,
     requirePermission('*'),
     asyncHandler(async (req, res) => {
-      const { adapter, mongoUri, mongoDb, mysqlHost, mysqlPort, mysqlDatabase, mysqlUser, mysqlPassword } = req.body ?? {};
-      const decryptedMongo = serverCfg.getDecryptedMongoConfig();
-      const decryptedMysql = serverCfg.getDecryptedMysqlConfig();
-      const effectiveUri = typeof mongoUri === 'string' && mongoUri.trim() ? mongoUri.trim() : decryptedMongo.mongoUri;
-      const effectiveDb = typeof mongoDb === 'string' && mongoDb.trim() ? mongoDb.trim() : decryptedMongo.mongoDb;
-      const effectiveMysqlPassword =
-        typeof mysqlPassword === 'string' && mysqlPassword.length > 0 ? mysqlPassword : decryptedMysql.password;
-
-      const result = await testDatabaseConnectivity({
-        adapter: String(adapter || serverCfg.status().dbAdapter || 'memory'),
-        mongoUri: effectiveUri,
-        mongoDb: effectiveDb,
-        mysqlHost: typeof mysqlHost === 'string' && mysqlHost.trim() ? mysqlHost.trim() : decryptedMysql.host,
-        mysqlPort: typeof mysqlPort === 'number' && mysqlPort > 0 ? mysqlPort : decryptedMysql.port,
-        mysqlDatabase:
-          typeof mysqlDatabase === 'string' && mysqlDatabase.trim() ? mysqlDatabase.trim() : decryptedMysql.database,
-        mysqlUser: typeof mysqlUser === 'string' && mysqlUser.trim() ? mysqlUser.trim() : decryptedMysql.user,
-        mysqlPassword: effectiveMysqlPassword,
-      });
+      const result = await testDatabaseDelegate((req.body ?? {}) as Record<string, unknown>);
       res.json(result);
     }),
   );
@@ -2059,169 +2340,28 @@ async function startServer() {
     requirePermission('*'),
     asyncHandler(async (req, res) => {
       const p = req.principal!;
-      const body = req.body ?? {};
-      const targetAdapter = normalizeAdapterKind(body.adapter);
-      const decryptedMongo = serverCfg.getDecryptedMongoConfig();
-      const decryptedMysql = serverCfg.getDecryptedMysqlConfig();
-
-      const rawMongoUri = typeof body.mongoUri === 'string' ? body.mongoUri.trim() : '';
-      const effMongoDb =
-        typeof body.mongoDb === 'string' && body.mongoDb.trim() ? body.mongoDb.trim() : decryptedMongo.mongoDb;
-      const effMongoUri = rawMongoUri || decryptedMongo.mongoUri;
-
-      const effMysqlHost =
-        typeof body.mysqlHost === 'string' && body.mysqlHost.trim() ? body.mysqlHost.trim() : decryptedMysql.host;
-      const effMysqlPort =
-        typeof body.mysqlPort === 'number' && body.mysqlPort > 0 && body.mysqlPort <= 65535
-          ? body.mysqlPort
-          : decryptedMysql.port;
-      const effMysqlDatabase =
-        typeof body.mysqlDatabase === 'string' && body.mysqlDatabase.trim()
-          ? body.mysqlDatabase.trim()
-          : decryptedMysql.database;
-      const effMysqlUser =
-        typeof body.mysqlUser === 'string' && body.mysqlUser.trim() ? body.mysqlUser.trim() : decryptedMysql.user;
-      const rawMysqlPwd = typeof body.mysqlPassword === 'string' ? body.mysqlPassword : '';
-      const effMysqlPwd = rawMysqlPwd || decryptedMysql.password;
-
-      let nextStore: DataStore;
-      if (targetAdapter === 'mongo') {
-        if (!effMongoUri) {
-          res.status(400).json({ error: 'MongoDB URI is required for MongoDB adapter', code: 'DB_URI_REQUIRED' });
-          return;
-        }
-        try {
-          nextStore = await MongoStore.connect(effMongoUri, effMongoDb);
-        } catch (err) {
-          res.status(400).json({
-            error: `Could not connect to MongoDB: ${err instanceof Error ? err.message : String(err)}`,
-            code: 'DB_CONNECT_FAILED',
-          });
-          return;
-        }
-      } else if (targetAdapter === 'mysql') {
-        if (!effMysqlHost || !effMysqlUser || !effMysqlDatabase) {
-          res.status(400).json({
-            error: 'MySQL host, database name, and username are required',
-            code: 'DB_CONFIG_REQUIRED',
-          });
-          return;
-        }
-        try {
-          nextStore = await MysqlStore.connect({
-            host: effMysqlHost,
-            port: effMysqlPort,
-            database: effMysqlDatabase,
-            user: effMysqlUser,
-            password: effMysqlPwd,
-          });
-        } catch (err) {
-          res.status(400).json({
-            error: `Could not connect to MySQL (${effMysqlHost}:${effMysqlPort}/${effMysqlDatabase}): ${
-              err instanceof Error ? err.message : String(err)
-            }`,
-            code: 'DB_CONNECT_FAILED',
-          });
-          return;
-        }
-      } else {
-        nextStore = new MemoryStore('./data/companies.json');
-      }
-
-      serverCfg.saveDatabaseConfig({
-        adapter: targetAdapter,
-        mongoDb: effMongoDb,
-        mongoUri: rawMongoUri || undefined,
-        mysqlHost: effMysqlHost,
-        mysqlPort: effMysqlPort,
-        mysqlDatabase: effMysqlDatabase,
-        mysqlUser: effMysqlUser,
-        mysqlPassword: rawMysqlPwd || undefined,
-      });
-
-      const prevActiveCompany = await storeRef.current.getCompanyById(p.activeCompanyId).catch(() => null);
-      const prevAdapter = storeRef.current.adapterName;
-      const prevStore = storeRef.current;
-      storeRef.current = nextStore;
-      await prevStore.close().catch(() => undefined);
-
-      await seedBootstrapFromEnv(storeRef.current, cipher);
-      if (!SETUP_WIZARD_ENABLED) {
-        await ensureDefaultAdminSeed(storeRef.current, cipher);
-      }
-      await seedModuleSampleData(ctx);
-      const targetCodeVersion = ctx.updates.getActiveCodeVersion();
-      if (storeRef.current.adapterName === 'memory' && !strictSchemaGate) {
-        await ctx.migrations.runUp({
-          executedBy: 'system:ephemeral-init',
-          targetVersion: targetCodeVersion,
+      try {
+        const applied = await applyDatabaseConnection((req.body ?? {}) as Record<string, unknown>, {
+          userId: p.userId,
+          sessionId: p.sessionId,
+          email: p.email,
+          role: p.role,
+          activeCompanyId: p.activeCompanyId,
+        });
+        res.json({
+          activeAdapter: applied.adapter,
+          activeDatabase: applied.databaseName,
+          activeCompanyId: applied.activeCompanyId,
+          config: serverCfg.status(),
+          message: `Active database switched to ${applied.adapter} (${applied.databaseName})`,
+        });
+      } catch (err) {
+        const errCode = (err as { code?: string })?.code || 'DB_CONNECT_FAILED';
+        res.status(400).json({
+          error: err instanceof Error ? err.message : String(err),
+          code: errCode,
         });
       }
-      const postSwitchGate = await evaluateStartupGate({
-        store: storeRef.current,
-        runner: ctx.migrations,
-        codeVersion: targetCodeVersion,
-        isProduction: IS_PROD,
-        strictGate: strictSchemaGate,
-        autoBaselineInNonProd: !IS_PROD && !strictSchemaGate,
-      });
-      if (postSwitchGate.status === 'refuse_start') {
-        console.warn(`[DB SWITCH GATE WARNING] ${postSwitchGate.message}`);
-      }
-      invalidateGateCache();
-
-      const companies = await storeRef.current.listCompanies();
-      const matchedCompany =
-        (prevActiveCompany?.slug ? companies.find((c) => c.slug === prevActiveCompany.slug) : undefined) ||
-        companies.find((c) => c.isDemo || c.slug === 'demo') ||
-        companies[0];
-      const nextActiveCompanyId = matchedCompany?.id || '';
-      const validCompanyIds = new Set(companies.map((c) => c.id));
-      const matchedCallerUser =
-        (await storeRef.current.findUserByEmail(p.email)) ??
-        (await storeRef.current.findUserByEmployeeCode('ADMIN'));
-
-      if (nextActiveCompanyId) {
-        ctx.sessions.remapAllWorkspaceSessions((s) => {
-          if (s.id === p.sessionId) {
-            return {
-              userId: matchedCallerUser?.id ?? s.userId,
-              companyId: nextActiveCompanyId,
-              activeCompanyId: nextActiveCompanyId,
-            };
-          }
-          if (!validCompanyIds.has(s.companyId) || !validCompanyIds.has(s.activeCompanyId)) {
-            return s.role === 'SuperAdmin'
-              ? { companyId: nextActiveCompanyId, activeCompanyId: nextActiveCompanyId }
-              : 'revoke';
-          }
-          return null;
-        });
-      }
-
-      if (nextActiveCompanyId) {
-        await storeRef.current
-          .appendAudit({
-            companyId: nextActiveCompanyId,
-            actorUserId: matchedCallerUser?.id || p.userId,
-            actorRole: p.role,
-            action: 'system.database_switched',
-            targetType: 'database',
-            targetId: targetAdapter,
-            summary: `Switched active database adapter from ${prevAdapter} to ${nextStore.adapterName} (${nextStore.databaseName})`,
-            before: { adapter: prevAdapter },
-            after: { adapter: nextStore.adapterName, database: nextStore.databaseName },
-          })
-          .catch(() => undefined);
-      }
-
-      res.json({
-        activeAdapter: storeRef.current.adapterName,
-        activeDatabase: storeRef.current.databaseName,
-        activeCompanyId: nextActiveCompanyId || undefined,
-        config: serverCfg.status(),
-        message: `Active database switched to ${storeRef.current.adapterName} (${storeRef.current.databaseName})`,
-      });
     }),
   );
 
@@ -2712,7 +2852,9 @@ async function startServer() {
                   : null;
           return {
             ...rec,
-            source: rec.source ?? (rec.mode === 'remote_no_biometric' ? 'mobile' : 'web'),
+            source: rec.isEmulator ? 'emulator' : rec.source ?? (rec.mode === 'remote_no_biometric' ? 'mobile' : 'web'),
+            sourceLabel: rec.sourceLabel ?? (rec.isEmulator || rec.source === 'emulator' ? 'Emulator (test)' : undefined),
+            isEmulator: Boolean(rec.isEmulator || rec.source === 'emulator'),
             photoStatus,
             processedPhotoUrl,
           };
@@ -2983,6 +3125,8 @@ async function startServer() {
       asyncHandler,
       checkCompositeLoginLimit,
       getClientMeta,
+      authMiddleware,
+      requirePermission,
     }),
   );
 
@@ -2991,6 +3135,8 @@ async function startServer() {
     createSystemRouter(ctx, {
       authMiddleware,
       asyncHandler,
+      testDatabase: testDatabaseDelegate,
+      applyDatabase: applyDatabaseConnection,
     }),
   );
 

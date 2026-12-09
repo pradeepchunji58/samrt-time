@@ -3,7 +3,7 @@ import type { CheckedZoneSnapshot } from '../store.ts';
 import type { ResolvedEmployeeSchedule } from './scheduling.ts';
 import { parseTimeToMinutes } from './scheduling.ts';
 
-export type PunchSourceType = 'web' | 'mobile' | 'manual' | 'biometric' | 'kiosk' | 'qr' | 'Appeal';
+export type PunchSourceType = 'web' | 'mobile' | 'manual' | 'biometric' | 'kiosk' | 'qr' | 'Appeal' | 'emulator';
 export type PunchType = 'check_in' | 'check_out' | 'break_start' | 'break_end';
 
 export type DailyAttendanceStatus =
@@ -27,6 +27,8 @@ export interface RawPunchInput {
   deviceTimeUtc: string;
   serverTimeUtc?: string;
   source: PunchSourceType;
+  sourceLabel?: string;
+  isEmulator?: boolean;
   latitude?: number;
   longitude?: number;
   accuracyMeters?: number;
@@ -49,6 +51,7 @@ export interface RawPunchEvent {
   readonly deviceTimeUtc: string;
   readonly source: PunchSourceType;
   readonly sourceLabel?: string;
+  readonly isEmulator?: boolean;
   readonly latitude?: number;
   readonly longitude?: number;
   readonly accuracyMeters?: number;
@@ -229,6 +232,8 @@ export interface DailyApprovalRecord {
   hasException: boolean;
   workedMinutes: number;
   source?: PunchSourceType;
+  sourceLabel?: string;
+  isEmulator?: boolean;
   stage1By?: string;
   stage1ByName?: string;
   stage1AtUtc?: string;
@@ -650,6 +655,8 @@ export class AttendanceEngineStore {
     if (existing) {
       return { event: existing, deduplicated: true };
     }
+    const isEmu = Boolean(input.isEmulator || input.source === 'emulator');
+    const resolvedLabel = input.sourceLabel || (isEmu ? 'Emulator (test)' : undefined);
     const event: RawPunchEvent = {
       id: uuidv7(),
       companyId: input.companyId,
@@ -661,7 +668,8 @@ export class AttendanceEngineStore {
       serverTimeUtc: input.serverTimeUtc || new Date().toISOString(),
       deviceTimeUtc: input.deviceTimeUtc || new Date().toISOString(),
       source: input.source,
-      ...(input.sourceLabel ? { sourceLabel: input.sourceLabel } : {}),
+      ...(resolvedLabel ? { sourceLabel: resolvedLabel } : {}),
+      ...(isEmu ? { isEmulator: true } : {}),
       latitude: input.latitude,
       longitude: input.longitude,
       accuracyMeters: input.accuracyMeters,
@@ -810,11 +818,16 @@ export class AttendanceEngineStore {
     exceptionFlags?: ApprovalExceptionCode[];
     workedMinutes?: number;
     source?: PunchSourceType;
+    sourceLabel?: string;
+    isEmulator?: boolean;
   }): DailyApprovalRecord {
     const key = this.summaryKey(input.companyId, input.employeeId, input.workDateLocal);
     const prev = this.dailyApprovals.get(key);
     const mergedFlags = Array.from(new Set([...(prev?.exceptionFlags ?? []), ...(input.exceptionFlags ?? [])]));
     const nowIso = new Date().toISOString();
+    const resolvedSource = input.source ?? prev?.source;
+    const isEmu = Boolean(input.isEmulator ?? prev?.isEmulator ?? resolvedSource === 'emulator');
+    const resolvedLabel = input.sourceLabel || prev?.sourceLabel || (isEmu ? 'Emulator (test)' : undefined);
     const record: DailyApprovalRecord = {
       id: prev?.id ?? uuidv7(),
       companyId: input.companyId,
@@ -830,7 +843,9 @@ export class AttendanceEngineStore {
       exceptionFlags: mergedFlags,
       hasException: mergedFlags.length > 0,
       workedMinutes: input.workedMinutes ?? prev?.workedMinutes ?? 0,
-      source: input.source ?? prev?.source,
+      source: resolvedSource,
+      ...(resolvedLabel ? { sourceLabel: resolvedLabel } : {}),
+      ...(isEmu ? { isEmulator: true } : {}),
       stage1By: prev?.stage1By,
       stage1ByName: prev?.stage1ByName,
       stage1AtUtc: prev?.stage1AtUtc,

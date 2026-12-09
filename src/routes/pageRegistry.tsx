@@ -20,6 +20,8 @@ import { PlaceholderPage } from '../pages/PlaceholderPage';
 import { PayrollReportsPage } from '../pages/ReportsAndAccessPages';
 import { RolesPermissionsPage } from '../pages/settings/RolesPermissionsPage';
 import { DocumentVaultPage } from '../pages/settings/DocumentVaultPage';
+import { DataConnectionsPage } from '../pages/settings/DataConnectionsPage';
+import { MobileEmulatorPage } from '../pages/settings/MobileEmulatorPage';
 import { ShiftsPage } from '../pages/attendance/ShiftsPage';
 import { ShiftRosterPage } from '../pages/attendance/ShiftRosterPage';
 import { AttendanceAppealsPage } from '../pages/attendance/AttendanceAppealsPage';
@@ -96,6 +98,7 @@ export interface PageRegistryContext {
   onRefresh: (switchCompanyId?: string) => void;
   onSearchEmployees: (q: string) => void;
   onLoadMoreAudit: () => void;
+  onOpenEmployeeInfo: (employee: EmployeeDTO) => void;
   onOpenPhoto: () => void;
   onOpenSecurity: () => void;
 }
@@ -115,6 +118,7 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
         initialTab="directory"
         onSearch={ctx.onSearchEmployees}
         onRefresh={() => ctx.onRefresh(ctx.activeCompanyId)}
+        onOpenEmployeeInfo={ctx.onOpenEmployeeInfo}
       />
     </RouteGuard>
   ),
@@ -124,6 +128,7 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
         lang={ctx.lang}
         user={ctx.user}
         workSites={ctx.workSites}
+        onOpenEmployeeInfo={ctx.onOpenEmployeeInfo}
       />
     </RouteGuard>
   ),
@@ -138,6 +143,7 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
         initialTab="reviews"
         onSearch={ctx.onSearchEmployees}
         onRefresh={() => ctx.onRefresh(ctx.activeCompanyId)}
+        onOpenEmployeeInfo={ctx.onOpenEmployeeInfo}
       />
     </RouteGuard>
   ),
@@ -465,6 +471,26 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
         onRefreshWorkspace={async () => {
           ctx.onRefresh(ctx.activeCompanyId);
         }}
+      />
+    </RouteGuard>
+  ),
+  '/settings/data-connections': (ctx) => (
+    <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="system" permission="system:updates">
+      <DataConnectionsPage
+        lang={ctx.lang}
+        user={ctx.user}
+        onRefreshWorkspace={async () => {
+          ctx.onRefresh(ctx.activeCompanyId);
+        }}
+      />
+    </RouteGuard>
+  ),
+  '/settings/mobile-emulator': (ctx) => (
+    <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="companies" permission="mobile_emulator:use">
+      <MobileEmulatorPage
+        lang={ctx.lang}
+        user={ctx.user}
+        company={ctx.company}
       />
     </RouteGuard>
   ),

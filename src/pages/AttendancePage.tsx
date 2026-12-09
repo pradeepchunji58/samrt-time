@@ -382,7 +382,7 @@ export function AttendancePage({ lang, user, company, workSites = [], records, l
       render: (r) => (
         <div>
           <div className={styles.monoCell}>{r.workDateLocal}</div>
-          <div className={styles.moduleMeta}>{r.workedMinutes}m · {r.source || 'web'}</div>
+          <div className={styles.moduleMeta}>{r.workedMinutes}m · {(r as { sourceLabel?: string }).sourceLabel || r.source || 'web'}</div>
         </div>
       ),
     },

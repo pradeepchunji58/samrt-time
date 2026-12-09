@@ -155,19 +155,36 @@ export function createAttendanceReportRouter(params: {
         return a.fullName.localeCompare(b.fullName);
       });
 
+    const includeEmulator = Boolean(company?.allowEmulatorPunches);
+    const isEmulatorAtt = (rec: { isEmulator?: boolean; source?: string; sourceLabel?: string }) =>
+      Boolean(rec.isEmulator || rec.source === 'emulator' || rec.sourceLabel === 'Emulator (test)');
+
     const daysInMonth = getMonthDates(yearMonth);
-    const activeAttendance = allAttendance.filter((rec) => !rec.supersededAtUtc);
+    const activeAttendance = allAttendance.filter(
+      (rec) => !rec.supersededAtUtc && (includeEmulator || !isEmulatorAtt(rec)),
+    );
     const attIndex = new Map<string, (typeof activeAttendance)[number]>();
     for (const rec of activeAttendance) {
       const rTz = rec.siteTimezone || tz;
       const dStr = rec.workDateLocal || (rec.checkInUtc ? localDateInTimezone(new Date(rec.checkInUtc), rTz) : '');
       if (dStr.startsWith(yearMonth)) {
-        attIndex.set(`${rec.employeeId}::${dStr}`, rec);
+        const k = `${rec.employeeId}::${dStr}`;
+        if (!attIndex.has(k) || !isEmulatorAtt(rec)) {
+          attIndex.set(k, rec);
+        }
       }
     }
 
+    const nonEmulatorRawPunches = includeEmulator
+      ? ctx.attendanceEngine.listPunches(cid)
+      : ctx.attendanceEngine.listPunches(cid).filter((p) => !isEmulatorAtt(p));
+    const hasRealPunchByDay = new Set(nonEmulatorRawPunches.map((p) => `${p.employeeId}::${p.workDateLocal}`));
     const allSummaries = ctx.attendanceEngine.listSummaries(cid, undefined, yearMonth);
-    const summaryIndex = new Map(allSummaries.map((s) => [`${s.employeeId}::${s.workDateLocal}`, s]));
+    const summaryIndex = new Map(
+      allSummaries
+        .filter((s) => includeEmulator || hasRealPunchByDay.has(`${s.employeeId}::${s.workDateLocal}`))
+        .map((s) => [`${s.employeeId}::${s.workDateLocal}`, s]),
+    );
     const allLeaves = ctx.attendanceEngine.leaves.filter((l) => l.companyId === cid);
 
     const rows = filteredEmployees.map((emp) => {

@@ -427,11 +427,29 @@ test('Mobile API: zones, side-effect-free precheck, authoritative punch (accept/
     assert.equal(replay.json.deduplicated, true);
     assert.equal(h.ctx.attendanceEngine.listPunches(company.id, emp.userId).length, punchCountAfterIn);
 
-    // 2. Flagged check-out with mockedLocation + new device + impossible travel + clock skew
+    // 2a. Real mobile punch with mockedLocation=true MUST be rejected (TASK D4 safety)
     const skewedDeviceTime = new Date(Date.now() + 25 * 60_000).toISOString();
+    const rejectedMockOut = await reqJson(`${h.baseUrl}/api/v1/mobile/punch`, {
+      method: 'POST',
+      token,
+      body: JSON.stringify({
+        type: 'check-out',
+        latitude: siteLat,
+        longitude: siteLng,
+        accuracy: 15,
+        deviceId: 'pixel-omar-1',
+        mockedLocation: true,
+        idempotencyKey: `out-real-mock-${Date.now()}`,
+      }),
+    });
+    assert.equal(rejectedMockOut.status, 403);
+    assert.equal(rejectedMockOut.json.code, 'MOCKED_LOCATION_REJECTED');
+
+    // 2b. Emulator-tagged check-out with mockedLocation + new device + impossible travel + clock skew
     const flaggedOut = await reqJson(`${h.baseUrl}/api/v1/mobile/punch`, {
       method: 'POST',
       token,
+      headers: { 'x-mobile-emulator': '1' },
       body: JSON.stringify({
         type: 'check-out',
         latitude: siteLat + 0.25, // ~27 km jump from just seconds ago
@@ -440,11 +458,14 @@ test('Mobile API: zones, side-effect-free precheck, authoritative punch (accept/
         deviceTime: skewedDeviceTime,
         deviceId: 'unknown-second-phone',
         mockedLocation: true,
+        isEmulator: true,
         idempotencyKey: `out-flag-${Date.now()}`,
       }),
     });
     assert.equal(flaggedOut.status, 201);
     assert.equal(flaggedOut.json.status, 'flagged');
+    assert.equal(flaggedOut.json.source, 'emulator');
+    assert.equal(flaggedOut.json.sourceLabel, 'Emulator (test)');
     assert.ok(flaggedOut.json.riskFlags.includes('mocked_location_signal'));
     assert.ok(flaggedOut.json.riskFlags.includes('new_device'));
     assert.ok(flaggedOut.json.riskFlags.includes('clock_difference'));

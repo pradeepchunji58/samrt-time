@@ -787,6 +787,7 @@ export class MysqlStore implements DataStore {
       featureFlags: company.featureFlags,
       hideSoonBadges: Boolean(company.hideSoonBadges),
       allowFutureBulkAttendance: company.allowFutureBulkAttendance,
+      allowEmulatorPunches: company.allowEmulatorPunches,
       earlyCheckoutReasonMode: company.earlyCheckoutReasonMode,
       appealMaxDaysBack: company.appealMaxDaysBack,
       appealTwoStageApproval: company.appealTwoStageApproval,
@@ -841,6 +842,7 @@ export class MysqlStore implements DataStore {
       featureFlags: company.featureFlags,
       hideSoonBadges: Boolean(company.hideSoonBadges),
       allowFutureBulkAttendance: company.allowFutureBulkAttendance,
+      allowEmulatorPunches: company.allowEmulatorPunches,
       earlyCheckoutReasonMode: company.earlyCheckoutReasonMode,
       appealMaxDaysBack: company.appealMaxDaysBack,
       appealTwoStageApproval: company.appealTwoStageApproval,
@@ -2586,6 +2588,8 @@ function toCompany(r: RowDataPacket): Company {
     ...(rawProfile.allowFutureBulkAttendance !== undefined
       ? { allowFutureBulkAttendance: Boolean(rawProfile.allowFutureBulkAttendance) }
       : {}),
+    allowEmulatorPunches:
+      rawProfile.allowEmulatorPunches !== undefined ? Boolean(rawProfile.allowEmulatorPunches) : Boolean(rawProfile.isDemo),
     earlyCheckoutReasonMode:
       rawProfile.earlyCheckoutReasonMode === 'always' || rawProfile.earlyCheckoutReasonMode === 'early_only'
         ? rawProfile.earlyCheckoutReasonMode
@@ -2748,6 +2752,7 @@ function extractAttendanceMeta(rec: AttendanceRecord): Record<string, unknown> {
   const keys = [
     'source',
     'sourceLabel',
+    'isEmulator',
     'workDateLocal',
     'bulkStatus',
     'bulkBatchId',
@@ -2804,6 +2809,7 @@ function toAttendance(r: RowDataPacket): AttendanceRecord {
     workedMinutes: Number(r.worked_minutes) || 0,
     ...(typeof meta.source === 'string' ? { source: meta.source as AttendanceRecord['source'] } : {}),
     ...(typeof meta.sourceLabel === 'string' ? { sourceLabel: meta.sourceLabel } : {}),
+    ...(typeof meta.isEmulator === 'boolean' ? { isEmulator: meta.isEmulator } : {}),
     ...(typeof meta.workDateLocal === 'string' ? { workDateLocal: meta.workDateLocal } : {}),
     ...(typeof meta.bulkStatus === 'string' ? { bulkStatus: meta.bulkStatus as AttendanceRecord['bulkStatus'] } : {}),
     ...(typeof meta.bulkBatchId === 'string' ? { bulkBatchId: meta.bulkBatchId } : {}),

@@ -9,10 +9,20 @@ interface EmployeeAvatarProps {
   size?: 'sm' | 'md' | 'lg';
 }
 
+function getInitials(name: string): string {
+  if (!name || !name.trim()) return 'EMP';
+  const parts = name.trim().split(/\s+/);
+  if (parts.length >= 2) {
+    return `${parts[0][0] || ''}${parts[1][0] || ''}`.toUpperCase();
+  }
+  return parts[0].slice(0, 2).toUpperCase();
+}
+
 export function EmployeeAvatar({ name, photoUrl, photoStatus = 'none', size = 'md' }: EmployeeAvatarProps) {
   const [broken, setBroken] = useState(false);
   const needsReview = photoStatus === 'needs_review' || photoStatus === 'rejected';
   const effectiveSrc = !broken && photoUrl && !needsReview ? photoUrl : null;
+  const initials = getInitials(name);
 
   return (
     <span
@@ -28,14 +38,9 @@ export function EmployeeAvatar({ name, photoUrl, photoStatus = 'none', size = 'm
           onError={() => setBroken(true)}
         />
       ) : (
-        <svg viewBox="0 0 80 100" className={styles.placeholderSvg} aria-hidden="true">
-          <circle cx="40" cy="34" r="16" fill="currentColor" opacity="0.28" />
-          <path
-            d="M14 90 C14 66 26 56 40 56 C54 56 66 66 66 90 Z"
-            fill="currentColor"
-            opacity="0.22"
-          />
-        </svg>
+        <span className={styles.initialsFallback} aria-hidden="true">
+          {initials}
+        </span>
       )}
       {needsReview && <span className={styles.reviewDot} title="Photo needs review" />}
     </span>

@@ -72,6 +72,8 @@ export interface MobileRouterDeps {
   ) => express.RequestHandler;
   checkCompositeLoginLimit: (ip: string, companyCode: string, identifier: string) => boolean;
   getClientMeta: (req: express.Request) => { userAgent: string; ipAddress: string };
+  authMiddleware?: express.RequestHandler;
+  requirePermission?: (permission: string) => express.RequestHandler;
 }
 
 const MINIMUM_MOBILE_APP_VERSION = '1.0.0';
@@ -332,6 +334,9 @@ function computeDayRecordResponse(params: {
           insideZone: ev.geofenceInside ?? true,
           riskFlags: ev.riskFlags,
           needsReview: ev.needsReview,
+          source: ev.source,
+          sourceLabel: ev.sourceLabel ?? (ev.isEmulator ? 'Emulator (test)' : undefined),
+          isEmulator: Boolean(ev.isEmulator),
         }))
       : legacyRecord
         ? [
@@ -346,6 +351,9 @@ function computeDayRecordResponse(params: {
               insideZone: legacyRecord.approvalStatus === 'auto_verified',
               riskFlags: legacyRecord.approvalStatus === 'pending_review' ? ['outside_zone'] : [],
               needsReview: legacyRecord.approvalStatus === 'pending_review',
+              source: legacyRecord.source ?? 'mobile',
+              sourceLabel: legacyRecord.sourceLabel,
+              isEmulator: Boolean(legacyRecord.isEmulator),
             },
             ...(legacyRecord.checkOutUtc
               ? [
@@ -360,6 +368,9 @@ function computeDayRecordResponse(params: {
                     insideZone: legacyRecord.approvalStatus === 'auto_verified',
                     riskFlags: [],
                     needsReview: false,
+                    source: legacyRecord.source ?? 'mobile',
+                    sourceLabel: legacyRecord.sourceLabel,
+                    isEmulator: Boolean(legacyRecord.isEmulator),
                   },
                 ]
               : []),
@@ -1228,7 +1239,35 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
       const deviceId = typeof b.deviceId === 'string' && b.deviceId.trim()
         ? b.deviceId.trim()
         : req.mobileSession?.deviceId || 'mobile-device';
+      const isEmulatorRequest =
+        String(req.headers['x-mobile-emulator'] || '').trim() === '1' ||
+        Boolean(b.isEmulator) ||
+        String(b.source || '').trim().toLowerCase() === 'emulator';
       const mockedLocation = Boolean(b.mockedLocation ?? b.isMockedLocation);
+      if (mockedLocation && !isEmulatorRequest) {
+        await store.appendAudit({
+          companyId: cid,
+          actorUserId: p.userId,
+          actorRole: p.role,
+          action: 'attendance.mobile_punch_mocked_rejected',
+          targetType: 'mobile_punch',
+          targetId: site.id,
+          summary: `Rejected real mobile ${punchType} punch with mockedLocation=true`,
+          after: { punchType, siteId: site.id, deviceId, mockedLocation: true },
+          reason: 'Mocked location rejected for real punches',
+        });
+        res.status(403).json({
+          status: 'rejected',
+          code: 'MOCKED_LOCATION_REJECTED',
+          error: 'Mocked locations are rejected for real punches and accepted only in emulator-tagged requests.',
+          message: 'Mocked locations are rejected for real punches and accepted only in emulator-tagged requests.',
+        });
+        return;
+      }
+
+      const effectiveRecordSource: PunchSourceType = isEmulatorRequest ? 'emulator' : sourceType;
+      const effectiveSourceLabel = isEmulatorRequest ? 'Emulator (test)' : undefined;
+
       const idempotencyKey = typeof b.idempotencyKey === 'string' && b.idempotencyKey.trim()
         ? b.idempotencyKey.trim()
         : `${punchType}:${workDateLocal}:${Math.floor(now.getTime() / 5000)}`;
@@ -1271,7 +1310,9 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
         const status = existingPunch.needsReview ? 'flagged' : 'accepted';
         res.status(200).json({
           status,
-          source: 'mobile',
+          source: existingPunch.isEmulator ? 'emulator' : existingPunch.source || 'mobile',
+          sourceLabel: existingPunch.sourceLabel ?? (existingPunch.isEmulator ? 'Emulator (test)' : undefined),
+          isEmulator: Boolean(existingPunch.isEmulator),
           message: 'Punch already recorded (idempotent replay)',
           zoneName: existingPunch.checkedZoneName ?? site.name,
           distance: existingPunch.distanceMeters ?? 0,
@@ -1432,7 +1473,7 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
 
       const effectiveRemoteNote = fieldComment || earlyCheckoutReason || reason;
       const needsReview = !geoDecision.inside || geoDecision.riskFlags.length > 0;
-      const punchSource = new StandardPunchSource(sourceType);
+      const punchSource = new StandardPunchSource(effectiveRecordSource);
       const normalized = punchSource.normalize({
         companyId: cid,
         employeeId: p.userId,
@@ -1442,6 +1483,8 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
         punchType,
         deviceTimeUtc: rawDeviceTime,
         serverTimeUtc,
+        sourceLabel: effectiveSourceLabel,
+        isEmulator: isEmulatorRequest,
         latitude: point?.lat,
         longitude: point?.lng,
         accuracyMeters,
@@ -1562,7 +1605,9 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
             checkedZoneSnapshot: geoDecision.matchedZone ?? null,
             remoteNote: effectiveRemoteNote,
             workedMinutes: 0,
-            source: sourceType,
+            source: effectiveRecordSource,
+            ...(effectiveSourceLabel ? { sourceLabel: effectiveSourceLabel } : {}),
+            ...(isEmulatorRequest ? { isEmulator: true } : {}),
             checkInLatitude: point?.lat,
             checkInLongitude: point?.lng,
             checkInAccuracyMeters: accuracyMeters,
@@ -1587,6 +1632,11 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
           open.checkOutAccuracyMeters = accuracyMeters;
           open.checkOutDistanceMeters = geoDecision.distanceMeters;
           open.checkOutInsideZone = geoDecision.inside;
+          if (isEmulatorRequest) {
+            open.isEmulator = true;
+            open.source = 'emulator';
+            open.sourceLabel = 'Emulator (test)';
+          }
           if (earlyCheckoutReason) {
             open.earlyCheckoutReason = earlyCheckoutReason;
           }
@@ -1622,7 +1672,9 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
         stagesRequired: company.attendanceWorkflow?.approvalStages ?? 2,
         exceptionFlags,
         workedMinutes: summaryRes.ok ? summaryRes.summary.workedMinutes : 0,
-        source: 'mobile',
+        source: effectiveRecordSource,
+        ...(effectiveSourceLabel ? { sourceLabel: effectiveSourceLabel } : {}),
+        ...(isEmulatorRequest ? { isEmulator: true } : {}),
       });
 
       // Live monitoring & headcount update
@@ -1712,7 +1764,9 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
 
       res.status(201).json({
         status: finalStatus,
-        source: sourceType,
+        source: effectiveRecordSource,
+        ...(effectiveSourceLabel ? { sourceLabel: effectiveSourceLabel } : {}),
+        isEmulator: isEmulatorRequest,
         message: msg,
         zoneName: geoDecision.matchedZoneName || site.name,
         distance: geoDecision.distanceMeters,
@@ -2670,6 +2724,180 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
       }
     }),
   );
+
+  if (deps.authMiddleware && deps.requirePermission) {
+    router.get(
+      '/emulator/context',
+      deps.authMiddleware,
+      deps.requirePermission('mobile_emulator:use'),
+      asyncHandler(async (req, res) => {
+        const p = req.principal!;
+        const store = ctx.getStore();
+        const requestedCode = typeof req.query.companyCode === 'string' ? req.query.companyCode.trim() : '';
+        let company = requestedCode
+          ? (await store.findCompanyByCode(normalizeCompanyCode(requestedCode))) ??
+            (await store.findCompanyBySlug(requestedCode.toLowerCase()))
+          : await store.getCompanyById(p.activeCompanyId);
+        if (!company && !requestedCode) {
+          company = await store.getCompanyById(p.companyId);
+        }
+        if (!company) {
+          res.status(404).json({ error: 'Company not found', code: 'COMPANY_NOT_FOUND' });
+          return;
+        }
+        if (p.role !== 'SuperAdmin' && company.id !== p.activeCompanyId && company.id !== p.companyId) {
+          res.status(403).json({ error: 'Cross-company emulator inspection denied', code: 'TENANT_FORBIDDEN' });
+          return;
+        }
+        const [employees, sites] = await Promise.all([
+          store.listEmployees(company.id, '', ''),
+          store.listWorkSites(company.id),
+        ]);
+        const zones = ctx.geofence.listZones(company.id);
+        const zoneBySite = new Map<string, GeofenceZone[]>();
+        for (const z of zones) {
+          const list = zoneBySite.get(z.workSiteId) ?? [];
+          list.push(z);
+          zoneBySite.set(z.workSiteId, list);
+        }
+
+        const isDemo = Boolean(company.isDemo);
+        const demoAccounts = isDemo
+          ? employees
+              .filter((e) => e.active)
+              .map((e) => ({
+                userId: e.userId,
+                employeeCode: e.employeeCode || e.id,
+                email: e.email,
+                fullName: e.fullName,
+                role: e.role,
+                department: e.department,
+                workSiteId: e.workSiteId,
+              }))
+          : [];
+
+        res.json({
+          company: {
+            id: company.id,
+            code: company.code || null,
+            slug: company.slug,
+            name: company.name,
+            nameAr: company.nameAr || company.name,
+            isDemo,
+            allowEmulatorPunches: Boolean(company.allowEmulatorPunches),
+          },
+          sites: sites.map((s) => {
+            const siteZones = zoneBySite.get(s.id) ?? [];
+            const z0 = siteZones[0];
+            return {
+              id: s.id,
+              code: s.code || s.id,
+              name: s.name,
+              nameAr: s.nameAr || s.name,
+              latitude: z0?.centerLat ?? s.latitude,
+              longitude: z0?.centerLng ?? s.longitude,
+              radiusMeters: z0?.radiusMeters ?? s.radiusMeters,
+              shape: z0?.shape ?? 'circle',
+              active: s.active,
+            };
+          }),
+          demoAccounts,
+        });
+      }),
+    );
+
+    router.post(
+      '/emulator/demo-login',
+      deps.authMiddleware,
+      deps.requirePermission('mobile_emulator:use'),
+      asyncHandler(async (req, res) => {
+        const p = req.principal!;
+        const store = ctx.getStore();
+        const body = req.body ?? {};
+        const companyCode = typeof body.companyCode === 'string' ? body.companyCode.trim() : '';
+        const company = companyCode
+          ? (await store.findCompanyByCode(normalizeCompanyCode(companyCode))) ??
+            (await store.findCompanyBySlug(companyCode.toLowerCase()))
+          : await store.getCompanyById(p.activeCompanyId);
+        if (!company) {
+          res.status(404).json({ error: 'Company not found', code: 'COMPANY_NOT_FOUND' });
+          return;
+        }
+        if (p.role !== 'SuperAdmin' && company.id !== p.activeCompanyId && company.id !== p.companyId) {
+          res.status(403).json({ error: 'Cross-company emulator login denied', code: 'TENANT_FORBIDDEN' });
+          return;
+        }
+        if (!company.isDemo) {
+          res.status(403).json({
+            error: 'One-click emulator account switching is restricted to the DEMO company',
+            code: 'DEMO_ONLY',
+          });
+          return;
+        }
+        const targetId = String(body.userId || body.employeeCode || '').trim();
+        const targetUser =
+          (await store.getUserById(targetId)) ??
+          (await store.findUserByCompanyIdentifier(company.id, targetId));
+        if (!targetUser || targetUser.companyId !== company.id || !targetUser.active) {
+          res.status(404).json({ error: 'DEMO account not found', code: 'USER_NOT_FOUND' });
+          return;
+        }
+
+        const meta = getClientMeta(req);
+        const platform = typeof body.platform === 'string' ? body.platform.trim() : 'android';
+        const deviceId = typeof body.deviceId === 'string' && body.deviceId.trim()
+          ? body.deviceId.trim()
+          : `emulator-${platform}-${targetUser.employeeCode || targetUser.id.slice(-6)}`;
+
+        const { rawToken, session } = ctx.sessions.createMobileSession({
+          user: targetUser,
+          deviceId,
+          deviceName: platform === 'ios' ? 'Mobile Emulator (iOS)' : 'Mobile Emulator (Android)',
+          platform,
+          appVersion: 'emulator-1.0.0',
+          userAgent: meta.userAgent,
+          ipAddress: meta.ipAddress,
+        });
+
+        await store.appendAudit({
+          companyId: company.id,
+          actorUserId: p.userId,
+          actorRole: p.role,
+          action: 'mobile.emulator_demo_login',
+          targetType: 'mobile_session',
+          targetId: session.id,
+          summary: `Emulator quick-logged in as DEMO account ${targetUser.employeeCode || targetUser.email}`,
+        });
+
+        const enrichedCompany = withCompanyLogoUrl(company);
+        res.status(200).json({
+          token: rawToken,
+          tokenType: 'Bearer',
+          sessionId: session.id,
+          deviceId: session.deviceId,
+          expiresAtUtc: new Date(session.idleExpiresAtMs).toISOString(),
+          absoluteExpiresAtUtc: new Date(session.absoluteExpiresAtMs).toISOString(),
+          idleDays: Math.round(MOBILE_SESSION_IDLE_MS / 86400_000),
+          mustChangePassword: session.mustChangePassword,
+          user: {
+            userId: targetUser.id,
+            employeeCode: targetUser.employeeCode || null,
+            fullName: targetUser.fullName,
+            email: targetUser.email,
+            role: targetUser.role,
+            languagePreference: targetUser.languagePreference || company.defaultLanguage || 'en',
+          },
+          company: {
+            id: enrichedCompany.id,
+            code: enrichedCompany.code || null,
+            name: enrichedCompany.name,
+            nameAr: enrichedCompany.nameAr || enrichedCompany.name,
+            logoUrl: enrichedCompany.logoUrl || null,
+          },
+        });
+      }),
+    );
+  }
 
   return router;
 }

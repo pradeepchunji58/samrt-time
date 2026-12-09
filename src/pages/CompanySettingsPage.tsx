@@ -92,6 +92,9 @@ export function CompanySettingsPage({ lang, user, company, modules, section = 'p
   const [allowFutureBulkAttendance, setAllowFutureBulkAttendance] = useState<boolean>(
     Boolean(company.allowFutureBulkAttendance),
   );
+  const [allowEmulatorPunches, setAllowEmulatorPunches] = useState<boolean>(
+    Boolean(company.allowEmulatorPunches),
+  );
 
   // Email (SMTP) settings fields
   const [emailEnabled, setEmailEnabled] = useState(Boolean(company.emailSettings?.enabled));
@@ -163,6 +166,7 @@ export function CompanySettingsPage({ lang, user, company, modules, section = 'p
     setAppealTwoStageApproval(c.appealTwoStageApproval !== false);
     setAllowedPunchSources(c.allowedPunchSources?.length ? c.allowedPunchSources : ['web', 'mobile', 'qr']);
     setAllowFutureBulkAttendance(Boolean(c.allowFutureBulkAttendance));
+    setAllowEmulatorPunches(Boolean(c.allowEmulatorPunches));
     setEmailEnabled(Boolean(c.emailSettings?.enabled));
     setEmailHost(c.emailSettings?.host || '');
     setEmailPort(String(c.emailSettings?.port || 587));
@@ -381,6 +385,7 @@ export function CompanySettingsPage({ lang, user, company, modules, section = 'p
         appealTwoStageApproval,
         allowedPunchSources: allowedPunchSources.length > 0 ? allowedPunchSources : ['mobile'],
         allowFutureBulkAttendance,
+        allowEmulatorPunches,
         emailSettings: {
           enabled: emailEnabled,
           provider: company.emailSettings?.provider || 'smtp',
@@ -1092,6 +1097,20 @@ export function CompanySettingsPage({ lang, user, company, modules, section = 'p
             />
             <span>{t.allowFutureBulkAttendanceLabel}</span>
           </label>
+          <label className={styles.checkboxRow} style={{ marginTop: 10 }}>
+            <input
+              id="comp-allow-emulator-punches"
+              type="checkbox"
+              checked={allowEmulatorPunches}
+              disabled={!canEditSettings}
+              onChange={(e) => setAllowEmulatorPunches(e.target.checked)}
+            />
+            <span>
+              {lang === 'ar'
+                ? 'احتساب بصمات محاكي الجوال (Emulator test) في التقارير والرواتب (مفعّل افتراضياً لشركة DEMO فقط)'
+                : 'Include Mobile Emulator test punches in Attendance Reports & Payroll (default ON only in DEMO)'}
+            </span>
+          </label>
         </div>
 
         <div>
@@ -1199,6 +1218,7 @@ export function CompanySettingsPage({ lang, user, company, modules, section = 'p
               onChange={(e) => setDbAdapter(e.target.value as DbAdapterKind)}
             >
               <option value="mongo">MongoDB</option>
+              <option value="postgres">PostgreSQL</option>
               <option value="mysql">MySQL</option>
               <option value="memory">In-Memory (Development)</option>
             </SelectField>

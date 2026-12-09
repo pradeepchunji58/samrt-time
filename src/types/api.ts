@@ -289,6 +289,7 @@ export interface Company {
   appealTwoStageApproval?: boolean;
   allowedPunchSources?: PunchChannel[];
   allowFutureBulkAttendance?: boolean;
+  allowEmulatorPunches?: boolean;
   featureFlags?: Record<string, boolean>;
   hideSoonBadges?: boolean;
   menuVersion?: string;
@@ -374,7 +375,7 @@ export interface WizardWorkSiteDraft {
   verificationMode: 'geofence' | 'remote_reason' | 'supervisor_approval';
 }
 
-export type DbAdapterKind = 'memory' | 'mongo' | 'mysql';
+export type DbAdapterKind = 'memory' | 'mongo' | 'mysql' | 'postgres';
 
 export interface DatabaseConfigInput {
   adapter: DbAdapterKind;
@@ -385,6 +386,23 @@ export interface DatabaseConfigInput {
   mysqlDatabase?: string;
   mysqlUser?: string;
   mysqlPassword?: string;
+  mysqlTls?: boolean;
+  postgresUri?: string;
+  postgresHost?: string;
+  postgresPort?: number;
+  postgresDatabase?: string;
+  postgresUser?: string;
+  postgresPassword?: string;
+  postgresTls?: boolean;
+}
+
+export type ConnectionHealthState = 'connected' | 'not_configured' | 'error';
+
+export interface ConnectionTestTelemetry {
+  status: ConnectionHealthState;
+  latencyMs: number | null;
+  testedAtUtc: string | null;
+  message?: string;
 }
 
 export interface ServerDatabaseStatus {
@@ -398,6 +416,154 @@ export interface ServerDatabaseStatus {
   mysqlDatabase?: string;
   mysqlUser?: string;
   mysqlHasPassword: boolean;
+  postgresHost?: string;
+  postgresPort?: number;
+  postgresDatabase?: string;
+  postgresUser?: string;
+  postgresHasPassword?: boolean;
+  postgresHasUri?: boolean;
+  postgresUriMasked?: string;
+  postgresTls?: boolean;
+}
+
+export interface PublicServerConfigStatus extends ServerDatabaseStatus {
+  mysqlTls?: boolean;
+  redisEnabled: boolean;
+  redisHost?: string;
+  redisPort?: number;
+  redisDb?: number;
+  redisHasPassword: boolean;
+  redisHasUrl: boolean;
+  redisUrlMasked?: string;
+  redisTls: boolean;
+  sheetsEnabled: boolean;
+  sheetsSpreadsheetId?: string;
+  sheetsServiceAccountEmail?: string;
+  sheetsHasPrivateKey: boolean;
+  sheetsTabPrefix?: string;
+  sheetsSyncIntervalMinutes?: number;
+  envOverrides?: {
+    database?: boolean;
+    redis?: boolean;
+    googleSheets?: boolean;
+  };
+  tests?: {
+    database?: ConnectionTestTelemetry;
+    redis?: ConnectionTestTelemetry;
+    googleSheets?: ConnectionTestTelemetry;
+  };
+}
+
+export interface CacheStatsDTO {
+  adapter: 'memory' | 'redis';
+  configured: boolean;
+  connected: boolean;
+  fallbackActive: boolean;
+  latencyMs: number | null;
+  lastError?: string;
+  lastCheckedAtUtc?: string;
+  hits: number;
+  misses: number;
+  sets: number;
+  deletes: number;
+  errors: number;
+  fallbacks: number;
+  hitRate: number;
+}
+
+export interface CollectionMigrationDigest {
+  collection: string;
+  sourceCount: number;
+  targetCount: number;
+  sha256: string;
+  ndjsonBytes: number;
+  verified: boolean;
+}
+
+export interface DataMigrationReport {
+  id: string;
+  dryRun: boolean;
+  sourceAdapter: string;
+  targetAdapter: string;
+  companyIdFilter?: string;
+  startedAtUtc: string;
+  finishedAtUtc: string;
+  durationMs: number;
+  totalSourceRecords: number;
+  totalTargetRecords: number;
+  overallSha256: string;
+  rollbackBackupId?: string;
+  rollbackPlan: string[];
+  collections: CollectionMigrationDigest[];
+  ndjsonPreviewSample?: string;
+  status: 'dry_run_ready' | 'completed' | 'failed';
+  error?: string;
+}
+
+export interface DataConnectionsResponseDTO {
+  activeAdapter: DbAdapterKind;
+  activeDatabase: string;
+  config: PublicServerConfigStatus | null;
+  cacheStats: CacheStatsDTO;
+  collectionCounts: Record<string, number>;
+}
+
+export interface MobileEmulatorContextDTO {
+  company: {
+    id: string;
+    code: string | null;
+    slug: string;
+    name: string;
+    nameAr: string;
+    isDemo: boolean;
+    allowEmulatorPunches: boolean;
+  };
+  sites: Array<{
+    id: string;
+    code: string;
+    name: string;
+    nameAr: string;
+    latitude: number;
+    longitude: number;
+    radiusMeters: number;
+    shape: 'circle' | 'polygon';
+    active: boolean;
+  }>;
+  demoAccounts: Array<{
+    userId: string;
+    employeeCode: string;
+    email: string;
+    fullName: string;
+    role: string;
+    department: string;
+    workSiteId: string;
+  }>;
+}
+
+export interface MobileEmulatorDemoLoginResponse {
+  token: string;
+  tokenType: string;
+  sessionId: string;
+  deviceId: string;
+  expiresAtUtc: string;
+  absoluteExpiresAtUtc: string;
+  idleDays: number;
+  mustChangePassword: boolean;
+  user: {
+    userId: string;
+    employeeCode: string | null;
+    fullName: string;
+    email: string;
+    role: string;
+    languagePreference: 'en' | 'ar';
+  };
+  company: {
+    id: string;
+    code: string | null;
+    name: string;
+    nameAr: string;
+    logoUrl: string | null;
+  };
 }
 
 export interface DatabaseConfigState {
@@ -528,6 +694,7 @@ export interface AttendanceRecord {
   workedMinutes: number;
   source?: string;
   sourceLabel?: string;
+  isEmulator?: boolean;
   workDateLocal?: string;
   bulkStatus?: 'Full Day' | 'Off Day' | 'Absent';
   supersededAtUtc?: string;

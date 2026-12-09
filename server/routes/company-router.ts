@@ -79,6 +79,7 @@ function sanitizeProfileSnapshot(c: Company) {
     appealMaxDaysBack: c.appealMaxDaysBack ?? 7,
     appealTwoStageApproval: Boolean(c.appealTwoStageApproval),
     allowedPunchSources: c.allowedPunchSources ?? ['web', 'mobile', 'qr'],
+    allowEmulatorPunches: Boolean(c.allowEmulatorPunches),
   };
 }
 
@@ -237,7 +238,16 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
         res.status(403).json({ error: 'Cross-company access denied', code: 'TENANT_FORBIDDEN' });
         return;
       }
-      const company = await resolveStore().getCompanyById(companyId);
+      const store = resolveStore();
+      const matrix = await store.getCompanyPermissionMatrix(companyId);
+      const { value: company } = await ctx.cache.getOrSetSingleFlight({
+        companyId,
+        entity: 'company_settings',
+        permissionVersion: matrix?.permissionVersion ?? 1,
+        query: { companyId },
+        ttlSeconds: 300,
+        loader: () => store.getCompanyById(companyId),
+      });
       if (!company) {
         res.status(404).json({ error: 'Company not found', code: 'NOT_FOUND' });
         return;
@@ -295,6 +305,7 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
         appealMaxDaysBack,
         appealTwoStageApproval,
         allowedPunchSources,
+        allowEmulatorPunches,
         reason,
       } = body;
 
@@ -693,8 +704,13 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
         }
       }
 
+      if (allowEmulatorPunches !== undefined) {
+        existing.allowEmulatorPunches = Boolean(allowEmulatorPunches);
+      }
+
       existing.updatedAtUtc = new Date().toISOString();
       await store.updateCompany(existing);
+      await ctx.cache.invalidateCompany(existing.id).catch(() => undefined);
       await store.appendAudit({
         companyId: existing.id,
         actorUserId: p.userId,
@@ -1123,6 +1139,7 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
       matrix.updatedBy = p.userId;
       matrix.updatedByName = p.fullName;
       await store.saveCompanyPermissionMatrix(matrix);
+      await ctx.cache.invalidateCompany(cid).catch(() => undefined);
       res.json({ ok: true, permissionVersion: matrix.permissionVersion, cell: nextCell });
     }),
   );

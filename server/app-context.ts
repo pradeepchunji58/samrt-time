@@ -8,6 +8,8 @@ import { AttendanceEngineStore } from './modules/attendance_engine.ts';
 import { GeofenceStore } from './modules/geofence.ts';
 import { GeocodeRateLimiter, NominatimGeocoder, type Geocoder } from './modules/geocoder.ts';
 import { MonitoringStore } from './modules/monitoring.ts';
+import { RedisRealtimePublisher, ResilientCacheService } from './modules/cache.ts';
+import type { ServerConfigStore } from './server-config.ts';
 import { MobileStore } from './modules/mobile.ts';
 import { ResilientImageProcessor, type ImageProcessor } from './modules/photo-pipeline.ts';
 import { buildBuiltinMigrations, MigrationRunner, type MigrationDefinition } from './modules/migrations.ts';
@@ -47,6 +49,9 @@ export interface AppContext {
   backups: BackupManager;
   updates: UpdateManager;
   documentVault: DocumentVaultService;
+  cache: ResilientCacheService;
+  realtimePublisher: RedisRealtimePublisher;
+  serverConfig?: ServerConfigStore;
 }
 
 export function createAppContext(
@@ -60,6 +65,7 @@ export function createAppContext(
     releasePublicKeyPem?: string;
     stagingDir?: string;
     extraMigrations?: MigrationDefinition[];
+    serverConfig?: ServerConfigStore;
   },
 ): AppContext {
   const sessions = new ServerSessionStore(30 * 60 * 1000, 12 * 60 * 60 * 1000);
@@ -73,7 +79,10 @@ export function createAppContext(
   const geofence = new GeofenceStore(options?.geofenceFilePath ?? './data/geofence-zones.json');
   const geocoder: Geocoder = new NominatimGeocoder();
   const geocodeLimiter = new GeocodeRateLimiter(20, 60_000);
-  const monitoring = new MonitoringStore();
+  const redisCfg = options?.serverConfig?.getDecryptedRedisConfig() ?? null;
+  const cache = new ResilientCacheService(redisCfg);
+  const realtimePublisher = new RedisRealtimePublisher(redisCfg);
+  const monitoring = new MonitoringStore(realtimePublisher);
   const mobile = new MobileStore();
   const imageProcessor: ImageProcessor =
     options?.imageProcessor ?? new ResilientImageProcessor({ rembgUrl: process.env.REMBG_URL });
@@ -126,6 +135,9 @@ export function createAppContext(
     backups,
     updates,
     documentVault: undefined as unknown as DocumentVaultService,
+    cache,
+    realtimePublisher,
+    serverConfig: options?.serverConfig,
   };
   ctx.documentVault = new DocumentVaultService({
     getStore,

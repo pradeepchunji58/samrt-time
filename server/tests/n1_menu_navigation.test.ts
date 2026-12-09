@@ -110,6 +110,8 @@ test('TASK N1 / C2: SuperAdmin menu groups and item labels follow the exact 9-gr
     'Email (SMTP)',
     'Roles and Access',
     'System Updates',
+    'Data Connections',
+    'Mobile Emulator',
   ]);
 
   // Every group's Arabic labels must be populated and non-empty
@@ -156,8 +158,22 @@ test('TASK N1: Role-based filtering hides System Updates from non-SuperAdmin and
       company,
     });
     assert.equal(menu.some((m) => m.path === '/system/updates'), false, `${role} should not see System Updates`);
+    assert.equal(menu.some((m) => m.path === '/settings/data-connections'), false, `${role} should not see Data Connections`);
     assert.equal(menu.some((m) => m.path === '/settings/company-profile'), true, `${role} should see Company Profile`);
+    assert.equal(
+      menu.some((m) => m.path === '/settings/mobile-emulator'),
+      role === 'CompanyAdmin',
+      `${role} visibility on Mobile Emulator`,
+    );
   }
+  const hrEmuAuth = authorizeMenuRoute({
+    rawPath: '/settings/mobile-emulator',
+    role: 'HR',
+    permissions: rolePermissions('HR'),
+    company,
+  });
+  assert.equal(hrEmuAuth.allowed, false);
+  assert.equal(hrEmuAuth.statusCode, 403);
 
   const projectAdminMenu = filterMenuForPrincipal({
     role: 'ProjectAdmin',

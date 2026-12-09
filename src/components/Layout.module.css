@@ -17,6 +17,11 @@
   position: sticky;
   top: 0;
   transition: width 0.2s ease, padding 0.2s ease, opacity 0.2s ease;
+  scrollbar-width: none;
+}
+
+.sidebar::-webkit-scrollbar {
+  display: none;
 }
 
 .sidebarCollapsed {
@@ -120,6 +125,11 @@
   flex: 1;
   overflow-y: auto;
   padding-inline-end: 2px;
+  scrollbar-width: none;
+}
+
+.nav::-webkit-scrollbar {
+  display: none;
 }
 
 .navEmpty {

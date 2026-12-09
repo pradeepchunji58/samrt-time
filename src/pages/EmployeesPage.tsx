@@ -33,6 +33,7 @@ interface Props {
   initialOpenAdd?: boolean;
   onSearch: (q: string) => void;
   onRefresh: () => void;
+  onOpenEmployeeInfo?: (employee: EmployeeDTO) => void;
 }
 
 const TABLE_PREF_KEY = 'employees_directory';
@@ -62,6 +63,7 @@ export function EmployeesPage({
   initialOpenAdd,
   onSearch,
   onRefresh,
+  onOpenEmployeeInfo,
 }: Props) {
   const t = translations[lang];
   const [tab, setTab] = useState<'directory' | 'photos' | 'reviews'>(initialTab || 'directory');
@@ -677,6 +679,11 @@ export function EmployeesPage({
       header: t.actions,
       render: (e) => (
         <div className={styles.actionRow}>
+          {onOpenEmployeeInfo && (
+            <Button size="sm" variant="secondary" onClick={() => onOpenEmployeeInfo(e)} title="Employee Information">
+              i
+            </Button>
+          )}
           <Button size="sm" variant="secondary" onClick={() => setDetailTarget(e)}>
             Details
           </Button>
@@ -1100,6 +1107,11 @@ export function EmployeesPage({
                         {canUnmaskPhone && e.mobile ? e.mobile : e.mobileMasked}
                       </div>
                       <div className={styles.actionRow}>
+                        {onOpenEmployeeInfo && (
+                          <Button size="sm" variant="secondary" onClick={() => onOpenEmployeeInfo(e)} title="Employee Information">
+                            i
+                          </Button>
+                        )}
                         <Button size="sm" variant="secondary" onClick={() => setDetailTarget(e)}>
                           Details
                         </Button>

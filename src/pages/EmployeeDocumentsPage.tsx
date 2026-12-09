@@ -11,6 +11,7 @@ import { Table, type Column } from '../components/ui/Table';
 import { Tabs } from '../components/ui/Tabs';
 import { translations, type Lang } from '../i18n/translations';
 import type {
+  EmployeeDTO,
   EmployeeDocumentOverviewItemDTO,
   Principal,
   WorkSite,
@@ -21,9 +22,10 @@ interface Props {
   lang: Lang;
   user: Principal;
   workSites: WorkSite[];
+  onOpenEmployeeInfo?: (employee: EmployeeDTO) => void;
 }
 
-export function EmployeeDocumentsPage({ lang, user, workSites }: Props) {
+export function EmployeeDocumentsPage({ lang, user, workSites, onOpenEmployeeInfo }: Props) {
   const t = translations[lang];
   const [items, setItems] = useState<EmployeeDocumentOverviewItemDTO[]>([]);
   const [loading, setLoading] = useState(false);
@@ -126,10 +128,39 @@ export function EmployeeDocumentsPage({ lang, user, workSites }: Props) {
       key: 'emp',
       header: t.employee,
       render: (r) => (
-        <div>
-          <div style={{ fontWeight: 600 }}>{r.employeeName}</div>
-          <div className={styles.moduleMeta}>
-            {r.employeeCode || r.employeeId} · {r.workSiteName}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {onOpenEmployeeInfo && (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() =>
+                onOpenEmployeeInfo({
+                  id: r.employeeId,
+                  fullName: r.employeeName,
+                  employeeCode: r.employeeCode,
+                  email: '',
+                  role: 'Employee',
+                  department: '',
+                  workSiteId: '',
+                  workSiteName: r.workSiteName,
+                  active: true,
+                  consentRecordedAtUtc: '',
+                  consentVersion: '',
+                  retentionUntilUtc: '',
+                  nationalIdMasked: '',
+                  mobileMasked: '',
+                } as any)
+              }
+              title="Employee Information"
+            >
+              i
+            </Button>
+          )}
+          <div>
+            <div style={{ fontWeight: 600 }}>{r.employeeName}</div>
+            <div className={styles.moduleMeta}>
+              {r.employeeCode || r.employeeId} · {r.workSiteName}
+            </div>
           </div>
         </div>
       ),

@@ -4406,10 +4406,15 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         return;
       }
 
+      const includeEmulator = Boolean(company?.allowEmulatorPunches);
+      const isEmulatorAtt = (rec: { isEmulator?: boolean; source?: string; sourceLabel?: string }) =>
+        Boolean(rec.isEmulator || rec.source === 'emulator' || rec.sourceLabel === 'Emulator (test)');
+
       const stagesRequired = company?.attendanceWorkflow?.approvalStages ?? 2;
       const empByUserId = new Map(employees.map((e) => [e.userId, e]));
       for (const att of attendance) {
         if (att.supersededAtUtc) continue;
+        if (!includeEmulator && isEmulatorAtt(att)) continue;
         const emp = empByUserId.get(att.employeeId);
         const recDate = localDateInTimezone(new Date(att.checkInUtc), att.siteTimezone || company?.defaultTimezone || 'Asia/Riyadh');
         const flags: ApprovalExceptionCode[] = [];
@@ -4429,6 +4434,8 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
           exceptionFlags: flags,
           workedMinutes: att.workedMinutes,
           source: att.source ?? 'web',
+          sourceLabel: att.sourceLabel,
+          isEmulator: att.isEmulator,
         });
       }
 
@@ -4460,7 +4467,11 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
           dateTo,
           state: stateFilter,
         })
-        .filter((item) => !visibleSet || visibleSet.has(item.employeeId))
+        .filter((item) => {
+          if (visibleSet && !visibleSet.has(item.employeeId)) return false;
+          if (!includeEmulator && isEmulatorAtt(item)) return false;
+          return true;
+        })
         .map((item) => {
           const emp = empByUserId.get(item.employeeId);
           return {

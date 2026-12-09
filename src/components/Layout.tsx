@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ReactNode, useRef } from 'react';
 import {
   AlertTriangle,
   BadgeAlert,
@@ -16,6 +16,7 @@ import {
   ClipboardList,
   Clock,
   CreditCard,
+  Database,
   FileCheck2,
   FileSignature,
   FileSpreadsheet,
@@ -32,6 +33,7 @@ import {
   MapPin,
   Menu,
   Package,
+  Pin,
   Receipt,
   RefreshCw,
   RotateCcw,
@@ -41,6 +43,7 @@ import {
   Share2,
   ShieldCheck,
   SlidersHorizontal,
+  Smartphone,
   Table2,
   UserCheck,
   UserCog,
@@ -49,6 +52,9 @@ import {
   Users,
   Wallet,
   X,
+  Bell,
+  User,
+  Repeat,
 } from 'lucide-react';
 import { translations, type Lang } from '../i18n/translations';
 import type { Company, MenuEntry, MenuGroupDTO, Principal, Role, ThemeMode } from '../types/api';
@@ -169,6 +175,10 @@ function renderIcon(iconName: string | undefined, size = 15) {
       return <UserCog size={size} aria-hidden="true" />;
     case 'lock':
       return <Lock size={size} aria-hidden="true" />;
+    case 'database':
+      return <Database size={size} aria-hidden="true" />;
+    case 'smartphone':
+      return <Smartphone size={size} aria-hidden="true" />;
     default:
       return <FileCheck2 size={size} aria-hidden="true" />;
   }
@@ -215,34 +225,68 @@ export function Layout({
   directMode,
   onSwitchDirectRole,
   onOpenSecurity,
-  onOpenPhoto,
   onLogout,
   children,
 }: LayoutProps) {
   const t = translations[lang];
+  const isAr = lang === 'ar';
   const activeCompany = companies.find((c) => c.id === activeCompanyId);
   const appTitle = activeCompany?.appName || t.appName;
   const shouldHideSoon = Boolean(hideSoonBadges ?? activeCompany?.hideSoonBadges);
   const [searchQuery, setSearchQuery] = useState('');
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const sidebarStorageKey = `sa_sidebar_collapsed_${user.userId}`;
+  const [profileDropdownOpen, setProfileDropdownOpen] = useState(false);
+  const profileMenuRef = useRef<HTMLDivElement>(null);
+
+  const sidebarPinnedKey = `sa_sidebar_pinned_${user.userId}`;
+  const sidebarCollapsedKey = `sa_sidebar_collapsed_${user.userId}`;
+
+  const [sidebarPinned, setSidebarPinned] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(sidebarPinnedKey);
+      return saved !== null ? saved === 'true' : true;
+    } catch {
+      return true;
+    }
+  });
+
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
-      return localStorage.getItem(sidebarStorageKey) === 'true';
+      return localStorage.getItem(sidebarCollapsedKey) === 'true';
     } catch {
       return false;
     }
   });
 
-  function toggleSidebarCollapse() {
-    setSidebarCollapsed((prev) => {
+  function toggleSidebarPinned() {
+    setSidebarPinned((prev) => {
       const next = !prev;
       try {
-        localStorage.setItem(sidebarStorageKey, String(next));
+        localStorage.setItem(sidebarPinnedKey, String(next));
       } catch {}
       return next;
     });
   }
+
+  function toggleSidebarCollapse() {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(sidebarCollapsedKey, String(next));
+      } catch {}
+      return next;
+    });
+  }
+
+  useEffect(() => {
+    function handleClickOutside(e: MouseEvent) {
+      if (profileMenuRef.current && !profileMenuRef.current.contains(e.target as Node)) {
+        setProfileDropdownOpen(false);
+      }
+    }
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
 
   const groups = useMemo<MenuGroupDTO[]>(() => {
     if (menuGroups && menuGroups.length > 0) return menuGroups;
@@ -256,13 +300,10 @@ export function Layout({
       if (saved) {
         return JSON.parse(saved) as Record<string, boolean>;
       }
-    } catch {
-      // Ignore storage failures
-    }
+    } catch {}
     return { teams: true, attendance: true };
   });
 
-  // Automatically expand the group containing the active route
   useEffect(() => {
     const activeGroup = groups.find((g) => g.items.some((item) => item.path === activePath));
     if (activeGroup) {
@@ -271,9 +312,7 @@ export function Layout({
         const next = { ...prev, [activeGroup.groupId]: true };
         try {
           localStorage.setItem(storageKey, JSON.stringify(next));
-        } catch {
-          // Ignore storage failures
-        }
+        } catch {}
         return next;
       });
     }
@@ -284,9 +323,7 @@ export function Layout({
       const next = { ...prev, [groupId]: !prev[groupId] };
       try {
         localStorage.setItem(storageKey, JSON.stringify(next));
-      } catch {
-        // Ignore storage failures
-      }
+      } catch {}
       return next;
     });
   }
@@ -323,6 +360,9 @@ export function Layout({
 
   function handleSelectItem(path: string) {
     setDrawerOpen(false);
+    if (!sidebarPinned) {
+      setSidebarCollapsed(true);
+    }
     onNavigate(path);
   }
 
@@ -352,14 +392,33 @@ export function Layout({
               {activeCompany?.name && <span className={styles.brandSub}>{appTitle}</span>}
             </div>
           </div>
-          <button
-            type="button"
-            className={styles.mobileCloseBtn}
-            onClick={() => setDrawerOpen(false)}
-            aria-label={t.cancel}
-          >
-            <X size={16} aria-hidden="true" />
-          </button>
+          <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+            <button
+              type="button"
+              className={styles.pinBtn}
+              onClick={toggleSidebarPinned}
+              aria-label="Pin sidebar"
+              title={sidebarPinned ? 'Sidebar pinned' : 'Sidebar unpinned'}
+              style={{
+                background: sidebarPinned ? 'var(--color-primary-soft)' : 'transparent',
+                border: '1px solid var(--color-border)',
+                borderRadius: 4,
+                padding: 4,
+                cursor: 'pointer',
+                color: sidebarPinned ? 'var(--color-primary)' : 'var(--color-text-muted)',
+              }}
+            >
+              <Pin size={14} />
+            </button>
+            <button
+              type="button"
+              className={styles.mobileCloseBtn}
+              onClick={() => setDrawerOpen(false)}
+              aria-label={t.cancel}
+            >
+              <X size={16} aria-hidden="true" />
+            </button>
+          </div>
         </div>
 
         <div className={styles.searchWrap}>
@@ -434,53 +493,24 @@ export function Layout({
           )}
         </nav>
 
-        <div className={styles.sidebarFooter}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <EmployeeAvatar
-              name={user.fullName}
-              photoUrl={user.processedPhotoUrl}
-              photoStatus={user.photoStatus}
-              size="md"
-            />
-            <div className={styles.userMeta}>
-              <span className={styles.userName}>{user.fullName}</span>
-              <span className={styles.userSub}>
-                {user.role} · {user.email}
-              </span>
-            </div>
+        {directMode && onSwitchDirectRole && (
+          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', padding: '8px 0', borderTop: '1px solid var(--color-border)' }}>
+            {directRoles.map((r) => (
+              <Button
+                key={r.role}
+                variant={user.role === r.role ? 'primary' : 'secondary'}
+                size="sm"
+                onClick={() =>
+                  onSwitchDirectRole(
+                    r.role as 'SuperAdmin' | 'Manager' | 'ProjectAdmin' | 'ProjectManager' | 'Employee',
+                  )
+                }
+              >
+                {r.label}
+              </Button>
+            ))}
           </div>
-          {onOpenPhoto && (
-            <Button variant="secondary" size="sm" onClick={onOpenPhoto}>
-              {t.updatePhotoBtn}
-            </Button>
-          )}
-          {directMode && onSwitchDirectRole && (
-            <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-              {directRoles.map((r) => (
-                <Button
-                  key={r.role}
-                  variant={user.role === r.role ? 'primary' : 'secondary'}
-                  size="sm"
-                  onClick={() =>
-                    onSwitchDirectRole(
-                      r.role as 'SuperAdmin' | 'Manager' | 'ProjectAdmin' | 'ProjectManager' | 'Employee',
-                    )
-                  }
-                >
-                  {r.label}
-                </Button>
-              ))}
-            </div>
-          )}
-          {onOpenSecurity && !directMode && (
-            <Button variant="secondary" size="sm" onClick={onOpenSecurity}>
-              {t.sessionsAndSecurity}
-            </Button>
-          )}
-          <Button variant="secondary" size="sm" onClick={onLogout}>
-            {directMode ? 'Sign In / Activate' : t.signOut}
-          </Button>
-        </div>
+        )}
       </aside>
 
       <div className={styles.main}>
@@ -527,24 +557,144 @@ export function Layout({
                 ))}
               </select>
             )}
+
+            <button
+              type="button"
+              style={{ background: 'none', border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)', padding: 6, cursor: 'pointer', color: 'var(--color-text)' }}
+              title="Notifications"
+            >
+              <Bell size={16} />
+            </button>
+
             <ThemeSwitcher lang={lang} value={themeMode} onChange={onChangeTheme} />
             <Button variant="secondary" size="sm" onClick={onToggleLang}>
               {t.languageLabel}
             </Button>
-            <button
-              type="button"
-              onClick={onOpenPhoto}
-              aria-label={t.updatePhotoBtn}
-              title={t.updatePhotoBtn}
-              style={{ border: 'none', background: 'transparent', padding: 0, cursor: onOpenPhoto ? 'pointer' : 'default' }}
-            >
-              <EmployeeAvatar
-                name={user.fullName}
-                photoUrl={user.processedPhotoUrl}
-                photoStatus={user.photoStatus}
-                size="sm"
-              />
-            </button>
+
+            {/* Profile Menu Dropdown */}
+            <div className={styles.profileMenuContainer} ref={profileMenuRef} style={{ position: 'relative' }}>
+              <button
+                type="button"
+                onClick={() => setProfileDropdownOpen(!profileDropdownOpen)}
+                className={styles.profileTriggerBtn}
+                aria-label="Profile menu"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  background: 'var(--color-surface-subtle)',
+                  border: '1px solid var(--color-border)',
+                  borderRadius: 'var(--radius-md)',
+                  padding: '4px 10px 4px 4px',
+                  cursor: 'pointer',
+                }}
+              >
+                <EmployeeAvatar
+                  name={user.fullName}
+                  photoUrl={user.processedPhotoUrl}
+                  photoStatus={user.photoStatus}
+                  size="sm"
+                />
+                <span className={styles.profileTriggerName} style={{ fontSize: 13, fontWeight: 600, color: 'var(--color-text)' }}>
+                  {user.fullName}
+                </span>
+                <ChevronDown size={14} style={{ color: 'var(--color-text-muted)' }} />
+              </button>
+
+              {profileDropdownOpen && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    top: 'calc(100% + 6px)',
+                    right: 0,
+                    minWidth: 200,
+                    backgroundColor: 'var(--color-surface)',
+                    border: '1px solid var(--color-border)',
+                    borderRadius: 'var(--radius-md)',
+                    boxShadow: 'var(--color-shadow-panel)',
+                    zIndex: 100,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    padding: 4,
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProfileDropdownOpen(false);
+                      onNavigate('/my-space/profile');
+                    }}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      padding: '8px 12px',
+                      background: 'none',
+                      border: 'none',
+                      borderRadius: 4,
+                      textAlign: 'left',
+                      fontSize: 13,
+                      cursor: 'pointer',
+                      color: 'var(--color-text)',
+                    }}
+                  >
+                    <User size={15} />
+                    <span>{isAr ? 'ملفي الشخصي' : 'My profile'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProfileDropdownOpen(false);
+                      onLogout();
+                    }}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      padding: '8px 12px',
+                      background: 'none',
+                      border: 'none',
+                      borderRadius: 4,
+                      textAlign: 'left',
+                      fontSize: 13,
+                      cursor: 'pointer',
+                      color: 'var(--color-text)',
+                    }}
+                  >
+                    <Repeat size={15} />
+                    <span>{isAr ? 'تبديل الحساب' : 'Switch account'}</span>
+                  </button>
+
+                  <div style={{ height: 1, backgroundColor: 'var(--color-border)', margin: '4px 0' }} />
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProfileDropdownOpen(false);
+                      onLogout();
+                    }}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      padding: '8px 12px',
+                      background: 'none',
+                      border: 'none',
+                      borderRadius: 4,
+                      textAlign: 'left',
+                      fontSize: 13,
+                      cursor: 'pointer',
+                      color: 'var(--color-danger)',
+                      fontWeight: 600,
+                    }}
+                  >
+                    <LogOut size={15} />
+                    <span>{isAr ? 'تسجيل الخروج' : 'Sign out'}</span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </header>
 

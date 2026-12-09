@@ -223,6 +223,7 @@ export interface Company {
   featureFlags?: Record<string, boolean>;
   hideSoonBadges?: boolean;
   allowFutureBulkAttendance?: boolean;
+  allowEmulatorPunches?: boolean;
   earlyCheckoutReasonMode?: EarlyCheckoutReasonMode;
   appealMaxDaysBack?: number;
   appealTwoStageApproval?: boolean;
@@ -307,6 +308,7 @@ export function withCompanyLogoUrl(c: Company): Company {
     ...(c.allowFutureBulkAttendance !== undefined
       ? { allowFutureBulkAttendance: Boolean(c.allowFutureBulkAttendance) }
       : {}),
+    allowEmulatorPunches: c.allowEmulatorPunches !== undefined ? Boolean(c.allowEmulatorPunches) : Boolean(c.isDemo),
     earlyCheckoutReasonMode: c.earlyCheckoutReasonMode || 'never',
     appealMaxDaysBack:
       typeof c.appealMaxDaysBack === 'number' && Number.isFinite(c.appealMaxDaysBack) && c.appealMaxDaysBack >= 1
@@ -471,7 +473,7 @@ export interface WizardWorkSiteDraft {
 export interface WizardDraftPayload {
   currentStep: number;
   database: {
-    adapter: 'memory' | 'mongo' | 'mysql';
+    adapter: 'memory' | 'mongo' | 'mysql' | 'postgres';
     mongoUri?: string;
     mongoDb: string;
     hasUri?: boolean;
@@ -622,8 +624,9 @@ export interface AttendanceRecord {
   checkedZoneSnapshot?: CheckedZoneSnapshot | null;
   remoteNote: string;
   workedMinutes: number;
-  source?: 'web' | 'mobile' | 'manual' | 'biometric' | 'kiosk' | 'qr' | 'Appeal';
+  source?: 'web' | 'mobile' | 'manual' | 'biometric' | 'kiosk' | 'qr' | 'Appeal' | 'emulator';
   sourceLabel?: string;
+  isEmulator?: boolean;
   workDateLocal?: string;
   bulkStatus?: 'Full Day' | 'Off Day' | 'Absent';
   bulkBatchId?: string;
@@ -747,7 +750,7 @@ export interface AuditPage {
 }
 
 export interface DataStore {
-  readonly adapterName: 'memory' | 'mongo' | 'mysql';
+  readonly adapterName: 'memory' | 'mongo' | 'mysql' | 'postgres';
   readonly databaseName: string;
   ping(): Promise<boolean>;
   close(): Promise<void>;
@@ -1013,6 +1016,7 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
     permissions: [
       { code: 'companies:read', description: 'View company configuration and access roles' },
       { code: 'companies:settings', description: 'Update company timezone, weekend, retention, and modules' },
+      { code: 'mobile_emulator:use', description: 'Use mobile emulator' },
     ],
     menuEntries: [
       {
@@ -1079,6 +1083,22 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
         featureFlag: 'documentVault',
         status: 'built',
         order: 94.5,
+      },
+      {
+        id: 'settings-mobile-emulator',
+        groupId: 'settings',
+        groupLabelEn: 'Settings',
+        groupLabelAr: 'الإعدادات',
+        groupIcon: 'settings',
+        groupOrder: 90,
+        labelEn: 'Mobile Emulator',
+        labelAr: 'محاكي الجوال',
+        icon: 'smartphone',
+        path: '/settings/mobile-emulator',
+        permission: 'mobile_emulator:use',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin'],
+        status: 'built',
+        order: 97,
       },
     ],
   },
@@ -2218,6 +2238,22 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
         status: 'built',
         order: 95,
       },
+      {
+        id: 'settings-data-connections',
+        groupId: 'settings',
+        groupLabelEn: 'Settings',
+        groupLabelAr: 'الإعدادات',
+        groupIcon: 'settings',
+        groupOrder: 90,
+        labelEn: 'Data Connections',
+        labelAr: 'اتصالات البيانات',
+        icon: 'database',
+        path: '/settings/data-connections',
+        permission: 'system:updates',
+        defaultRoles: ['SuperAdmin'],
+        status: 'built',
+        order: 96,
+      },
     ],
   },
 ];
@@ -2311,8 +2347,8 @@ export function rolePermissions(role: Role): string[] {
         'hello:write',
       ];
     case 'HR':
-      // Note: HR excludes companies:settings mutation (enforced by company_profile_logo tests) and system:updates
-      return allCodes.filter((c) => c !== 'companies:settings' && c !== 'system:updates');
+      // Note: HR excludes companies:settings mutation, system:updates, and mobile_emulator:use by default
+      return allCodes.filter((c) => c !== 'companies:settings' && c !== 'system:updates' && c !== 'mobile_emulator:use');
     case 'Manager':
       return [
         'companies:read',
