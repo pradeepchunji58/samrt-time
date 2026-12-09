@@ -1,0 +1,150 @@
+S/N	Company	Employee ID	Employee Name	Position	Role	"Manpower
+(Direct / Indirect)"
+						
+1	TDC	548822	Abdelaziz Abdellatif Mohammed Shahin	Project Manager	PROJECT MANAGER	INDIRECT
+2	TDC	600241	Ahmed Mohammed  Reyad Gira	Construction Manager	CONSTRUCTION MANAGER	INDIRECT
+3	TDC	600452	Javed Akhtar	QA QC Manager	QA/QC	INDIRECT
+4	TDC	541888	MOHAMED REDA MOHAMEDOMAR	CIVIL ENGINEER	ENGINEER	INDIRECT
+5	TDC	555850	Ibrahim Mohammed Taha Gad	QS	QS	INDIRECT
+6	TDC	600222	Ahmed Mhmoud Abdelaziz Elsayed	Project Coordinator	PROJECT COORDINATOR	INDIRECT
+7	TDC	600221	Mahmoud Abdallah Elsaid Eltantawy	QA / QC Civil Engineer	QA/QC	INDIRECT
+8	TDC	600242	Ahmed Medhat Abdelhamid Ahmed 	Mechanical Engineer 	ENGINEER	INDIRECT
+9	TDC	600258	Al Ghurayri,Rayan Khalid  	Electrcial Engineer 	ENGINEER	INDIRECT
+10	TDC	600260	Omar Nazi Wani	Field Electrical Engineer 	ENGINEER	INDIRECT
+11	TDC	600262	Abutaki, Mohammed Reda	Mechanical Engineer 	ENGINEER	INDIRECT
+12	TDC	552534	Ibrahim Abu Ela Mohamed Ali	 Electrical Engineer 	ENGINEER	INDIRECT
+13	TDC	537223	SAMRAJ MARIADHASAN	Project Admin	ADMIN	INDIRECT
+14	TDC	541924	Mohammad Waliullah	Time Keeper	ADMIN	INDIRECT
+15	TDC	543770	MOAMEN SAYED ABBAS KAMEL ELDEEB	SURVEYOR	SURVEYOR	DIRECT
+16	TDC	542186	Hassan Mohamed Hassan Abdalla Hassn	Surveyor	SURVEYOR	DIRECT
+17	TDC	306182	MOHAMMAD SOHAIL AMIL	SAFETY ENGINEER	ENGINEER	INDIRECT
+18	TDC	600234	M d Shahin Hossain Babo	Safety Officer	SAFETY	INDIRECT
+19	TDC	600433	Ahmed Moamen Abdekwekeel 	Safety Engineer 	SAFETY	INDIRECT
+20	TDC	542000	Saleh Ibrhaim ahmed Mohmmed	Foreman	FOREMAN	DIRECT
+21	TDC	538245	Mohammad Masur Rana	General Helper	HELPER	DIRECT
+22	TDC	546823	Manik Mondol Md Aziz Mondol 	Surveyor Helper	SURVEYOR	DIRECT
+23	TDC	538236	Md Arif Hossain	Office Cleaner	SUPPORT SERVICE	DIRECT
+24	TDC	538649	TAHER MOHAMED 	CIVIL SUPERVISOR	SUPERVISOR	DIRECT
+25	TDC	306786	MOHAMED RAFIQ ABDUL RAHIM	STORE KEEPER	STORE	INDIRECT
+26	TDC	540040	MOHAMMAD FARHAN BABER ALI	ELECTRICAN	ELECTRICAL	DIRECT
+27	TDC	541295	RIJWAN KHAN	Store Helper	STORE	DIRECT
+28	TDC	275791	SUNIL YADAV	Bobcut Opreator 	EQUIPMENT OPERATOR	DIRECT
+29	TDC	541979	Mahmoud Gouda Shehata Issa Ali	Foreman	FOREMAN	DIRECT
+30	TDC	273961	MOHAMMAD MERAJ HUSSAIN	Civil Foreman	FOREMAN	DIRECT
+31	TDC	556463	MALIK M FAHEEM AKHTAR M	TILE MASON / INTERLOCK	CIVIL	DIRECT
+32	TDC	540824	Arsahd Sheru	Security Guard	ADMIN	DIRECT
+33	TDC	541262	Gaafar Ahmed abouzeid 	Mason	CIVIL	DIRECT
+34	TDC	600274	Alkhaldi Mohammed Saad	Government relations officer	ADMIN	INDIRECT
+35	TDC	305817	Kadir Parvej 	Welder	MECHANICAL	DIRECT
+36	TDC	553779	Ben Anyona Isaboke	Pick Up Driver	TRANSPORT	INDIRECT
+37	TDC	600287	Mohamed Hesham Abdelhak Self	Nurse	SAFETY	INDIRECT
+38	TDC	547409	MD Masud Rana Khan	Office Cleaner	SUPPORT SERVICE	DIRECT
+39	TDC	306056	Faisal Nademem Abdul Shakoor	Buyer	PROCUREMENT	INDIRECT
+40	TDC	556452	SONATAN NASKAR 	Carpenter 	CIVIL	DIRECT
+41	TDC	556320	 Mithun Roy	Carpenter 	CIVIL	DIRECT
+42	TDC	537195	Mostafa Mohammed Ali yousef	Metropol foreman	MOTOR POOL	DIRECT
+43	TDC	540193	Mohammad Taqseer	Auto Deisel / Petrol Mechanics	MOTOR POOL	DIRECT
+44	TDC	542411	MD Akhtar Yasir	G. Electrical Techanican	ELECTRICAL	DIRECT
+45	TDC	541249	Mohammad Sikandar Iqbal	Procurement Specialist	PROCUREMENT	INDIRECT
+46	TDC	274425	MUHAMMAD KHALIL ALI	ELECTRICIAN	ELECTRICAL	DIRECT
+47	TDC	541984	Ahmed Fawzy Gharib Eleisy	Mechnical Supervisor 	SUPERVISOR	DIRECT
+48	TDC	600334	Muhammad Hashim Khan	Pick Up Driver	TRANSPORT	INDIRECT
+49	TDC	547151	Ruhul Amin	Shuttering Carpenter	CIVIL	DIRECT
+50	TDC	258379	Mujaffar Hussain Abrahim 	Steel Fixer	CIVIL	DIRECT
+51	TDC	600335	Mohamed Tahir	Pick Up Driver	DRIVER	INDIRECT
+52	TDC	556318	BHAGU RAM	Dyna Driver	TRANSPORT	DIRECT
+53	TDC	541876	Santhosh Kumar	ELECTRICAL FOREMAN	FOREMAN	DIRECT
+54	TDC	555931	Alaa Abdelfattah Elsayed Mohamed  Shanab	Paver Asphalt Driver	EQUIPMENT OPERATOR	DIRECT
+55	TDC	539182	Mohammad Nesar Ansari	Pick Up Driver	TRANSPORT	INDIRECT
+56	TDC	563260	Mohamed Hamda Daifalla Galal 	Pump Operator	EQUIPMENT OPERATOR	DIRECT
+57	TDC	600398	Ibrahim Abuzaid Shaaban	Civil Supervisor	SUPERVISOR	DIRECT
+58	TDC	600399	Ashaf Mahmoud Metwalli Mohamed Elhawagri	Steel Fixer Supervisor	SUPERVISOR	DIRECT
+59	TDC	600402	Abdalla Ahmed Mohamed Elsayed	Steel Fixer	CIVIL	DIRECT
+60	TDC	600403	Hesahm Abouelfadl Abouarab fayyad	Steel Foreman	FOREMAN	DIRECT
+61	TDC	600409	Elsayed Mohamed Elhosseny 	Mixer Driver 	EQUIPMENT OPERATOR	DIRECT
+62	TDC	547883	Rashad Shakra Mohamed Mohamed 	Mason	CIVIL	DIRECT
+63	TDC	600432	Wael Adel Ahmed Elmowafi	Carpenter	CIVIL	DIRECT
+64	TDC	600434	Ahmed Adel Ahmed 	Carpenter	CIVIL	DIRECT
+65	TDC	544979	Mohammad Sujan Daly	Store Helper	STORE	DIRECT
+66	TDC	600457	YOUSUF NASHEEF QUADIR	QC ENGINNER	QA/QC	INDIRECT
+67	TDC	538248	MD Amdadul Haque	Surveyor Helper	SURVEYOR	DIRECT
+68	TDC	313484	Lal Bahadur Pandit	Electrician	ELECTRICAL	DIRECT
+69	TDC	556387	Insan Ali Mollick	Electrician	ELECTRICAL	DIRECT
+70	TDC	600466	Khalil Ematwalli Khalil	Loader Opertor	EQUIPMENT OPERATOR	DIRECT
+71	TDC	543195	Kanhaiya Lal Chauhan	Civil Helper	CIVIL	DIRECT
+72	TDC	546829	Mohammad Uzzal ,Md Jaher 	Plumber 	MECHANICAL	DIRECT
+73	TDC	600479	Mohamed Adnan Al Subaie	Qc Mechanical 	QA/QC	DIRECT
+74	TDC	600481	Aldasari Majed Abdoulah	Electrical Technician	ELECTRICAL	DIRECT
+75	TDC	600179	Ahmed Mohamed Abdulaziz Wattar	Planning Engineer	ENGINEER	INDIRECT
+76	TDC	541874	Umesh Kumar	Security Guard	SECURITY	INDIRECT
+77	TDC	600485	Al Muaini Hassan Ali	Electrical Technician	ELECTRICAL	DIRECT
+78	TDC	600484	Ridha Saleh Al Ghareeb	Architectural Technician	CIVIL	DIRECT
+79	TDC	541855	MD Aslam Ansari	PLUMBER	MECHANICAL	DIRECT
+80	TDC	541854	Ashraf Salah Shawki Mesilhi	Logistic Supervisor	SUPERVISOR	DIRECT
+81	TDC	305323	Amjad  Iqbal Ghulamyasin	Drum Roller 	EQUIPMENT OPERATOR	DIRECT
+82	TDC	307233	JITENDAR	Cleaner	SUPPORT SERVICE	DIRECT
+83	TDC	600582	Mohammed Saud Bin Alsubaie	Mechnical Technician 	MECHANICAL	DIRECT
+84	TDC	600581	Abdul Aziz badah Alazmi	Security	SECURITY	INDIRECT
+85	TDC	600342	Karim Mohamed Mohamoud Ahmed	Grader Operator	EQUIPMENT OPERATOR	DIRECT
+86	TDC	600006	SHARUKH KHAN	Pick Up Driver	DRIVER	INDIRECT
+87	TDC	600497	Abdelnaiem Moustafa	Pump Operator	EQUIPMENT OPERATOR	DIRECT
+88	TDC	541354	Chandra Prasad Chouhan 	Block Mason	CIVIL	DIRECT
+89	TDC	544924	Md Jewel Mia Md Sadek Mia	Tile Mason	CIVIL	DIRECT
+90	TDC	538231	MD Sakil Ali	General Helper	CIVIL	DIRECT
+91	TDC	541313	Shyam Babu Sah 	Surveyor Helper	CIVIL	DIRECT
+92	TDC	541388	Lakhinder Kumar Ray	Surveyor Helper	CIVIL	DIRECT
+93	Saudi Reliance	31804	Sonu Tamang	Carpenter	CIVIL	DIRECT
+94	Saudi Reliance	32589	Vellery vishnu	Drafst Man	TECHNICAL DRAFTSMAN	INDIRECT
+95	Saudi Reliance	32571	Mahmoud Mouhamed Gaber Ahmed Zain	Documents Controller	TECHNICAL DC	INDIRECT
+96	Saudi Reliance	31990	 Srikanth Kanoor	Coaster Driver	TRANSPORT	INDIRECT
+97	Saudi Reliance	31587	Irfan -Ali Rehman	Scaffolder	CIVIL	DIRECT
+98	Saudi Reliance	32733	Wael Eid Habib Mohamed 	Electrical Foreman 	FOREMAN	DIRECT
+99	Saudi Reliance	32762	Ahmed Al-Sayed Attia Hassan 	Site Electrical Engineer 	ENGINEER	INDIRECT
+100	Saudi Reliance	32777	Mohamed Shehata Abdel Azim Shehata 	Civil Foreman	FOREMAN	DIRECT
+101	Saudi Reliance	32735	Adnan Rasheed 	Bus Driver 	TRANSPORT	INDIRECT
+102	Saudi Reliance	32719	Mohammed Slah Younes Mohamed 	Gareder Opreator 	EQUIPMENT OPERATOR	DIRECT
+103	Saudi Reliance	33402	Mahmoud Aboukar Ahmed 	Gareder Opreator 	EQUIPMENT OPERATOR	DIRECT
+104	Saudi Reliance	32892	Pardeep Kumar Sankaran	It Network Engineer	IT SUPPORT	INDIRECT
+105	Saudi Reliance	32936	Nazakat Hussain 	Scaffolder	CIVIL	DIRECT
+106	Saudi Reliance	32778	Mohamed Elsayed Zaki Amer Ahmed 	Safety Officer	SAFETY	INDIRECT
+107	Saudi Reliance	31611	Mehboob Ahmad	Ambulance Driver	TRANSPORT	INDIRECT
+108	Saudi Reliance	33025	Gilbert Garcia Baron	QHSE MANAGER	SAFETY	INDIRECT
+109	Saudi Reliance	33036	Abid Ansari	Pipe Fitter	MECHANICAL	DIRECT
+110	Saudi Reliance	31642	Amjad Khan	Office Boy	ADMIN	INDIRECT
+111	Saudi Reliance	33032	Kanagraj	Store Keeper	STORE	INDIRECT
+112	Saudi Reliance	33066	Md Sarfaraz Alam	Rigger	MECHANICAL	DIRECT
+113	Saudi Reliance	32688	Ramdan Ashraf Abdel Fattah	Mason	CIVIL	DIRECT
+114	Saudi Reliance	32671	Moh'd Ejaz Ahmed	Pipe Fitter 	MECHANICAL	DIRECT
+115	Saudi Reliance	31750	Vijay Kumar	Electrician	ELECTRICAL	DIRECT
+116	Saudi Reliance	31714	Muhammad Ismail	Surveyor Helper	SURVEYOR	DIRECT
+117	Saudi Reliance	33266	Anis Nanhu	Labor	HELPER	DIRECT
+118	Saudi Reliance	33380	Muhammad Akbar Miraz Gul	Security Guard	SECURITY	INDIRECT
+119	Talent House	E-022-196	Abdalla Abedlwahab mohamed Raslan	JCB Opreator	EQUIPMENT OPERATOR	DIRECT
+120	Talent House	E-022-178	Ajmal Sher Bahadar 	Mason/Block/Plaster	CIVIL	DIRECT
+121	Talent House	E-022-10	Javed Ansari	Pipe Fitter	MECHANICAL	DIRECT
+122	Talent House	E-022-304	Mustafa Ibrahim	Mason	CIVIL	DIRECT
+123	Task Force	TFS-WK-7092	Ahmad Ullah	Security Guard	SECURITY	INDIRECT
+124	Fahad Company	E-022-926	Jayamoorthy	Rigger	MECHANICAL	DIRECT
+125	Fahad Company	E-022-953	Jaya Vel Krishanan	Asphalt Workers	ASPHALTING	DIRECT
+126	Fahad Company	E-022-951	Pharhan Ahmad	Ducoment Controller	TECHNICAL DC	INDIRECT
+127	Fahad Company	E-022-971	Mohammad Sameer	Electrical Helper	ELECTRICAL	DIRECT
+128	Fahad Company	E-022-978	Rasul Deen	Mason Helper 	CIVIL	DIRECT
+129	Fahad Company	E-022-909	Mohamed Hamza Fahmi ElBoghdadi	Surveyor	SURVEYOR	DIRECT
+130	Rental 	2626078592	Mohamed Eladl Mohamed	Carpenter	CIVIL	DIRECT
+131	Rental 	2630333892	Ahmed Salah Ibrahim	Steel Fixer	CIVIL	DIRECT
+132	Rental 	"	2628525533"	Sumon Habirbur Rahman	Driver	TRANSPORT	INDIRECT
+133	Rental 	2619428762	Enayet Matubbar	Laminators/ sleeve insulation	HVAC	DIRECT
+134	Rental 	2511007599	Mohamed Fathi Metwally	Carpenter	CIVIL	DIRECT
+135	Rental 	2468032897	Mohamed Mahmoud Hamed 	Carpenter	CIVIL	DIRECT
+136	Rental 	2511006955	Ahmed Elsyed Ahmed 	Carpenter	CIVIL	DIRECT
+137	Rental 	2532683113	Md Shahid Raja	Material Engineer	CIVIL	DIRECT
+138	Paroul	2601793462	Badsha Sheikh	Labor	HELPER	DIRECT
+139	Paroul	2701793272	Md Zahurul Islam	Labor	#N/A	DIRECT
+140	Paroul	2600951335	Md Bakhther Sheikh	Labor	HELPER	DIRECT
+141	Paroul	2600546762	Md Abdul Rahim	Labor	HELPER	DIRECT
+142	Paroul	2608208001	MD ABDUL ALIM	Labor	HELPER	DIRECT
+143	Paroul	2628643245	MD HANIF MIAH	Labor	HELPER	DIRECT
+144	Elite	2616597916	Junaed Ahmed	Mason	CIVIL	DIRECT
+145	Elite	2610346153	Sajib Dhali	Labor	HELPER	DIRECT
+146	Elite	2611269404	Md shamim Ahmed 	Labor	HELPER	DIRECT
+147	Elite	2615813835	Md Samsunnur		HELPER	DIRECT

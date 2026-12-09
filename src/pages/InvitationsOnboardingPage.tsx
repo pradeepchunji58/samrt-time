@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
 import { api } from '../api/client';
+import { DocumentSplitPreviewPane, type PreviewableDocumentItem } from '../components/DocumentSplitPreviewPane';
 import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
 import { SelectField, TextField } from '../components/ui/Input';
@@ -14,6 +15,7 @@ import type {
   ImportRowResult,
   InvitationDTO,
   NationalIdType,
+  OnboardingDashboardDTO,
   OnboardingSubmissionDTO,
   Principal,
   ShiftDefinitionDTO,
@@ -33,6 +35,24 @@ interface Props {
   onRefreshWorkspace: () => void;
 }
 
+type QueueBucket = 'ready' | 'incomplete' | 'all';
+
+const MISSING_LABELS: Record<string, { en: string; ar: string }> = {
+  fullNameEn: { en: 'Full Name (EN)', ar: 'الاسم بالإنجليزية' },
+  department: { en: 'Department', ar: 'القسم' },
+  emergencyContactName: { en: 'Emergency Contact Name', ar: 'اسم جهة الطوارئ' },
+  emergencyContactPhone: { en: 'Emergency Phone', ar: 'هاتف الطوارئ' },
+  consentAccepted: { en: 'Signed Consent', ar: 'إقرار الموافقة' },
+  photoFileId: { en: 'Portrait Photo', ar: 'الصورة الشخصية' },
+  idDocumentFileId: { en: 'ID Document', ar: 'وثيقة الهوية' },
+};
+
+function formatMissingItem(key: string, lang: Lang): string {
+  const entry = MISSING_LABELS[key];
+  if (!entry) return key;
+  return lang === 'ar' ? entry.ar : entry.en;
+}
+
 export function InvitationsOnboardingPage({
   lang,
   user,
@@ -45,9 +65,16 @@ export function InvitationsOnboardingPage({
   onRefreshWorkspace,
 }: Props) {
   const t = translations[lang];
-  const [tab, setTab] = useState<'allowlist' | 'import' | 'reviews'>(
-    initialTab || (mode === 'candidates' ? 'reviews' : 'allowlist'),
+  const isAr = lang === 'ar';
+
+  const [tab, setTab] = useState<'overview' | 'allowlist' | 'import' | 'reviews'>(
+    mode === 'dashboard'
+      ? 'overview'
+      : initialTab || (mode === 'candidates' ? 'reviews' : 'allowlist'),
   );
+  const [queueBucket, setQueueBucket] = useState<QueueBucket>('all');
+  const [dashSiteFilter, setDashSiteFilter] = useState('');
+  const [dashboard, setDashboard] = useState<OnboardingDashboardDTO | null>(null);
   const [invitations, setInvitations] = useState<InvitationDTO[]>([]);
   const [reviews, setReviews] = useState<Array<{ submission: OnboardingSubmissionDTO; invitation: InvitationDTO | null }>>([]);
   const [shifts, setShifts] = useState<ShiftDefinitionDTO[]>([]);
@@ -86,11 +113,12 @@ export function InvitationsOnboardingPage({
     results: ImportRowResult[];
   } | null>(null);
 
-  // Admin review modal
+  // Admin review modal & split document preview
   const [activeReview, setActiveReview] = useState<{
     submission: OnboardingSubmissionDTO;
     invitation: InvitationDTO | null;
   } | null>(null);
+  const [previewDoc, setPreviewDoc] = useState<PreviewableDocumentItem | null>(null);
   const [reviewComment, setReviewComment] = useState('');
   const [reviewSiteId, setReviewSiteId] = useState('');
   const [reviewShiftId, setReviewShiftId] = useState('');
@@ -103,34 +131,94 @@ export function InvitationsOnboardingPage({
   const canWrite = user.permissions.includes('*') || user.permissions.includes('invitations:write');
 
   useEffect(() => {
-    if (initialTab) setTab(initialTab);
-  }, [initialTab]);
+    if (mode === 'dashboard') {
+      setTab('overview');
+    } else if (initialTab) {
+      setTab(initialTab);
+    }
+  }, [initialTab, mode]);
 
   const loadAll = useCallback(async () => {
     if (!canReadInvitations) return;
     setLoading(true);
     setError(null);
     try {
-      const [invRes, revRes, shRes, znRes] = await Promise.all([
+      const [dashRes, invRes, revRes, shRes, znRes] = await Promise.all([
+        api.onboardingDashboard(dashSiteFilter || undefined),
         api.invitations(),
         api.onboardingReviews(),
         api.schedulingShifts().catch(() => ({ items: [] })),
         api.geofenceZones().catch(() => ({ zones: [] })),
       ]);
+      setDashboard(dashRes);
       setInvitations(invRes.items);
       setReviews(revRes.items);
       setShifts(shRes.items);
       setZones(znRes.zones);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load invitations and onboarding queue');
+      setError(err instanceof Error ? err.message : 'Failed to load onboarding data');
     } finally {
       setLoading(false);
     }
-  }, [canReadInvitations]);
+  }, [canReadInvitations, dashSiteFilter]);
 
   useEffect(() => {
     if (canReadInvitations) void loadAll();
   }, [canReadInvitations, loadAll]);
+
+  const combinedQueue = useMemo(() => {
+    const revByInv = new Map(reviews.map((r) => [r.submission.invitationId, r]));
+    const siteLookup = new Map(workSites.map((s) => [s.id, s.name]));
+    return invitations
+      .map((inv) => {
+        const rev = revByInv.get(inv.id);
+        const submission = rev?.submission ?? null;
+        const pct = submission?.completenessPercent ?? inv.completenessPercent ?? 0;
+        const missing = submission?.missingItems ?? inv.missingItems ?? [];
+        const isReady =
+          submission?.status === 'Submitted' ||
+          (pct === 100 && inv.status !== 'Approved' && inv.status !== 'Rejected' && inv.status !== 'Revoked' && inv.status !== 'Expired');
+        const isIncomplete =
+          inv.status !== 'Approved' &&
+          inv.status !== 'Rejected' &&
+          inv.status !== 'Revoked' &&
+          inv.status !== 'Expired' &&
+          !isReady;
+        const siteId = submission?.workSiteId || inv.workSiteId || '';
+        return {
+          invitation: inv,
+          submission,
+          completenessPercent: pct,
+          missingItems: missing,
+          isReady,
+          isIncomplete,
+          siteName: siteLookup.get(siteId) || 'Unassigned',
+        };
+      })
+      .filter((item) => {
+        if (queueBucket === 'ready') return item.isReady;
+        if (queueBucket === 'incomplete') return item.isIncomplete;
+        return true;
+      });
+  }, [invitations, reviews, workSites, queueBucket]);
+
+  const queueCounts = useMemo(() => {
+    const revByInv = new Map(reviews.map((r) => [r.submission.invitationId, r]));
+    let ready = 0;
+    let incomplete = 0;
+    for (const inv of invitations) {
+      const sub = revByInv.get(inv.id)?.submission;
+      const pct = sub?.completenessPercent ?? inv.completenessPercent ?? 0;
+      const isClosed = inv.status === 'Approved' || inv.status === 'Rejected' || inv.status === 'Revoked' || inv.status === 'Expired';
+      if (isClosed) continue;
+      if (sub?.status === 'Submitted' || pct === 100) {
+        ready += 1;
+      } else {
+        incomplete += 1;
+      }
+    }
+    return { ready, incomplete, total: invitations.length };
+  }, [invitations, reviews]);
 
   async function handleCreateInvite(e: FormEvent) {
     e.preventDefault();
@@ -153,7 +241,7 @@ export function InvitationsOnboardingPage({
       setMobile('');
       setNationalId('');
       setFullName('');
-      setNotice('Person added to invitation allowlist with masked & hashed keys.');
+      setNotice(isAr ? 'تمت إضافة المرشح إلى قائمة الدعوات.' : 'Candidate added to invitation allowlist.');
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create invitation');
@@ -220,6 +308,7 @@ export function InvitationsOnboardingPage({
         onRefreshWorkspace();
       } else {
         setActiveReview(null);
+        setPreviewDoc(null);
       }
       setReviewComment('');
       await loadAll();
@@ -228,13 +317,41 @@ export function InvitationsOnboardingPage({
     }
   }
 
+  function openCandidateReview(sub: OnboardingSubmissionDTO, inv: InvitationDTO | null) {
+    setApprovedCreds(null);
+    setActiveReview({ submission: sub, invitation: inv });
+    setReviewSiteId(sub.workSiteId || inv?.workSiteId || workSites[0]?.id || '');
+    setReviewShiftId(shifts[0]?.id || '');
+    setReviewZoneId(zones[0]?.id || '');
+    setReviewManagerId(inv?.managerId || '');
+    if (sub.idDocumentFileId) {
+      setPreviewDoc({
+        id: sub.idDocumentFileId,
+        title: `${sub.fullNameEn || inv?.email || 'Candidate'} — ID Document`,
+        docType: 'National ID / Iqama / Passport',
+        mimeType: 'application/pdf',
+        url: `/api/v1/onboarding/files/${encodeURIComponent(sub.idDocumentFileId)}`,
+      });
+    } else if (sub.photoFileId) {
+      setPreviewDoc({
+        id: sub.photoFileId,
+        title: `${sub.fullNameEn || inv?.email || 'Candidate'} — Portrait Photo`,
+        docType: 'Portrait Photo',
+        mimeType: 'image/jpeg',
+        url: `/api/v1/onboarding/files/${encodeURIComponent(sub.photoFileId)}`,
+      });
+    } else {
+      setPreviewDoc(null);
+    }
+  }
+
   const invColumns: Column<InvitationDTO>[] = [
     {
       key: 'person',
-      header: 'Allowlisted Person',
+      header: isAr ? 'المرشح' : 'Candidate',
       render: (r) => (
         <div>
-          <div>{r.fullName || r.email}</div>
+          <div style={{ fontWeight: 600 }}>{r.fullName || r.email}</div>
           <div className={pagesStyles.moduleMeta}>
             {r.email}
             {r.department ? ` · ${r.department}` : ''}
@@ -244,7 +361,7 @@ export function InvitationsOnboardingPage({
     },
     {
       key: 'nid',
-      header: 'National ID / Iqama',
+      header: isAr ? 'الهوية / الإقامة' : 'National ID / Iqama',
       render: (r) => (
         <span className={pagesStyles.monoCell}>
           {r.nationalIdType} · {r.nationalIdMasked}
@@ -252,9 +369,30 @@ export function InvitationsOnboardingPage({
       ),
     },
     {
-      key: 'mobile',
-      header: 'Mobile',
-      render: (r) => <span className={pagesStyles.monoCell}>{r.mobileMasked}</span>,
+      key: 'completeness',
+      header: isAr ? 'الاكتمال' : 'Completeness',
+      render: (r) => {
+        const pct = r.completenessPercent ?? 0;
+        return (
+          <div style={{ minWidth: 110 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, marginBottom: 4 }}>
+              <span className={pagesStyles.monoCell}>{pct}%</span>
+              {r.missingItems && r.missingItems.length > 0 && (
+                <span className={pagesStyles.moduleMeta}>{r.missingItems.length} missing</span>
+              )}
+            </div>
+            <div style={{ height: 6, borderRadius: 3, background: 'var(--color-surface-subtle)', overflow: 'hidden' }}>
+              <div
+                style={{
+                  width: `${pct}%`,
+                  height: '100%',
+                  background: pct === 100 ? 'var(--color-success)' : 'var(--color-primary)',
+                }}
+              />
+            </div>
+          </div>
+        );
+      },
     },
     {
       key: 'status',
@@ -276,7 +414,7 @@ export function InvitationsOnboardingPage({
     },
     {
       key: 'exp',
-      header: 'Expires',
+      header: isAr ? 'تنتهي' : 'Expires',
       numeric: true,
       render: (r) => <span className={pagesStyles.monoCell}>{r.expiresAtUtc.slice(0, 10)}</span>,
     },
@@ -323,7 +461,7 @@ export function InvitationsOnboardingPage({
           <div className={pagesStyles.moduleRow}>
             <div>
               <div className={pagesStyles.moduleName}>
-                {lang === 'ar' ? 'الصورة الشخصية القياسية (600×750)' : 'Standard Profile Portrait (600×750)'}
+                {isAr ? 'الصورة الشخصية القياسية (600×750)' : 'Standard Profile Portrait (600×750)'}
               </div>
               <div className={pagesStyles.moduleMeta}>
                 {user.photoConsentLine || 'Profile photos are used only for identification in workspace tiles and reports.'}
@@ -351,7 +489,7 @@ export function InvitationsOnboardingPage({
           <div className={pagesStyles.moduleRow}>
             <div>
               <div className={pagesStyles.moduleName}>
-                {lang === 'ar' ? 'أمان الحساب وكلمة المرور' : 'Account Password & Device Sessions'}
+                {isAr ? 'أمان الحساب وكلمة المرور' : 'Account Password & Device Sessions'}
               </div>
               <div className={pagesStyles.moduleMeta}>
                 {user.mustChangePassword
@@ -375,7 +513,7 @@ export function InvitationsOnboardingPage({
           <div className={pagesStyles.moduleRow}>
             <div>
               <div className={pagesStyles.moduleName}>
-                {lang === 'ar' ? 'مواقع العمل المعينة' : 'Assigned Work Sites'}
+                {isAr ? 'مواقع العمل المعينة' : 'Assigned Work Sites'}
               </div>
               <div className={pagesStyles.moduleMeta}>
                 {workSites.map((w) => w.name).join(' · ') || 'No assigned sites'}
@@ -388,34 +526,70 @@ export function InvitationsOnboardingPage({
     );
   }
 
+  const kpis = dashboard?.kpis ?? { invited: 0, inProgress: 0, readyForReview: 0, approved: 0, rejectedOrExpired: 0, total: 0 };
+  const inc = dashboard?.incompleteBreakdown ?? { missingDoc: 0, missingPhoto: 0, missingFields: 0 };
+
+  const statusChartSegments = [
+    { key: 'invited', label: isAr ? 'مدعوون' : 'Invited', count: kpis.invited, color: 'var(--color-chart-1)' },
+    { key: 'inProgress', label: isAr ? 'قيد الإكمال' : 'In Progress (<100%)', count: kpis.inProgress, color: 'var(--color-chart-3)' },
+    { key: 'ready', label: isAr ? 'جاهز للمراجعة' : 'Ready for Review', count: kpis.readyForReview, color: 'var(--color-chart-5)' },
+    { key: 'approved', label: isAr ? 'معتمد' : 'Approved', count: kpis.approved, color: 'var(--color-chart-2)' },
+    { key: 'rejected', label: isAr ? 'مرفوض / منتهي' : 'Rejected / Expired', count: kpis.rejectedOrExpired, color: 'var(--color-danger)' },
+  ];
+  const maxStatusCount = Math.max(1, ...statusChartSegments.map((s) => s.count));
+  const incompleteMax = Math.max(1, inc.missingDoc, inc.missingPhoto, inc.missingFields);
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <Card
         title={
-          mode === 'candidates'
-            ? lang === 'ar'
-              ? 'المرشحون وقائمة الدعوات'
-              : 'Onboarding Candidates & Allowlist'
-            : mode === 'tasks'
-              ? lang === 'ar'
-                ? 'مهام التهيئة والاعتماد'
-                : 'Onboarding Tasks & Verification Queue'
-              : t.invitationsTitle
+          mode === 'dashboard'
+            ? isAr
+              ? 'لوحة تحكم التوظيف والتهيئة'
+              : 'Onboarding Dashboard'
+            : isAr
+              ? 'المرشحون والاعتماد'
+              : 'Onboarding Candidates'
         }
         action={
           <div className={pagesStyles.actionRow}>
+            {mode === 'dashboard' && (
+              <select
+                value={dashSiteFilter}
+                onChange={(e) => setDashSiteFilter(e.target.value)}
+                aria-label="Filter by Project"
+                style={{
+                  padding: '6px 10px',
+                  borderRadius: 'var(--radius-sm)',
+                  border: '1px solid var(--color-border-strong)',
+                  background: 'var(--color-surface)',
+                  color: 'var(--color-text)',
+                  fontSize: 13,
+                }}
+              >
+                <option value="">{isAr ? 'كل المشاريع' : 'All Projects'}</option>
+                {workSites.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+            )}
             <Tabs
               value={tab}
               onChange={(v) => setTab(v)}
               options={[
-                { value: 'allowlist', label: `Allowlist (${invitations.length})` },
-                { value: 'import', label: 'CSV / Excel Import' },
-                { value: 'reviews', label: `Approval Queue (${reviews.length})` },
+                ...(mode === 'dashboard'
+                  ? [{ value: 'overview' as const, label: isAr ? 'نظرة عامة' : 'Overview' }]
+                  : []),
+                { value: 'reviews', label: `${isAr ? 'المرشحون' : 'Candidate Queue'} (${queueCounts.total})` },
+                { value: 'allowlist', label: `${isAr ? 'قائمة الدعوات' : 'Allowlist'} (${invitations.length})` },
+                { value: 'import', label: isAr ? 'استيراد CSV / Excel' : 'Bulk Import' },
               ]}
             />
             {canWrite && (
               <Button size="sm" onClick={() => setAddOpen(true)}>
-                Add Person
+                {isAr ? 'دعوة مرشح' : 'Invite Candidate'}
               </Button>
             )}
           </div>
@@ -424,13 +598,169 @@ export function InvitationsOnboardingPage({
         {error && <div className={pagesStyles.errorBox} style={{ marginBottom: 12 }}>{error}</div>}
         {notice && <div className={pagesStyles.successBox} style={{ marginBottom: 12 }}>{notice}</div>}
 
+        {tab === 'overview' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+            {/* KPI Summary Grid */}
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+                gap: 12,
+              }}
+            >
+              {[
+                { label: isAr ? 'مدعوون' : 'Invited', value: kpis.invited, tone: 'var(--color-chart-1)' },
+                { label: isAr ? 'قيد الإكمال (<100%)' : 'In Progress (<100%)', value: kpis.inProgress, tone: 'var(--color-chart-3)' },
+                { label: isAr ? 'جاهز للمراجعة' : 'Ready for Review', value: kpis.readyForReview, tone: 'var(--color-chart-5)' },
+                { label: isAr ? 'تم الاعتماد' : 'Approved', value: kpis.approved, tone: 'var(--color-chart-2)' },
+                { label: isAr ? 'مرفوض / منتهي' : 'Rejected / Expired', value: kpis.rejectedOrExpired, tone: 'var(--color-danger)' },
+              ].map((card) => (
+                <div
+                  key={card.label}
+                  style={{
+                    padding: '14px 16px',
+                    borderRadius: 'var(--radius-md)',
+                    border: '1px solid var(--color-border)',
+                    borderTop: `3px solid ${card.tone}`,
+                    background: 'var(--color-surface-subtle)',
+                  }}
+                >
+                  <div className={pagesStyles.moduleMeta}>{card.label}</div>
+                  <div style={{ fontSize: 26, fontWeight: 700, marginTop: 6, color: 'var(--color-text)' }}>
+                    {card.value}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Dual SVG Breakdown Charts */}
+            <div className={pagesStyles.twoCol}>
+              <div
+                style={{
+                  padding: 16,
+                  borderRadius: 'var(--radius-md)',
+                  border: '1px solid var(--color-border)',
+                  background: 'var(--color-surface)',
+                }}
+              >
+                <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 12 }}>
+                  {isAr ? 'توزيع حالات التوظيف' : `Pipeline Status Breakdown (${kpis.total} Total)`}
+                </div>
+                <svg viewBox="0 0 420 175" width="100%" height="175" role="img" aria-label="Onboarding Pipeline Status Chart">
+                  {statusChartSegments.map((seg, i) => {
+                    const y = 10 + i * 33;
+                    const barWidth = Math.max(4, Math.round((seg.count / maxStatusCount) * 200));
+                    return (
+                      <g key={seg.key} transform={`translate(0, ${y})`}>
+                        <text x="0" y="16" fontSize="12" fill="var(--color-text)">
+                          {seg.label}
+                        </text>
+                        <rect
+                          x="155"
+                          y="4"
+                          width="200"
+                          height="16"
+                          rx="4"
+                          fill="var(--color-surface-subtle)"
+                        />
+                        <rect
+                          x="155"
+                          y="4"
+                          width={barWidth}
+                          height="16"
+                          rx="4"
+                          fill={seg.color}
+                        />
+                        <text x="366" y="16" fontSize="12" fontWeight="700" fill="var(--color-text)">
+                          {seg.count}
+                        </text>
+                      </g>
+                    );
+                  })}
+                </svg>
+              </div>
+
+              <div
+                style={{
+                  padding: 16,
+                  borderRadius: 'var(--radius-md)',
+                  border: '1px solid var(--color-border)',
+                  background: 'var(--color-surface)',
+                }}
+              >
+                <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 12 }}>
+                  {isAr ? 'نواقص الملفات غير المكتملة' : 'Missing Items Breakdown (Incomplete Candidates)'}
+                </div>
+                <svg viewBox="0 0 420 140" width="100%" height="140" role="img" aria-label="Missing Onboarding Items Chart">
+                  {[
+                    { key: 'doc', label: isAr ? 'وثيقة الهوية مفقودة' : 'Missing ID Document', count: inc.missingDoc, color: 'var(--color-chart-4)' },
+                    { key: 'photo', label: isAr ? 'الصورة الشخصية مفقودة' : 'Missing Portrait Photo', count: inc.missingPhoto, color: 'var(--color-chart-6)' },
+                    { key: 'fields', label: isAr ? 'حقول إلزامية ناقصة' : 'Incomplete Profile Fields', count: inc.missingFields, color: 'var(--color-chart-3)' },
+                  ].map((item, i) => {
+                    const y = 12 + i * 40;
+                    const barWidth = Math.max(4, Math.round((item.count / incompleteMax) * 195));
+                    return (
+                      <g key={item.key} transform={`translate(0, ${y})`}>
+                        <text x="0" y="16" fontSize="12" fill="var(--color-text)">
+                          {item.label}
+                        </text>
+                        <rect
+                          x="160"
+                          y="4"
+                          width="195"
+                          height="16"
+                          rx="4"
+                          fill="var(--color-surface-subtle)"
+                        />
+                        <rect
+                          x="160"
+                          y="4"
+                          width={barWidth}
+                          height="16"
+                          rx="4"
+                          fill={item.color}
+                        />
+                        <text x="368" y="16" fontSize="12" fontWeight="700" fill="var(--color-text)">
+                          {item.count}
+                        </text>
+                      </g>
+                    );
+                  })}
+                </svg>
+              </div>
+            </div>
+
+            {/* Per-Project Onboarding Table */}
+            <div>
+              <div className={pagesStyles.sectionHeading}>
+                {isAr ? 'حالة التهيئة حسب المشروع' : 'Onboarding Funnel by Project / Site'}
+              </div>
+              <Table
+                columns={[
+                  { key: 'site', header: isAr ? 'المشروع / الموقع' : 'Project / Site', render: (r) => r.workSiteName },
+                  { key: 'inv', header: isAr ? 'مدعو' : 'Invited', numeric: true, render: (r) => r.invited },
+                  { key: 'prog', header: isAr ? 'قيد الإكمال' : 'In Progress', numeric: true, render: (r) => r.inProgress },
+                  { key: 'rev', header: isAr ? 'للمراجعة' : 'Ready for Review', numeric: true, render: (r) => r.readyForReview },
+                  { key: 'app', header: isAr ? 'معتمد' : 'Approved', numeric: true, render: (r) => r.approved },
+                  { key: 'rej', header: isAr ? 'مرفوض/منتهي' : 'Rejected/Expired', numeric: true, render: (r) => r.rejectedOrExpired },
+                  { key: 'tot', header: isAr ? 'الإجمالي' : 'Total', numeric: true, render: (r) => <strong>{r.total}</strong> },
+                ]}
+                rows={dashboard?.byProject ?? []}
+                rowKey={(r) => r.workSiteId}
+                loading={loading}
+                emptyText="No onboarding records found for this filter."
+              />
+            </div>
+          </div>
+        )}
+
         {tab === 'allowlist' && (
           <Table
             columns={invColumns}
             rows={invitations}
             rowKey={(r) => r.id}
             loading={loading}
-            emptyText="No invitations yet. Add an individual or bulk-import CSV/Excel."
+            emptyText="No invitations yet. Invite a candidate or bulk-import CSV/Excel."
           />
         )}
 
@@ -457,6 +787,8 @@ export function InvitationsOnboardingPage({
                 fontSize: 12,
                 border: '1px solid var(--color-border-strong)',
                 borderRadius: 6,
+                background: 'var(--color-surface)',
+                color: 'var(--color-text)',
               }}
             />
             <div className={pagesStyles.actionRow}>
@@ -493,69 +825,113 @@ export function InvitationsOnboardingPage({
         )}
 
         {tab === 'reviews' && (
-          <Table
-            columns={[
-              {
-                key: 'cand',
-                header: 'Candidate',
-                render: (r) => (
-                  <div>
-                    <div>{r.submission.fullNameEn}</div>
-                    <div className={pagesStyles.moduleMeta}>
-                      {r.submission.fullNameAr || ''} · {r.invitation?.email}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+              <Tabs
+                value={queueBucket}
+                onChange={(v) => setQueueBucket(v)}
+                options={[
+                  { value: 'all', label: `${isAr ? 'الكل' : 'All Candidates'} (${queueCounts.total})` },
+                  { value: 'ready', label: `${isAr ? 'جاهز للمراجعة' : 'Ready for Review'} (${queueCounts.ready})` },
+                  { value: 'incomplete', label: `${isAr ? 'غير مكتمل (<100%)' : 'Incomplete (<100%)'} (${queueCounts.incomplete})` },
+                ]}
+              />
+            </div>
+
+            <Table
+              columns={[
+                {
+                  key: 'cand',
+                  header: isAr ? 'المرشح' : 'Candidate',
+                  render: (r) => (
+                    <div>
+                      <div style={{ fontWeight: 600 }}>
+                        {r.submission?.fullNameEn || r.invitation.fullName || r.invitation.email}
+                      </div>
+                      <div className={pagesStyles.moduleMeta}>
+                        {r.invitation.email} · {r.siteName}
+                      </div>
                     </div>
-                  </div>
-                ),
-              },
-              {
-                key: 'dept',
-                header: 'Dept & Site',
-                render: (r) => `${r.submission.department} · ${workSites.find((w) => w.id === r.submission.workSiteId)?.name || 'Unassigned'}`,
-              },
-              {
-                key: 'st',
-                header: 'Status',
-                render: (r) => (
-                  <StatusText
-                    tone={
-                      r.submission.status === 'Approved'
-                        ? 'success'
-                        : r.submission.status === 'Rejected'
-                          ? 'danger'
-                          : 'warning'
-                    }
-                    label={r.submission.status}
-                  />
-                ),
-              },
-              {
-                key: 'act',
-                header: 'Review',
-                render: (r) => (
-                  <Button
-                    size="sm"
-                    onClick={() => {
-                      setApprovedCreds(null);
-                      setActiveReview(r);
-                      setReviewSiteId(r.submission.workSiteId || r.invitation?.workSiteId || workSites[0]?.id || '');
-                      setReviewShiftId(shifts[0]?.id || '');
-                      setReviewZoneId(zones[0]?.id || '');
-                    }}
-                  >
-                    Compare & Review
-                  </Button>
-                ),
-              },
-            ]}
-            rows={reviews}
-            rowKey={(r) => r.submission.invitationId}
-            emptyText="No onboarding submissions awaiting review yet."
-          />
+                  ),
+                },
+                {
+                  key: 'progress',
+                  header: isAr ? 'الاكتمال والنواقص' : 'Completeness & Missing Items',
+                  render: (r) => (
+                    <div style={{ minWidth: 180 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 4 }}>
+                        <strong className={pagesStyles.monoCell}>{r.completenessPercent}%</strong>
+                        <span className={pagesStyles.moduleMeta}>
+                          {r.missingItems.length === 0
+                            ? isAr ? 'مكتمل' : 'Complete'
+                            : r.missingItems.map((k) => formatMissingItem(k, lang)).slice(0, 2).join(', ') +
+                              (r.missingItems.length > 2 ? ` +${r.missingItems.length - 2}` : '')}
+                        </span>
+                      </div>
+                      <div style={{ height: 6, borderRadius: 3, background: 'var(--color-surface-subtle)', overflow: 'hidden' }}>
+                        <div
+                          style={{
+                            width: `${r.completenessPercent}%`,
+                            height: '100%',
+                            background: r.completenessPercent === 100 ? 'var(--color-success)' : 'var(--color-warning-fill)',
+                          }}
+                        />
+                      </div>
+                    </div>
+                  ),
+                },
+                {
+                  key: 'st',
+                  header: t.status,
+                  render: (r) => {
+                    const st = r.submission?.status || r.invitation.status;
+                    return (
+                      <StatusText
+                        tone={
+                          st === 'Approved'
+                            ? 'success'
+                            : st === 'Rejected' || st === 'Revoked' || st === 'Expired'
+                              ? 'danger'
+                              : st === 'Submitted' || st === 'ChangesRequested'
+                                ? 'warning'
+                                : 'neutral'
+                        }
+                        label={st}
+                      />
+                    );
+                  },
+                },
+                {
+                  key: 'act',
+                  header: t.actions,
+                  render: (r) =>
+                    r.submission ? (
+                      <Button
+                        size="sm"
+                        onClick={() => openCandidateReview(r.submission!, r.invitation)}
+                      >
+                        {isAr ? 'مراجعة المستندات والاعتماد' : 'Review & Preview'}
+                      </Button>
+                    ) : canWrite && r.invitation.status !== 'Approved' && r.invitation.status !== 'Revoked' ? (
+                      <Button size="sm" variant="secondary" onClick={() => void handleIssueActivation(r.invitation)}>
+                        {isAr ? 'إصدار رمز التفعيل' : 'Activation Code'}
+                      </Button>
+                    ) : (
+                      '—'
+                    ),
+                },
+              ]}
+              rows={combinedQueue}
+              rowKey={(r) => r.invitation.id}
+              loading={loading}
+              emptyText="No candidates match this queue filter."
+            />
+          </div>
         )}
       </Card>
 
       {/* Create Single Invitation Modal */}
-      <Modal open={addOpen} title="Add Person to Allowlist" onClose={() => setAddOpen(false)}>
+      <Modal open={addOpen} title={isAr ? 'دعوة مرشح جديد' : 'Invite Candidate to Allowlist'} onClose={() => setAddOpen(false)}>
         <form className={pagesStyles.modalForm} onSubmit={handleCreateInvite}>
           <div className={pagesStyles.twoCol}>
             <TextField id="inv-email" type="email" label="Email" value={email} onChange={(e) => setEmail(e.target.value)} required />
@@ -579,7 +955,7 @@ export function InvitationsOnboardingPage({
             <TextField id="inv-dept" label="Department (optional)" value={department} onChange={(e) => setDepartment(e.target.value)} />
           </div>
           <div className={pagesStyles.twoCol}>
-            <SelectField id="inv-site" label="Site (optional)" value={workSiteId} onChange={(e) => setWorkSiteId(e.target.value)}>
+            <SelectField id="inv-site" label="Project / Site" value={workSiteId} onChange={(e) => setWorkSiteId(e.target.value)}>
               {workSites.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name}
@@ -605,7 +981,7 @@ export function InvitationsOnboardingPage({
         </form>
       </Modal>
 
-      {/* One-time Activation Link & Code Modal (shown to HR to copy and share) */}
+      {/* One-time Activation Link & Code Modal */}
       <Modal
         open={Boolean(issuedActivation)}
         title="One-Time Activation Link & Code"
@@ -634,13 +1010,14 @@ export function InvitationsOnboardingPage({
         )}
       </Modal>
 
-      {/* Side-by-Side Comparison & Approval Modal */}
+      {/* Side-by-Side Comparison, Split Document Preview & Approval Modal */}
       <Modal
         open={Boolean(activeReview)}
-        title="Onboarding Review — Invited vs Entered Data"
+        title={isAr ? 'مراجعة المرشح والمستندات' : 'Candidate Review — Data & Documents'}
         onClose={() => {
           setActiveReview(null);
           setApprovedCreds(null);
+          setPreviewDoc(null);
         }}
       >
         {activeReview && (
@@ -648,7 +1025,7 @@ export function InvitationsOnboardingPage({
             {approvedCreds ? (
               <div className={pagesStyles.successBox}>
                 <div>
-                  <strong>Approved! Employee record created.</strong>
+                  <strong>Approved! Employee record created and login unlocked.</strong>
                 </div>
                 <div style={{ marginTop: 8 }}>
                   Employee ID: <strong className={pagesStyles.monoCell}>{approvedCreds.employeeCode}</strong>
@@ -670,35 +1047,54 @@ export function InvitationsOnboardingPage({
                     <div>Dept: {activeReview.invitation?.department || '—'}</div>
                   </div>
                   <div className={pagesStyles.dbStatusRow} style={{ flexDirection: 'column', alignItems: 'flex-start' }}>
-                    <strong>Submitted Onboarding Form</strong>
-                    <div>Name (EN): {activeReview.submission.fullNameEn}</div>
+                    <strong>Submitted Onboarding Form ({activeReview.submission.completenessPercent ?? 0}%)</strong>
+                    <div>Name (EN): {activeReview.submission.fullNameEn || '—'}</div>
                     <div>Name (AR): {activeReview.submission.fullNameAr || '—'}</div>
-                    <div>Dept: {activeReview.submission.department}</div>
-                    <div>Emergency: {activeReview.submission.emergencyContactName} ({activeReview.submission.emergencyContactPhone})</div>
+                    <div>Dept: {activeReview.submission.department || '—'}</div>
+                    <div>Emergency: {activeReview.submission.emergencyContactName || '—'} ({activeReview.submission.emergencyContactPhone || '—'})</div>
                     <div>Consent: {activeReview.submission.consentAccepted ? activeReview.submission.consentVersion : 'Missing'}</div>
                   </div>
                 </div>
 
-                {(activeReview.submission.photoFileId || activeReview.submission.idDocumentFileId) && (
-                  <div className={pagesStyles.actionRow}>
-                    {activeReview.submission.photoFileId && (
-                      <a
-                        href={`/api/v1/onboarding/files/${activeReview.submission.photoFileId}`}
-                        target="_blank"
-                        rel="noreferrer"
-                      >
-                        View Uploaded Photo
-                      </a>
-                    )}
-                    {activeReview.submission.idDocumentFileId && (
-                      <a
-                        href={`/api/v1/onboarding/files/${activeReview.submission.idDocumentFileId}`}
-                        target="_blank"
-                        rel="noreferrer"
-                      >
-                        View Uploaded ID Document
-                      </a>
-                    )}
+                {(activeReview.submission.idDocumentFileId || activeReview.submission.photoFileId) && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <div className={pagesStyles.actionRow}>
+                      {activeReview.submission.idDocumentFileId && (
+                        <Button
+                          size="sm"
+                          variant={previewDoc?.id === activeReview.submission.idDocumentFileId ? 'primary' : 'secondary'}
+                          onClick={() =>
+                            setPreviewDoc({
+                              id: activeReview.submission.idDocumentFileId!,
+                              title: `${activeReview.submission.fullNameEn || 'Candidate'} — ID Document`,
+                              docType: 'National ID / Iqama / Passport',
+                              mimeType: 'application/pdf',
+                              url: `/api/v1/onboarding/files/${encodeURIComponent(activeReview.submission.idDocumentFileId!)}`,
+                            })
+                          }
+                        >
+                          Preview ID Document
+                        </Button>
+                      )}
+                      {activeReview.submission.photoFileId && (
+                        <Button
+                          size="sm"
+                          variant={previewDoc?.id === activeReview.submission.photoFileId ? 'primary' : 'secondary'}
+                          onClick={() =>
+                            setPreviewDoc({
+                              id: activeReview.submission.photoFileId!,
+                              title: `${activeReview.submission.fullNameEn || 'Candidate'} — Portrait Photo`,
+                              docType: 'Portrait Photo',
+                              mimeType: 'image/jpeg',
+                              url: `/api/v1/onboarding/files/${encodeURIComponent(activeReview.submission.photoFileId!)}`,
+                            })
+                          }
+                        >
+                          Preview Portrait Photo
+                        </Button>
+                      )}
+                    </div>
+                    <DocumentSplitPreviewPane document={previewDoc} />
                   </div>
                 )}
 

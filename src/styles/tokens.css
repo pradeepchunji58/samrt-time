@@ -73,6 +73,62 @@
   --color-calendar-selected-text: #ffffff;
   --color-note-frame-border: #475569;
 
+  /* Assets semantic color tokens */
+  --color-asset-red: #dc2626;
+  --color-asset-red-soft: #fef2f2;
+  --color-asset-red-border: #fecaca;
+  --color-asset-orange: #ea580c;
+  --color-asset-orange-soft: #fff7ed;
+  --color-asset-orange-border: #fed7aa;
+  --color-asset-yellow: #ca8a04;
+  --color-asset-yellow-soft: #fefce8;
+  --color-asset-yellow-border: #fde68a;
+  --color-asset-emerald: #15803d;
+  --color-asset-emerald-soft: #f0fdf4;
+  --color-asset-emerald-border: #bbf7d0;
+  --color-asset-blue: #2563eb;
+  --color-asset-blue-soft: #eff6ff;
+  --color-asset-blue-border: #bfdbfe;
+  --color-asset-indigo: #4f46e5;
+  --color-asset-indigo-soft: #eef2ff;
+  --color-asset-indigo-border: #c7d2fe;
+  --color-asset-amber: #b45309;
+  --color-asset-amber-soft: #fffbeb;
+  --color-asset-amber-border: #fde68a;
+  --color-asset-slate: #475569;
+  --color-asset-slate-soft: #f1f5f9;
+  --color-asset-slate-border: #cbd5e1;
+  --color-asset-rose: #be123c;
+  --color-asset-rose-soft: #fff1f2;
+  --color-asset-rose-border: #fecdd3;
+  --color-asset-teal: #0f766e;
+  --color-asset-teal-soft: #f0fdfa;
+  --color-asset-teal-border: #99f6e4;
+
+  /* Task C1 Strict Black & White Print Tokens */
+  --color-print-ink: #000000;
+  --color-print-bg: #ffffff;
+  --color-print-border: #333333;
+  --color-print-muted-border: #cccccc;
+  --color-print-header-bg: #f1f5f9;
+  --color-print-muted-text: #444444;
+
+  /* Tasks C4-C8 Punch Action & Chart Tokens */
+  --color-checkin-bg: #15803d;
+  --color-checkin-hover: #166534;
+  --color-checkin-text: #ffffff;
+  --color-checkout-bg: #ea580c;
+  --color-checkout-hover: #c2410c;
+  --color-checkout-text: #ffffff;
+  --color-gps-ok: #16a34a;
+  --color-gps-bad: #dc2626;
+  --color-chart-1: #1d4ed8;
+  --color-chart-2: #0f766e;
+  --color-chart-3: #d97706;
+  --color-chart-4: #7c3aed;
+  --color-chart-5: #0891b2;
+  --color-chart-6: #4f46e5;
+
   --font-sans: 'Plus Jakarta Sans', 'IBM Plex Sans Arabic', -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
 
@@ -165,4 +221,60 @@
   --color-calendar-selected-bg: #3b82f6;
   --color-calendar-selected-text: #0b1120;
   --color-note-frame-border: #64748b;
+
+  /* Assets semantic color tokens (dark) */
+  --color-asset-red: #f87171;
+  --color-asset-red-soft: rgba(239, 68, 68, 0.16);
+  --color-asset-red-border: rgba(248, 113, 113, 0.36);
+  --color-asset-orange: #fb923c;
+  --color-asset-orange-soft: rgba(251, 146, 60, 0.16);
+  --color-asset-orange-border: rgba(251, 146, 60, 0.36);
+  --color-asset-yellow: #facc15;
+  --color-asset-yellow-soft: rgba(250, 204, 21, 0.14);
+  --color-asset-yellow-border: rgba(250, 204, 21, 0.36);
+  --color-asset-emerald: #4ade80;
+  --color-asset-emerald-soft: rgba(74, 222, 128, 0.14);
+  --color-asset-emerald-border: rgba(74, 222, 128, 0.34);
+  --color-asset-blue: #60a5fa;
+  --color-asset-blue-soft: rgba(96, 165, 250, 0.16);
+  --color-asset-blue-border: rgba(96, 165, 250, 0.36);
+  --color-asset-indigo: #818cf8;
+  --color-asset-indigo-soft: rgba(129, 140, 248, 0.16);
+  --color-asset-indigo-border: rgba(129, 140, 248, 0.36);
+  --color-asset-amber: #fbbf24;
+  --color-asset-amber-soft: rgba(251, 191, 36, 0.14);
+  --color-asset-amber-border: rgba(251, 191, 36, 0.36);
+  --color-asset-slate: #94a3b8;
+  --color-asset-slate-soft: rgba(148, 163, 184, 0.16);
+  --color-asset-slate-border: rgba(148, 163, 184, 0.34);
+  --color-asset-rose: #fb7185;
+  --color-asset-rose-soft: rgba(251, 113, 133, 0.16);
+  --color-asset-rose-border: rgba(251, 113, 133, 0.36);
+  --color-asset-teal: #2dd4bf;
+  --color-asset-teal-soft: rgba(45, 212, 191, 0.14);
+  --color-asset-teal-border: rgba(45, 212, 191, 0.34);
+
+  /* Task C1 Strict Black & White Print Tokens (always B&W paper) */
+  --color-print-ink: #000000;
+  --color-print-bg: #ffffff;
+  --color-print-border: #333333;
+  --color-print-muted-border: #cccccc;
+  --color-print-header-bg: #f1f5f9;
+  --color-print-muted-text: #444444;
+
+  /* Tasks C4-C8 Punch Action & Chart Tokens (dark) */
+  --color-checkin-bg: #16a34a;
+  --color-checkin-hover: #15803d;
+  --color-checkin-text: #ffffff;
+  --color-checkout-bg: #ea580c;
+  --color-checkout-hover: #c2410c;
+  --color-checkout-text: #ffffff;
+  --color-gps-ok: #22c55e;
+  --color-gps-bad: #ef4444;
+  --color-chart-1: #60a5fa;
+  --color-chart-2: #2dd4bf;
+  --color-chart-3: #fbbf24;
+  --color-chart-4: #a78bfa;
+  --color-chart-5: #22d3ee;
+  --color-chart-6: #818cf8;
 }

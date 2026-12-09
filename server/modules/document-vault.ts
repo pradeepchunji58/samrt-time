@@ -139,6 +139,11 @@ export interface StoredDocumentRecord {
   checksumSha256: string;
   uploaderUserId: string;
   uploadedAtUtc: string;
+  reviewStatus?: 'pending' | 'approved' | 'rejected';
+  reviewComment?: string;
+  reviewedBy?: string;
+  reviewedByName?: string;
+  reviewedAtUtc?: string;
 }
 
 export interface VaultProviderSummaryDTO {

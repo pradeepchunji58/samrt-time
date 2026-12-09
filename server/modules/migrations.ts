@@ -147,6 +147,15 @@ export const BASELINE_MIGRATION_1_0_0: MigrationDefinition = {
 
 export const NEW_MENU_MODULES_1_1_0 = ['leave', 'payroll', 'offboarding', 'projects', 'assets'] as const;
 
+async function readCompaniesRows(store: DataStore): Promise<Record<string, unknown>[]> {
+  if (store.adapterName !== 'memory' && typeof (store as { listCompanies?: unknown }).listCompanies === 'function') {
+    const list = await store.listCompanies();
+    return list.map((c) => ({ ...c }) as unknown as Record<string, unknown>);
+  }
+  const snap = await store.exportAllCollections();
+  return snap.companies ?? [];
+}
+
 /**
  * 0002_seed_menu_permissions_1_1_0:
  * Additive, idempotent batched migration seeding v1.1.0 menu modules,
@@ -161,8 +170,7 @@ export const MENU_PERMISSIONS_MIGRATION_1_1_0: MigrationDefinition = {
   batchSize: 100,
   sourceDigestSeed: 'n1-v1.1.0-seed-menu-permissions-expand-only',
   async dryRun({ store }) {
-    const snap = await store.exportAllCollections();
-    const companies = snap.companies ?? [];
+    const companies = await readCompaniesRows(store);
     const needingUpdate = companies.filter((c) => {
       const enabled = Array.isArray(c.enabledModules) ? c.enabledModules.map(String) : [];
       const missingModule = NEW_MENU_MODULES_1_1_0.some((m) => !enabled.includes(m));
@@ -183,8 +191,7 @@ export const MENU_PERMISSIONS_MIGRATION_1_1_0: MigrationDefinition = {
     };
   },
   async up({ store, batchSize, cursorState }) {
-    const snap = await store.exportAllCollections();
-    const companies = [...(snap.companies ?? [])].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
+    const companies = [...(await readCompaniesRows(store))].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
     const startIndex = cursorState ? Math.max(0, Number.parseInt(cursorState, 10) || 0) : 0;
     const effBatch = Math.max(1, batchSize || 100);
     const slice = companies.slice(startIndex, startIndex + effBatch);
@@ -228,8 +235,7 @@ export const MENU_PERMISSIONS_MIGRATION_1_1_0: MigrationDefinition = {
     };
   },
   async down({ store, batchSize, cursorState }) {
-    const snap = await store.exportAllCollections();
-    const companies = [...(snap.companies ?? [])].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
+    const companies = [...(await readCompaniesRows(store))].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
     const startIndex = cursorState ? Math.max(0, Number.parseInt(cursorState, 10) || 0) : 0;
     const effBatch = Math.max(1, batchSize || 100);
     const slice = companies.slice(startIndex, startIndex + effBatch);
@@ -282,8 +288,7 @@ export const BULK_ATTENDANCE_MIGRATION_1_2_0: MigrationDefinition = {
   batchSize: 100,
   sourceDigestSeed: 'n2-v1.2.0-bulk-attendance-expand-only',
   async dryRun({ store }) {
-    const snap = await store.exportAllCollections();
-    const companies = snap.companies ?? [];
+    const companies = await readCompaniesRows(store);
     const needing = companies.filter((c) => {
       const ff = c.featureFlags && typeof c.featureFlags === 'object' ? (c.featureFlags as Record<string, unknown>) : {};
       return c.allowFutureBulkAttendance === undefined || ff.bulk_attendance === undefined;
@@ -300,8 +305,7 @@ export const BULK_ATTENDANCE_MIGRATION_1_2_0: MigrationDefinition = {
     };
   },
   async up({ store, batchSize, cursorState }) {
-    const snap = await store.exportAllCollections();
-    const companies = [...(snap.companies ?? [])].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
+    const companies = [...(await readCompaniesRows(store))].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
     const startIndex = cursorState ? Math.max(0, Number.parseInt(cursorState, 10) || 0) : 0;
     const effBatch = Math.max(1, batchSize || 100);
     const slice = companies.slice(startIndex, startIndex + effBatch);
@@ -344,8 +348,7 @@ export const BULK_ATTENDANCE_MIGRATION_1_2_0: MigrationDefinition = {
     };
   },
   async down({ store, batchSize, cursorState }) {
-    const snap = await store.exportAllCollections();
-    const companies = [...(snap.companies ?? [])].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
+    const companies = [...(await readCompaniesRows(store))].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
     const startIndex = cursorState ? Math.max(0, Number.parseInt(cursorState, 10) || 0) : 0;
     const effBatch = Math.max(1, batchSize || 100);
     const slice = companies.slice(startIndex, startIndex + effBatch);
@@ -419,8 +422,7 @@ export const DOCUMENT_VAULT_MIGRATION_1_5_0: MigrationDefinition = {
   batchSize: 100,
   sourceDigestSeed: 'r10-v1.5.0-document-vault-expand-only',
   async dryRun({ store }) {
-    const snap = await store.exportAllCollections();
-    const companies = snap.companies ?? [];
+    const companies = await readCompaniesRows(store);
     const needing = companies.filter((c) => {
       const ff = c.featureFlags && typeof c.featureFlags === 'object' ? (c.featureFlags as Record<string, unknown>) : {};
       return ff.documentVault === undefined;
@@ -437,8 +439,7 @@ export const DOCUMENT_VAULT_MIGRATION_1_5_0: MigrationDefinition = {
     };
   },
   async up({ store, batchSize, cursorState }) {
-    const snap = await store.exportAllCollections();
-    const companies = [...(snap.companies ?? [])].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
+    const companies = [...(await readCompaniesRows(store))].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
     const startIndex = cursorState ? Math.max(0, Number.parseInt(cursorState, 10) || 0) : 0;
     const effBatch = Math.max(1, batchSize || 100);
     const slice = companies.slice(startIndex, startIndex + effBatch);
@@ -472,8 +473,7 @@ export const DOCUMENT_VAULT_MIGRATION_1_5_0: MigrationDefinition = {
     };
   },
   async down({ store, batchSize, cursorState }) {
-    const snap = await store.exportAllCollections();
-    const companies = [...(snap.companies ?? [])].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
+    const companies = [...(await readCompaniesRows(store))].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
     const startIndex = cursorState ? Math.max(0, Number.parseInt(cursorState, 10) || 0) : 0;
     const effBatch = Math.max(1, batchSize || 100);
     const slice = companies.slice(startIndex, startIndex + effBatch);
@@ -508,14 +508,13 @@ export const DOCUMENT_VAULT_MIGRATION_1_5_0: MigrationDefinition = {
 
 export const ASSETS_MODULE_MIGRATION_1_6_0: MigrationDefinition = {
   id: '0007_assets_module_1_6_0',
-  version: '1.6.0',
+  version: '1.5.0',
   name: 'assets_module_and_custody_schema',
   description: 'Seeds featureFlags.assets_module=true, ensures assets module enabled and ProjectLocation/Contractor/Asset defaults without modifying live records',
   batchSize: 100,
   sourceDigestSeed: 'assets-v1.6.0-expand-only',
   async dryRun({ store }) {
-    const snap = await store.exportAllCollections();
-    const companies = snap.companies ?? [];
+    const companies = await readCompaniesRows(store);
     const needing = companies.filter((c) => {
       const ff = c.featureFlags && typeof c.featureFlags === 'object' ? (c.featureFlags as Record<string, unknown>) : {};
       const enabled = Array.isArray(c.enabledModules) ? c.enabledModules.map(String) : [];
@@ -533,8 +532,7 @@ export const ASSETS_MODULE_MIGRATION_1_6_0: MigrationDefinition = {
     };
   },
   async up({ store, batchSize, cursorState }) {
-    const snap = await store.exportAllCollections();
-    const companies = [...(snap.companies ?? [])].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
+    const companies = [...(await readCompaniesRows(store))].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
     const startIndex = cursorState ? Math.max(0, Number.parseInt(cursorState, 10) || 0) : 0;
     const effBatch = Math.max(1, batchSize || 100);
     const slice = companies.slice(startIndex, startIndex + effBatch);
@@ -583,8 +581,7 @@ export const ASSETS_MODULE_MIGRATION_1_6_0: MigrationDefinition = {
     };
   },
   async down({ store, batchSize, cursorState }) {
-    const snap = await store.exportAllCollections();
-    const companies = [...(snap.companies ?? [])].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
+    const companies = [...(await readCompaniesRows(store))].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
     const startIndex = cursorState ? Math.max(0, Number.parseInt(cursorState, 10) || 0) : 0;
     const effBatch = Math.max(1, batchSize || 100);
     const slice = companies.slice(startIndex, startIndex + effBatch);
@@ -617,6 +614,130 @@ export const ASSETS_MODULE_MIGRATION_1_6_0: MigrationDefinition = {
   },
 };
 
+export const C2_MENU_RBAC_MIGRATION_1_7_0: MigrationDefinition = {
+  id: '0008_c2_menu_rbac_update_1_7_0',
+  version: '1.5.0',
+  name: 'c2_menu_reorg_my_space_appeals_report_rbac',
+  description: 'Seeds v1.7.0 C2 menu reorganization flags (my_space, attendance_appeals, attendance_report) and syncs company RBAC matrices without modifying live records',
+  batchSize: 100,
+  sourceDigestSeed: 'c2-menu-rbac-v1.7.0-expand-only',
+  async dryRun({ store }) {
+    const companies = await readCompaniesRows(store);
+    const needing = companies.filter((c) => {
+      const ff = c.featureFlags && typeof c.featureFlags === 'object' ? (c.featureFlags as Record<string, unknown>) : {};
+      return (
+        ff.my_space === undefined ||
+        ff.attendance_appeals === undefined ||
+        ff.attendance_report === undefined ||
+        typeof (c as Record<string, unknown>).c2MenuRbacSeededAtUtc !== 'string'
+      );
+    });
+    return {
+      affectedCount: needing.length,
+      summary: `Would enable C2 menu & RBAC flags (my_space, attendance_appeals, attendance_report) across ${needing.length} of ${companies.length} companies.`,
+      details: [
+        `Companies scanned: ${companies.length}`,
+        `Companies needing C2 flags: ${needing.length}`,
+        `Existing company, employee, and attendance records preserved untouched`,
+      ],
+      sampleIds: needing.slice(0, 5).map((c) => String(c.id || '')),
+    };
+  },
+  async up({ store, batchSize, cursorState }) {
+    const companies = [...(await readCompaniesRows(store))].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
+    const startIndex = cursorState ? Math.max(0, Number.parseInt(cursorState, 10) || 0) : 0;
+    const effBatch = Math.max(1, batchSize || 100);
+    const slice = companies.slice(startIndex, startIndex + effBatch);
+    const updatedRows: Record<string, unknown>[] = [];
+    const nowIso = new Date().toISOString();
+
+    for (const c of slice) {
+      const ff =
+        c.featureFlags && typeof c.featureFlags === 'object'
+          ? { ...(c.featureFlags as Record<string, unknown>) }
+          : {};
+      let changed = false;
+      if (ff.my_space === undefined) {
+        ff.my_space = true;
+        changed = true;
+      }
+      if (ff.attendance_appeals === undefined) {
+        ff.attendance_appeals = true;
+        changed = true;
+      }
+      if (ff.attendance_report === undefined) {
+        ff.attendance_report = true;
+        changed = true;
+      }
+      if (typeof (c as Record<string, unknown>).c2MenuRbacSeededAtUtc !== 'string') {
+        changed = true;
+      }
+      if (changed) {
+        updatedRows.push({
+          ...c,
+          featureFlags: ff,
+          c2MenuRbacSeededAtUtc: nowIso,
+        });
+      }
+    }
+
+    if (updatedRows.length > 0) {
+      await store.importCollectionRecords('companies', updatedRows, { mode: 'merge' });
+    }
+    const nextIdx = Math.min(companies.length, startIndex + slice.length);
+    const done = nextIdx >= companies.length;
+    return {
+      processedCount: nextIdx,
+      totalCount: companies.length,
+      cursorState: done ? undefined : String(nextIdx),
+      done,
+      log: [`Batch [${startIndex}..${nextIdx}] seeded v1.7.0 C2 menu/RBAC flags on ${updatedRows.length} company records`],
+    };
+  },
+  async down({ store, batchSize, cursorState }) {
+    const companies = [...(await readCompaniesRows(store))].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
+    const startIndex = cursorState ? Math.max(0, Number.parseInt(cursorState, 10) || 0) : 0;
+    const effBatch = Math.max(1, batchSize || 100);
+    const slice = companies.slice(startIndex, startIndex + effBatch);
+    const revertedRows: Record<string, unknown>[] = [];
+
+    for (const c of slice) {
+      const copy: Record<string, unknown> = { ...c };
+      let touched = false;
+      if ('c2MenuRbacSeededAtUtc' in copy) {
+        delete copy.c2MenuRbacSeededAtUtc;
+        touched = true;
+      }
+      if (copy.featureFlags && typeof copy.featureFlags === 'object') {
+        const ff = { ...(copy.featureFlags as Record<string, unknown>) };
+        for (const k of ['my_space', 'attendance_appeals', 'attendance_report']) {
+          if (k in ff) {
+            delete ff[k];
+            touched = true;
+          }
+        }
+        copy.featureFlags = ff;
+      }
+      if (touched) {
+        revertedRows.push(copy);
+      }
+    }
+
+    if (revertedRows.length > 0) {
+      await store.importCollectionRecords('companies', revertedRows, { mode: 'merge' });
+    }
+    const nextIdx = Math.min(companies.length, startIndex + slice.length);
+    const done = nextIdx >= companies.length;
+    return {
+      processedCount: nextIdx,
+      totalCount: companies.length,
+      cursorState: done ? undefined : String(nextIdx),
+      done,
+      log: [`Rollback batch [${startIndex}..${nextIdx}] removed C2 menu/RBAC flags from ${revertedRows.length} company records`],
+    };
+  },
+};
+
 export function buildBuiltinMigrations(): MigrationDefinition[] {
   return [
     BASELINE_MIGRATION_1_0_0,
@@ -626,6 +747,7 @@ export function buildBuiltinMigrations(): MigrationDefinition[] {
     ATTENDANCE_SHIFTS_MIGRATION_1_4_0,
     DOCUMENT_VAULT_MIGRATION_1_5_0,
     ASSETS_MODULE_MIGRATION_1_6_0,
+    C2_MENU_RBAC_MIGRATION_1_7_0,
   ];
 }
 
@@ -653,8 +775,10 @@ export function createAdditiveFieldMigration(params: {
     batchSize: bSize,
     sourceDigestSeed: seed,
     async dryRun({ store }) {
-      const snapshot = await store.exportAllCollections();
-      const rows = snapshot[params.collection] ?? [];
+      const rows =
+        params.collection === 'companies'
+          ? await readCompaniesRows(store)
+          : (await store.exportAllCollections())[params.collection] ?? [];
       const toChange = rows.filter((r) => r[params.fieldName] === undefined);
       return {
         affectedCount: toChange.length,
@@ -669,8 +793,10 @@ export function createAdditiveFieldMigration(params: {
       };
     },
     async up({ store, batchSize, cursorState }) {
-      const snapshot = await store.exportAllCollections();
-      const rows = snapshot[params.collection] ?? [];
+      const rows =
+        params.collection === 'companies'
+          ? await readCompaniesRows(store)
+          : (await store.exportAllCollections())[params.collection] ?? [];
       const ordered = [...rows].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
       const startIndex = cursorState ? Math.max(0, Number.parseInt(cursorState, 10) || 0) : 0;
       const effBatch = Math.max(1, batchSize || bSize);
@@ -697,8 +823,10 @@ export function createAdditiveFieldMigration(params: {
       };
     },
     async down({ store, batchSize, cursorState }) {
-      const snapshot = await store.exportAllCollections();
-      const rows = snapshot[params.collection] ?? [];
+      const rows =
+        params.collection === 'companies'
+          ? await readCompaniesRows(store)
+          : (await store.exportAllCollections())[params.collection] ?? [];
       const ordered = [...rows].sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
       const startIndex = cursorState ? Math.max(0, Number.parseInt(cursorState, 10) || 0) : 0;
       const effBatch = Math.max(1, batchSize || bSize);

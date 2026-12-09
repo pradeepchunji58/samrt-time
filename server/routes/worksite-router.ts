@@ -4,7 +4,12 @@ import type { AppContext } from '../app-context.ts';
 import type { GeofenceZone, LatLng, OutsideZonePolicy, ZoneShape } from '../modules/geofence.ts';
 import { getAllowedProjectIds } from '../modules/identity.ts';
 import { isValidCidrOrIp } from '../modules/attendance_engine.ts';
-import type { DataStore, EmployeeRecord, WorkSite } from '../store.ts';
+import {
+  generateQrSecretToken,
+  parseAllowedPunchSources,
+  renderWorkSiteQrAssets,
+} from '../modules/attendance-policies.ts';
+import type { DataStore, EmployeeRecord, PunchChannel, WorkSite } from '../store.ts';
 import type { ProjectLocation } from '../modules/assets.ts';
 import type { RequestWithAuth } from './modules-router.ts';
 
@@ -279,9 +284,12 @@ export function createWorkSiteRouter(deps: WorkSiteRouterDeps): express.Router {
       ]),
     );
     const locations = allLocations.filter((l) => l.projectId === site.id);
+    const { qrSecret, ...safeSite } = site;
     return {
-      ...site,
+      ...safeSite,
       code: site.code || `SITE-${site.id.slice(0, 6).toUpperCase()}`,
+      hasQrSecret: Boolean(qrSecret),
+      qrUpdatedAtUtc: site.qrUpdatedAtUtc,
       zones,
       locations,
       zoneSummary: summarizeZones(zones),
@@ -498,6 +506,19 @@ export function createWorkSiteRouter(deps: WorkSiteRouterDeps): express.Router {
         throw err;
       }
 
+      let allowedPunchSources: PunchChannel[] | undefined;
+      if (b.allowedPunchSources !== undefined && b.allowedPunchSources !== null) {
+        try {
+          allowedPunchSources = parseAllowedPunchSources(b.allowedPunchSources);
+        } catch (err) {
+          res.status(400).json({
+            error: err instanceof Error ? err.message : 'Invalid allowedPunchSources',
+            code: 'INVALID_PUNCH_SOURCES',
+          });
+          return;
+        }
+      }
+
       const primaryZone = parsedZones[0];
       const nowIso = new Date().toISOString();
       const ws: WorkSite = {
@@ -520,6 +541,9 @@ export function createWorkSiteRouter(deps: WorkSiteRouterDeps): express.Router {
             : 'geofence') as WorkSite['verificationMode'],
         webPunchPolicy: webConfig.webPunchPolicy,
         allowedNetworkCidrs: webConfig.allowedNetworkCidrs,
+        ...(allowedPunchSources ? { allowedPunchSources } : {}),
+        qrSecret: generateQrSecretToken(),
+        qrUpdatedAtUtc: nowIso,
         ...(typeof b.defaultShiftId === 'string' && b.defaultShiftId.trim() ? { defaultShiftId: b.defaultShiftId.trim() } : {}),
         shiftStartLocal,
         shiftEndLocal,
@@ -770,6 +794,23 @@ export function createWorkSiteRouter(deps: WorkSiteRouterDeps): express.Router {
       throw err;
     }
 
+    let nextAllowedPunchSources: PunchChannel[] | undefined = existing.allowedPunchSources;
+    if (b.allowedPunchSources !== undefined) {
+      if (b.allowedPunchSources === null) {
+        nextAllowedPunchSources = undefined;
+      } else {
+        try {
+          nextAllowedPunchSources = parseAllowedPunchSources(b.allowedPunchSources, existing.allowedPunchSources);
+        } catch (err) {
+          res.status(400).json({
+            error: err instanceof Error ? err.message : 'Invalid allowedPunchSources',
+            code: 'INVALID_PUNCH_SOURCES',
+          });
+          return;
+        }
+      }
+    }
+
     const nextActive = typeof b.active === 'boolean' ? b.active : existing.active;
     const updated: WorkSite = {
       ...existing,
@@ -788,6 +829,7 @@ export function createWorkSiteRouter(deps: WorkSiteRouterDeps): express.Router {
         : existing.verificationMode) as WorkSite['verificationMode'],
       webPunchPolicy: webConfig.webPunchPolicy,
       allowedNetworkCidrs: webConfig.allowedNetworkCidrs,
+      allowedPunchSources: nextAllowedPunchSources,
       defaultShiftId:
         b.defaultShiftId !== undefined
           ? typeof b.defaultShiftId === 'string' && b.defaultShiftId.trim()
@@ -983,6 +1025,108 @@ export function createWorkSiteRouter(deps: WorkSiteRouterDeps): express.Router {
         before: sanitizeWorkSiteAudit(existing, prevZones),
       });
       res.status(204).end();
+    }),
+  );
+
+  router.get(
+    '/worksites/:id/qr',
+    authMiddleware,
+    requireModule('worksites'),
+    requirePermission('worksites:read'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const id = String(req.params.id || '');
+      const store = resolveStore();
+      const [site, employees] = await Promise.all([
+        store.getWorkSiteById(cid, id),
+        store.listEmployees(cid, '', ''),
+      ]);
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      if (allowedProjects && !allowedProjects.has(id)) {
+        res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
+      if (!site) {
+        res.status(404).json({ error: 'Work site not found', code: 'NOT_FOUND' });
+        return;
+      }
+      let targetSite = site;
+      if (!targetSite.qrSecret) {
+        const nowIso = new Date().toISOString();
+        targetSite = {
+          ...targetSite,
+          qrSecret: generateQrSecretToken(),
+          qrUpdatedAtUtc: nowIso,
+          updatedAtUtc: nowIso,
+        };
+        await store.updateWorkSite(targetSite);
+      }
+      const assets = await renderWorkSiteQrAssets(targetSite);
+      res.json({
+        workSiteId: targetSite.id,
+        workSiteName: targetSite.name,
+        workSiteCode: targetSite.code || targetSite.id,
+        qrToken: targetSite.qrSecret,
+        qrPayload: assets.qrPayload,
+        qrSvg: assets.svg,
+        qrPngDataUrl: assets.pngDataUrl,
+        qrUpdatedAtUtc: targetSite.qrUpdatedAtUtc || targetSite.updatedAtUtc || targetSite.createdAtUtc,
+      });
+    }),
+  );
+
+  router.post(
+    '/worksites/:id/qr/rotate',
+    authMiddleware,
+    requireModule('worksites'),
+    requirePermission('worksites:write'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const id = String(req.params.id || '');
+      const store = resolveStore();
+      const [site, employees] = await Promise.all([
+        store.getWorkSiteById(cid, id),
+        store.listEmployees(cid, '', ''),
+      ]);
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      if (allowedProjects && !allowedProjects.has(id)) {
+        res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
+      if (!site) {
+        res.status(404).json({ error: 'Work site not found', code: 'NOT_FOUND' });
+        return;
+      }
+      const nowIso = new Date().toISOString();
+      const updated: WorkSite = {
+        ...site,
+        qrSecret: generateQrSecretToken(),
+        qrUpdatedAtUtc: nowIso,
+        updatedAtUtc: nowIso,
+      };
+      await store.updateWorkSite(updated);
+      const assets = await renderWorkSiteQrAssets(updated);
+      await store.appendAudit({
+        companyId: cid,
+        actorUserId: p.userId,
+        actorRole: p.role,
+        action: 'worksites.qr_rotated',
+        targetType: 'worksite',
+        targetId: updated.id,
+        summary: `Rotated attendance QR secret for "${updated.name}"`,
+      });
+      res.json({
+        workSiteId: updated.id,
+        workSiteName: updated.name,
+        workSiteCode: updated.code || updated.id,
+        qrToken: updated.qrSecret,
+        qrPayload: assets.qrPayload,
+        qrSvg: assets.svg,
+        qrPngDataUrl: assets.pngDataUrl,
+        qrUpdatedAtUtc: nowIso,
+      });
     }),
   );
 

@@ -507,6 +507,25 @@ export class InvitationStore {
     return r;
   }
 
+  findByLoginIdentifier(companyId: string, identifier: string): InvitationRecord | null {
+    const raw = String(identifier || '').trim();
+    if (!raw) return null;
+    const cleanEmail = normalizeEmail(raw);
+    const mobileRes = normalizeE164(raw);
+    const matches: InvitationRecord[] = [];
+    for (const r of this.records.values()) {
+      if (r.companyId !== companyId) continue;
+      if (r.email === cleanEmail || (mobileRes.ok && r.mobileE164 === mobileRes.value)) {
+        matches.push(r);
+      }
+    }
+    if (matches.length === 0) return null;
+    const activePending = matches.find(
+      (r) => r.status === 'Invited' || r.status === 'Verified' || r.status === 'Submitted' || r.status === 'ChangesRequested',
+    );
+    return activePending ?? matches[0];
+  }
+
   setStatus(id: string, status: InvitationStatus, nowMs = Date.now()): void {
     const r = this.records.get(id);
     if (!r) return;

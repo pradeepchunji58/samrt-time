@@ -27,6 +27,9 @@ class AppColors {
   static const Color checkOutRed = Color(0xFFDC2626);
   static const Color checkOutRedSoft = Color(0xFFFEE2E2);
 
+  static const Color checkOutOrange = Color(0xFFEA580C);
+  static const Color checkOutOrangeSoft = Color(0xFFFFEDD5);
+
   static const Color warningAmber = Color(0xFFB45309);
   static const Color warningAmberSoft = Color(0xFFFEF3C7);
 }

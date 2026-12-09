@@ -18,6 +18,7 @@ import {
   VaultProviderError,
   type VaultProvider,
 } from '../modules/document-vault.ts';
+import { parseAllowedPunchSources } from '../modules/attendance-policies.ts';
 import {
   DEFAULT_APP_NAME,
   DEFAULT_WORK_SITE_LABEL,
@@ -74,6 +75,10 @@ function sanitizeProfileSnapshot(c: Company) {
     attendanceWorkflow: c.attendanceWorkflow ?? null,
     hideSoonBadges: Boolean(c.hideSoonBadges),
     allowFutureBulkAttendance: Boolean(c.allowFutureBulkAttendance),
+    earlyCheckoutReasonMode: c.earlyCheckoutReasonMode || 'never',
+    appealMaxDaysBack: c.appealMaxDaysBack ?? 7,
+    appealTwoStageApproval: Boolean(c.appealTwoStageApproval),
+    allowedPunchSources: c.allowedPunchSources ?? ['web', 'mobile', 'qr'],
   };
 }
 
@@ -286,6 +291,10 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
         attendanceWorkflow,
         hideSoonBadges,
         allowFutureBulkAttendance,
+        earlyCheckoutReasonMode,
+        appealMaxDaysBack,
+        appealTwoStageApproval,
+        allowedPunchSources,
         reason,
       } = body;
 
@@ -646,6 +655,42 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
       }
       if (allowFutureBulkAttendance !== undefined) {
         existing.allowFutureBulkAttendance = Boolean(allowFutureBulkAttendance);
+      }
+      if (earlyCheckoutReasonMode !== undefined) {
+        const mode = String(earlyCheckoutReasonMode);
+        if (mode !== 'early_only' && mode !== 'always' && mode !== 'never') {
+          res.status(400).json({
+            error: 'earlyCheckoutReasonMode must be early_only, always, or never',
+            code: 'INVALID_EARLY_CHECKOUT_MODE',
+          });
+          return;
+        }
+        existing.earlyCheckoutReasonMode = mode;
+      }
+      if (appealMaxDaysBack !== undefined) {
+        const daysNum = Number(appealMaxDaysBack);
+        if (!Number.isFinite(daysNum) || daysNum < 1 || daysNum > 90) {
+          res.status(400).json({
+            error: 'appealMaxDaysBack must be between 1 and 90 days',
+            code: 'INVALID_APPEAL_MAX_DAYS',
+          });
+          return;
+        }
+        existing.appealMaxDaysBack = Math.round(daysNum);
+      }
+      if (appealTwoStageApproval !== undefined) {
+        existing.appealTwoStageApproval = Boolean(appealTwoStageApproval);
+      }
+      if (allowedPunchSources !== undefined) {
+        try {
+          existing.allowedPunchSources = parseAllowedPunchSources(allowedPunchSources, existing.allowedPunchSources);
+        } catch (err) {
+          res.status(400).json({
+            error: err instanceof Error ? err.message : 'Invalid allowedPunchSources',
+            code: 'INVALID_PUNCH_SOURCES',
+          });
+          return;
+        }
       }
 
       existing.updatedAtUtc = new Date().toISOString();
@@ -1103,6 +1148,16 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
       const cid = p.activeCompanyId;
       const b = req.body ?? {};
       const store = resolveStore();
+      let parsedSources: CompanyShift['allowedPunchSources'];
+      try {
+        parsedSources = parseAllowedPunchSources(b.allowedPunchSources);
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Invalid allowedPunchSources',
+          code: 'INVALID_PUNCH_SOURCES',
+        });
+        return;
+      }
       const shift: CompanyShift = {
         id: `shift-${uuidv7()}`,
         companyId: cid,
@@ -1115,6 +1170,7 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
         crossMidnight: b.type === 'night' || Boolean(b.crossMidnight),
         graceMinutes: Number(b.graceMinutes) || 10,
         overtimeAllowed: b.overtimeAllowed !== false,
+        ...(parsedSources ? { allowedPunchSources: parsedSources } : {}),
         effectiveFrom: String(b.effectiveFrom || new Date().toISOString().slice(0, 10)),
         workSiteId: typeof b.workSiteId === 'string' && b.workSiteId.trim() ? b.workSiteId.trim() : undefined,
         active: true,
@@ -1149,6 +1205,22 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
         return;
       }
       const b = req.body ?? {};
+      let parsedSources: CompanyShift['allowedPunchSources'] = existing.allowedPunchSources;
+      if (b.allowedPunchSources !== undefined) {
+        if (b.allowedPunchSources === null || (Array.isArray(b.allowedPunchSources) && b.allowedPunchSources.length === 0 && b.inherit === true)) {
+          parsedSources = undefined;
+        } else {
+          try {
+            parsedSources = parseAllowedPunchSources(b.allowedPunchSources, existing.allowedPunchSources);
+          } catch (err) {
+            res.status(400).json({
+              error: err instanceof Error ? err.message : 'Invalid allowedPunchSources',
+              code: 'INVALID_PUNCH_SOURCES',
+            });
+            return;
+          }
+        }
+      }
       const updated: CompanyShift = {
         ...existing,
         code: typeof b.code === 'string' ? b.code.trim().toUpperCase() : existing.code,
@@ -1160,6 +1232,7 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
         crossMidnight: b.crossMidnight !== undefined ? Boolean(b.crossMidnight) : existing.crossMidnight,
         graceMinutes: b.graceMinutes !== undefined ? Number(b.graceMinutes) : existing.graceMinutes,
         overtimeAllowed: b.overtimeAllowed !== undefined ? Boolean(b.overtimeAllowed) : existing.overtimeAllowed,
+        allowedPunchSources: parsedSources,
         workSiteId: b.workSiteId !== undefined ? (b.workSiteId ? String(b.workSiteId) : undefined) : existing.workSiteId,
         updatedAtUtc: new Date().toISOString(),
       };

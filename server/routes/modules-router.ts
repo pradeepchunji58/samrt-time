@@ -13,6 +13,7 @@ import {
   toInvitationDTO,
   type NationalIdType,
 } from '../modules/invitations.ts';
+import { evaluateCandidateCompleteness } from '../modules/onboarding.ts';
 import {
   evaluateDailyAttendance,
   FIELD_ACTIVITY_CATEGORIES,
@@ -45,17 +46,32 @@ import {
   type PhotoAdjustments,
 } from '../modules/photo-pipeline.ts';
 import { VaultProviderError } from '../modules/document-vault.ts';
+import { renderGenericTableReportPdf } from '../modules/pdf-engine.ts';
 import {
   resolveEmployeeSchedule,
   type ShiftType,
 } from '../modules/scheduling.ts';
 import {
   buildBulkAttendanceGrid,
+  formatHHMM24To12Label,
+  formatUtcToLocalHHMM,
   getBulkCalendarMeta,
   isValidIsoDate,
   saveBulkAttendanceBatch,
   type BulkAttendanceSaveEntryInput,
 } from '../modules/bulk_attendance.ts';
+import {
+  formatUtcTime12h,
+  getTimezoneOffsetLabel,
+  isCheckOutBeforeShiftEnd,
+  resolveEarlyCheckoutMode,
+  resolveEffectivePunchSources,
+  resolveGreetingPeriod,
+  verifyWorkSiteQrToken,
+} from '../modules/attendance-policies.ts';
+import { createAttendanceAppealsRouter } from './attendance-appeals-router.ts';
+import { createAttendanceReportRouter } from './attendance-report-router.ts';
+import { createMySpaceRouter } from './my-space-router.ts';
 import { defaultFeatureFlagsMap } from '../version.ts';
 import {
   collectAllPermissions,
@@ -63,7 +79,9 @@ import {
   defaultOnboardingConfig,
   defaultPhotoSettings,
   type Company,
+  type EmployeeRecord,
   type Role,
+  type WorkSite,
 } from '../store.ts';
 
 export interface RequestPrincipal {
@@ -336,8 +354,241 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
   );
 
   // =========================================================================
-  // TASK R6 & R7: Employee Listing, Export, Role/Project Assignment & Photo Pipeline
+  // TASK C3: Per-user Table Column Preferences, All Employees, Documents
   // =========================================================================
+
+  router.get(
+    '/preferences/table-columns/:tableKey',
+    authMiddleware,
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const tableKey = String(req.params.tableKey || '').trim().slice(0, 120);
+      if (!tableKey) {
+        res.status(400).json({ error: 'tableKey is required', code: 'INVALID_INPUT' });
+        return;
+      }
+      const pref = await ctx.getStore().getTableColumnPreference(p.activeCompanyId, p.userId, tableKey);
+      res.json({
+        tableKey,
+        visibleColumns: pref?.visibleColumns ?? null,
+        columnOrder: pref?.columnOrder ?? null,
+        updatedAtUtc: pref?.updatedAtUtc ?? null,
+      });
+    }),
+  );
+
+  router.put(
+    '/preferences/table-columns/:tableKey',
+    authMiddleware,
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const tableKey = String(req.params.tableKey || '').trim().slice(0, 120);
+      if (!tableKey) {
+        res.status(400).json({ error: 'tableKey is required', code: 'INVALID_INPUT' });
+        return;
+      }
+      const b = req.body ?? {};
+      const visibleColumns = Array.isArray(b.visibleColumns)
+        ? b.visibleColumns.map((x: unknown) => String(x || '').trim()).filter(Boolean)
+        : [];
+      const columnOrder = Array.isArray(b.columnOrder)
+        ? b.columnOrder.map((x: unknown) => String(x || '').trim()).filter(Boolean)
+        : [];
+      const pref = {
+        id: `${p.activeCompanyId}:${p.userId}:${tableKey}`,
+        companyId: p.activeCompanyId,
+        userId: p.userId,
+        tableKey,
+        visibleColumns,
+        columnOrder,
+        updatedAtUtc: new Date().toISOString(),
+      };
+      await ctx.getStore().saveTableColumnPreference(pref);
+      res.json(pref);
+    }),
+  );
+
+  router.delete(
+    '/preferences/table-columns/:tableKey',
+    authMiddleware,
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const tableKey = String(req.params.tableKey || '').trim().slice(0, 120);
+      if (!tableKey) {
+        res.status(400).json({ error: 'tableKey is required', code: 'INVALID_INPUT' });
+        return;
+      }
+      await ctx.getStore().deleteTableColumnPreference(p.activeCompanyId, p.userId, tableKey);
+      res.json({ ok: true, tableKey });
+    }),
+  );
+
+  function parseMultiFilterParam(raw: unknown): string[] {
+    if (Array.isArray(raw)) {
+      return raw.flatMap((v) => String(v || '').split(',')).map((s) => s.trim()).filter(Boolean);
+    }
+    if (typeof raw === 'string') {
+      return raw.split(',').map((s) => s.trim()).filter(Boolean);
+    }
+    return [];
+  }
+
+  function safeDecryptSensitive(cipherText: string, maskedFallback: string): string {
+    try {
+      const dec = ctx.cipher.decrypt(cipherText);
+      return dec || maskedFallback;
+    } catch {
+      return maskedFallback;
+    }
+  }
+
+  function filterAndSortEmployees(params: {
+    principal: RequestPrincipal;
+    allInCompany: EmployeeRecord[];
+    matched: EmployeeRecord[];
+    sites: WorkSite[];
+    workSiteIds: string[];
+    departments: string[];
+    sortBy: string;
+    sortDir: 'asc' | 'desc';
+  }): { forbidden: boolean; rows: EmployeeRecord[]; siteMap: Map<string, WorkSite> } {
+    const { principal: p, allInCompany, matched, sites, workSiteIds, departments, sortBy, sortDir } = params;
+    const siteMap = new Map(sites.map((s) => [s.id, s]));
+    const visibleSet = getVisibleTeamUserIds(p, allInCompany);
+    const allowedProjects = getAllowedProjectIds(p, allInCompany);
+    if (workSiteIds.length > 0 && allowedProjects && workSiteIds.some((id) => !allowedProjects.has(id))) {
+      return { forbidden: true, rows: [], siteMap };
+    }
+    const wsFilterSet = workSiteIds.length > 0 ? new Set(workSiteIds) : null;
+    const deptFilterSet = departments.length > 0 ? new Set(departments.map((d) => d.toLowerCase())) : null;
+
+    const filtered = matched.filter((e) => {
+      if (visibleSet && !visibleSet.has(e.userId)) return false;
+      if (allowedProjects) {
+        const inAllowed =
+          allowedProjects.has(e.workSiteId) ||
+          (Array.isArray(e.assignedProjectIds) && e.assignedProjectIds.some((pid) => allowedProjects.has(pid)));
+        if (!inAllowed && e.userId !== p.userId) return false;
+      }
+      if (wsFilterSet) {
+        const matchesWs =
+          wsFilterSet.has(e.workSiteId) ||
+          (Array.isArray(e.assignedProjectIds) && e.assignedProjectIds.some((pid) => wsFilterSet.has(pid)));
+        if (!matchesWs) return false;
+      }
+      if (deptFilterSet && !deptFilterSet.has((e.department || '').toLowerCase())) return false;
+      return true;
+    });
+
+    const dir = sortDir === 'desc' ? -1 : 1;
+    const sorted = [...filtered].sort((a, b) => {
+      let va = '';
+      let vb = '';
+      if (sortBy === 'employeeCode') {
+        va = (a.employeeCode || a.userId || '').toLowerCase();
+        vb = (b.employeeCode || b.userId || '').toLowerCase();
+      } else if (sortBy === 'projectName') {
+        va = (siteMap.get(a.workSiteId)?.name || a.workSiteId || '').toLowerCase();
+        vb = (siteMap.get(b.workSiteId)?.name || b.workSiteId || '').toLowerCase();
+      } else if (sortBy === 'department') {
+        va = `${a.department || ''} ${a.role}`.toLowerCase();
+        vb = `${b.department || ''} ${b.role}`.toLowerCase();
+      } else if (sortBy === 'role') {
+        va = (a.role || '').toLowerCase();
+        vb = (b.role || '').toLowerCase();
+      } else if (sortBy === 'designation') {
+        va = (a.designation || a.jobTitle || '').toLowerCase();
+        vb = (b.designation || b.jobTitle || '').toLowerCase();
+      } else if (sortBy === 'email') {
+        va = (a.email || '').toLowerCase();
+        vb = (b.email || '').toLowerCase();
+      } else if (sortBy === 'active') {
+        va = a.active ? '1' : '0';
+        vb = b.active ? '1' : '0';
+      } else if (sortBy === 'createdAtUtc') {
+        va = a.createdAtUtc || '';
+        vb = b.createdAtUtc || '';
+      } else {
+        va = (a.fullName || '').toLowerCase();
+        vb = (b.fullName || '').toLowerCase();
+      }
+      if (va < vb) return -1 * dir;
+      if (va > vb) return 1 * dir;
+      return 0;
+    });
+
+    return { forbidden: false, rows: sorted, siteMap };
+  }
+
+  const EMPLOYEE_EXPORT_COLUMNS: Record<
+    string,
+    { header: string; weight: number; getValue: (e: EmployeeRecord, siteMap: Map<string, WorkSite>, canViewSensitive: boolean, canUnmaskPhone: boolean) => string }
+  > = {
+    employeeCode: {
+      header: 'Employee ID',
+      weight: 1.0,
+      getValue: (e) => e.employeeCode || e.userId,
+    },
+    fullName: {
+      header: 'Employee Name',
+      weight: 1.8,
+      getValue: (e) => (e.fullNameAr ? `${e.fullName} (${e.fullNameAr})` : e.fullName),
+    },
+    workSiteName: {
+      header: 'Project',
+      weight: 1.3,
+      getValue: (e, siteMap) => siteMap.get(e.workSiteId)?.name || e.workSiteId,
+    },
+    departmentRole: {
+      header: 'Department / Role',
+      weight: 1.4,
+      getValue: (e) => `${e.department} / ${e.role}`,
+    },
+    nationalId: {
+      header: 'Iqama ID',
+      weight: 1.15,
+      getValue: (e, _sm, canViewSensitive) =>
+        canViewSensitive ? safeDecryptSensitive(e.nationalIdEncrypted, e.nationalIdMasked) : e.nationalIdMasked,
+    },
+    mobile: {
+      header: 'Mobile Number',
+      weight: 1.15,
+      getValue: (e, _sm, _cvs, canUnmaskPhone) =>
+        canUnmaskPhone ? safeDecryptSensitive(e.mobileEncrypted, e.mobileMasked) : e.mobileMasked,
+    },
+    email: {
+      header: 'Email',
+      weight: 1.5,
+      getValue: (e) => e.email,
+    },
+    designation: {
+      header: 'Designation',
+      weight: 1.2,
+      getValue: (e) => e.designation || e.jobTitle || '—',
+    },
+    employeeType: {
+      header: 'Personnel Type',
+      weight: 0.9,
+      getValue: (e) => e.employeeType || 'TDC',
+    },
+    photoStatus: {
+      header: 'Photo Status',
+      weight: 0.9,
+      getValue: (e) => e.photoStatus || 'none',
+    },
+    consent: {
+      header: 'Consent',
+      weight: 1.0,
+      getValue: (e) => `${e.consentVersion} · ${e.consentRecordedAtUtc.slice(0, 10)}`,
+    },
+    active: {
+      header: 'Status',
+      weight: 0.75,
+      getValue: (e) => (e.active ? 'Active' : 'Inactive'),
+    },
+  };
+
+  const DEFAULT_EMPLOYEE_COLUMNS = ['employeeCode', 'fullName', 'workSiteName', 'departmentRole', 'nationalId', 'mobile'];
 
   router.get(
     '/employees',
@@ -350,29 +601,36 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       const store = ctx.getStore();
       const rawQuery = typeof req.query.q === 'string' ? req.query.q : typeof req.query.search === 'string' ? req.query.search : '';
       const q = rawQuery.trim();
-      const workSiteFilter =
-        typeof req.query.workSiteId === 'string' && req.query.workSiteId.trim()
-          ? req.query.workSiteId.trim()
-          : '';
+      const singleSite = typeof req.query.workSiteId === 'string' && req.query.workSiteId.trim() ? [req.query.workSiteId.trim()] : [];
+      const workSiteIds = Array.from(new Set([...singleSite, ...parseMultiFilterParam(req.query.workSiteIds)]));
+      const departments = parseMultiFilterParam(req.query.departments);
+      const sortBy = typeof req.query.sortBy === 'string' ? req.query.sortBy.trim() : 'fullName';
+      const sortDir = req.query.sortDir === 'desc' ? 'desc' : 'asc';
       const searchHash = q ? ctx.cipher.searchHash(q) : '';
-      const allInCompany = await store.listEmployees(cid, '', '');
-      const visibleSet = getVisibleTeamUserIds(p, allInCompany);
-      const allowedProjects = getAllowedProjectIds(p, allInCompany);
-      if (workSiteFilter && allowedProjects && !allowedProjects.has(workSiteFilter)) {
+
+      const [allInCompany, matched, sites] = await Promise.all([
+        store.listEmployees(cid, '', ''),
+        store.listEmployees(cid, q, searchHash),
+        store.listWorkSites(cid),
+      ]);
+      const { forbidden, rows, siteMap } = filterAndSortEmployees({
+        principal: p,
+        allInCompany,
+        matched,
+        sites,
+        workSiteIds,
+        departments,
+        sortBy,
+        sortDir,
+      });
+      if (forbidden) {
         res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
         return;
       }
-      const rows = (await store.listEmployees(cid, q, searchHash)).filter((e) => {
-        if (visibleSet && !visibleSet.has(e.userId)) return false;
-        if (allowedProjects) {
-          const inAllowed =
-            allowedProjects.has(e.workSiteId) ||
-            (Array.isArray(e.assignedProjectIds) && e.assignedProjectIds.some((pid) => allowedProjects.has(pid)));
-          if (!inAllowed && e.userId !== p.userId) return false;
-        }
-        if (workSiteFilter && e.workSiteId !== workSiteFilter) return false;
-        return true;
-      });
+
+      const canViewSensitive = p.permissions.includes('*') || p.permissions.includes('employees:view_sensitive');
+      const canUnmaskPhone = canViewSensitive || p.permissions.includes('employees:unmask_phone');
+
       const items = rows.map((e) => ({
         id: e.id,
         companyId: e.companyId,
@@ -386,7 +644,10 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         contractorId: e.contractorId ?? null,
         assignedProjectIds: e.assignedProjectIds,
         department: e.department,
+        jobTitle: e.jobTitle,
+        designation: e.designation || e.jobTitle || '',
         workSiteId: e.workSiteId,
+        workSiteName: siteMap.get(e.workSiteId)?.name || e.workSiteId,
         managerId: e.managerId,
         joiningDate: e.joiningDate,
         shiftId: e.shiftId,
@@ -400,13 +661,16 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         photoUpdatedAtUtc: e.photoUpdatedAtUtc,
         photoChinCropRatio: e.photoChinCropRatio,
         nationalIdMasked: e.nationalIdMasked,
+        ...(canViewSensitive ? { nationalId: safeDecryptSensitive(e.nationalIdEncrypted, e.nationalIdMasked) } : {}),
         mobileMasked: e.mobileMasked,
+        ...(canUnmaskPhone ? { mobile: safeDecryptSensitive(e.mobileEncrypted, e.mobileMasked) } : {}),
         consentRecordedAtUtc: e.consentRecordedAtUtc,
         consentVersion: e.consentVersion,
         retentionUntilUtc: e.retentionUntilUtc,
         active: e.active,
+        createdAtUtc: e.createdAtUtc,
       }));
-      res.json({ items });
+      res.json({ items, canViewSensitive, canUnmaskPhone });
     }),
   );
 
@@ -420,52 +684,393 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       const cid = p.activeCompanyId;
       const store = ctx.getStore();
       const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
-      const workSiteFilter = typeof req.query.workSiteId === 'string' ? req.query.workSiteId.trim() : '';
+      const singleSite = typeof req.query.workSiteId === 'string' && req.query.workSiteId.trim() ? [req.query.workSiteId.trim()] : [];
+      const workSiteIds = Array.from(new Set([...singleSite, ...parseMultiFilterParam(req.query.workSiteIds)]));
+      const departments = parseMultiFilterParam(req.query.departments);
+      const sortBy = typeof req.query.sortBy === 'string' ? req.query.sortBy.trim() : 'fullName';
+      const sortDir = req.query.sortDir === 'desc' ? 'desc' : 'asc';
+      const requestedCols = parseMultiFilterParam(req.query.columns).filter((k) => Boolean(EMPLOYEE_EXPORT_COLUMNS[k]));
+      const colKeys = requestedCols.length > 0 ? requestedCols : DEFAULT_EMPLOYEE_COLUMNS;
       const searchHash = q ? ctx.cipher.searchHash(q) : '';
+
       const [allInCompany, matched, sites] = await Promise.all([
         store.listEmployees(cid, '', ''),
         store.listEmployees(cid, q, searchHash),
         store.listWorkSites(cid),
       ]);
-      const allowedProjects = getAllowedProjectIds(p, allInCompany);
-      const visibleSet = getVisibleTeamUserIds(p, allInCompany);
-      if (workSiteFilter && allowedProjects && !allowedProjects.has(workSiteFilter)) {
+      const { forbidden, rows: filtered, siteMap } = filterAndSortEmployees({
+        principal: p,
+        allInCompany,
+        matched,
+        sites,
+        workSiteIds,
+        departments,
+        sortBy,
+        sortDir,
+      });
+      if (forbidden) {
         res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
         return;
       }
-      const siteMap = new Map(sites.map((s) => [s.id, s]));
-      const filtered = matched.filter((e) => {
-        if (visibleSet && !visibleSet.has(e.userId)) return false;
-        if (allowedProjects) {
-          const inAllowed =
-            allowedProjects.has(e.workSiteId) ||
-            (Array.isArray(e.assignedProjectIds) && e.assignedProjectIds.some((pid) => allowedProjects.has(pid)));
-          if (!inAllowed && e.userId !== p.userId) return false;
-        }
-        if (workSiteFilter && e.workSiteId !== workSiteFilter) return false;
-        return true;
-      });
-      const headers = ['EmployeeCode', 'FullName', 'Email', 'Role', 'EmployeeType', 'Department', 'ProjectId', 'ProjectName', 'PhotoStatus', 'Active'];
+
+      const canViewSensitive = p.permissions.includes('*') || p.permissions.includes('employees:view_sensitive');
+      const canUnmaskPhone = canViewSensitive || p.permissions.includes('employees:unmask_phone');
+      const headers = colKeys.map((k) => EMPLOYEE_EXPORT_COLUMNS[k].header);
       const lines = [
-        headers.join(','),
+        headers.map((h) => csvEscape(h)).join(','),
         ...filtered.map((e) =>
-          [
-            csvEscape(e.employeeCode || e.userId),
-            csvEscape(e.fullName),
-            csvEscape(e.email),
-            csvEscape(e.role),
-            csvEscape(e.employeeType ?? 'TDC'),
-            csvEscape(e.department),
-            csvEscape(e.workSiteId),
-            csvEscape(siteMap.get(e.workSiteId)?.name || ''),
-            csvEscape(e.photoStatus ?? 'none'),
-            csvEscape(e.active),
-          ].join(','),
+          colKeys
+            .map((k) => csvEscape(EMPLOYEE_EXPORT_COLUMNS[k].getValue(e, siteMap, canViewSensitive, canUnmaskPhone)))
+            .join(','),
         ),
       ];
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
       res.setHeader('Content-Disposition', `attachment; filename="employees-${new Date().toISOString().slice(0, 10)}.csv"`);
       res.send(lines.join('\n'));
+    }),
+  );
+
+  router.get(
+    '/employees/pdf',
+    authMiddleware,
+    requireModule('employees'),
+    requirePermission('employees:read'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const store = ctx.getStore();
+      const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+      const singleSite = typeof req.query.workSiteId === 'string' && req.query.workSiteId.trim() ? [req.query.workSiteId.trim()] : [];
+      const workSiteIds = Array.from(new Set([...singleSite, ...parseMultiFilterParam(req.query.workSiteIds)]));
+      const departments = parseMultiFilterParam(req.query.departments);
+      const sortBy = typeof req.query.sortBy === 'string' ? req.query.sortBy.trim() : 'fullName';
+      const sortDir = req.query.sortDir === 'desc' ? 'desc' : 'asc';
+      const requestedCols = parseMultiFilterParam(req.query.columns).filter((k) => Boolean(EMPLOYEE_EXPORT_COLUMNS[k]));
+      const colKeys = requestedCols.length > 0 ? requestedCols : DEFAULT_EMPLOYEE_COLUMNS;
+      const searchHash = q ? ctx.cipher.searchHash(q) : '';
+
+      const [company, allInCompany, matched, sites] = await Promise.all([
+        store.getCompanyById(cid),
+        store.listEmployees(cid, '', ''),
+        store.listEmployees(cid, q, searchHash),
+        store.listWorkSites(cid),
+      ]);
+      if (!company) {
+        res.status(404).json({ error: 'Company not found', code: 'NOT_FOUND' });
+        return;
+      }
+      const { forbidden, rows: filtered, siteMap } = filterAndSortEmployees({
+        principal: p,
+        allInCompany,
+        matched,
+        sites,
+        workSiteIds,
+        departments,
+        sortBy,
+        sortDir,
+      });
+      if (forbidden) {
+        res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
+
+      const canViewSensitive = p.permissions.includes('*') || p.permissions.includes('employees:view_sensitive');
+      const canUnmaskPhone = canViewSensitive || p.permissions.includes('employees:unmask_phone');
+      const filterParts = [
+        workSiteIds.length > 0 ? `Projects: ${workSiteIds.map((id) => siteMap.get(id)?.name || id).join(', ')}` : 'Projects: All',
+        departments.length > 0 ? `Departments: ${departments.join(', ')}` : 'Departments: All',
+        q ? `Search: "${q}"` : '',
+      ].filter(Boolean);
+
+      const pdfBuffer = await renderGenericTableReportPdf({
+        company,
+        fileStorage: ctx.fileStorage,
+        title: 'Employee Directory Report',
+        subtitle: `Total Employees: ${filtered.length}`,
+        filtersSummary: filterParts.join(' · '),
+        preparedBy: p.fullName,
+        paperSize: 'A4',
+        orientation: colKeys.length >= 6 ? 'landscape' : 'portrait',
+        columns: colKeys.map((k) => ({
+          key: k,
+          header: EMPLOYEE_EXPORT_COLUMNS[k].header,
+          widthWeight: EMPLOYEE_EXPORT_COLUMNS[k].weight,
+          align: 'left',
+        })),
+        rows: filtered.map((e) => {
+          const out: Record<string, string> = {};
+          for (const k of colKeys) {
+            out[k] = EMPLOYEE_EXPORT_COLUMNS[k].getValue(e, siteMap, canViewSensitive, canUnmaskPhone);
+          }
+          return out;
+        }),
+        footerNote: canViewSensitive ? 'Confidential — Sensitive IDs Authorized' : 'Official Employee Directory (IDs Masked)',
+      });
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `inline; filename="employees-${new Date().toISOString().slice(0, 10)}.pdf"`);
+      res.send(pdfBuffer);
+    }),
+  );
+
+  const EXCLUDED_DOC_TYPES_IN_DOCS_PAGE = new Set([
+    'profile_photo_original',
+    'profile_photo',
+    'photo',
+    'system_logo',
+    'onboarding_internal',
+  ]);
+
+  router.get(
+    '/employees/documents-overview',
+    authMiddleware,
+    requireModule('employees'),
+    requirePermission('employees:read'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const store = ctx.getStore();
+      const singleSite = typeof req.query.workSiteId === 'string' && req.query.workSiteId.trim() ? [req.query.workSiteId.trim()] : [];
+      const workSiteIds = Array.from(new Set([...singleSite, ...parseMultiFilterParam(req.query.workSiteIds)]));
+      const filterEmpId = typeof req.query.employeeId === 'string' ? req.query.employeeId.trim() : '';
+      const filterDocType = typeof req.query.docType === 'string' ? req.query.docType.trim().toLowerCase() : '';
+      const filterStatus = typeof req.query.reviewStatus === 'string' ? req.query.reviewStatus.trim().toLowerCase() : '';
+      const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+
+      const [employees, sites, storedDocs] = await Promise.all([
+        store.listEmployees(cid, '', ''),
+        store.listWorkSites(cid),
+        store.listStoredDocuments(cid),
+      ]);
+      const siteMap = new Map(sites.map((s) => [s.id, s]));
+      const visibleSet = getVisibleTeamUserIds(p, employees);
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      if (workSiteIds.length > 0 && allowedProjects && workSiteIds.some((id) => !allowedProjects.has(id))) {
+        res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
+
+      const empByAnyId = new Map<string, EmployeeRecord>();
+      for (const emp of employees) {
+        empByAnyId.set(emp.id, emp);
+        empByAnyId.set(emp.userId, emp);
+      }
+
+      const wsFilterSet = workSiteIds.length > 0 ? new Set(workSiteIds) : null;
+      const seenDocIds = new Set<string>();
+      const items: Array<{
+        id: string;
+        employeeId: string;
+        employeeUserId: string;
+        employeeCode?: string;
+        employeeName: string;
+        department: string;
+        workSiteId: string;
+        workSiteName: string;
+        docType: string;
+        originalName: string;
+        mimeType: string;
+        sizeBytes: number;
+        uploadedAtUtc: string;
+        reviewStatus: 'pending' | 'approved' | 'rejected';
+        reviewComment?: string;
+        reviewedByName?: string;
+        reviewedAtUtc?: string;
+        url: string;
+      }> = [];
+
+      const isEmpAllowed = (emp: EmployeeRecord): boolean => {
+        if (visibleSet && !visibleSet.has(emp.userId)) return false;
+        if (allowedProjects) {
+          const inAllowed =
+            allowedProjects.has(emp.workSiteId) ||
+            (Array.isArray(emp.assignedProjectIds) && emp.assignedProjectIds.some((pid) => allowedProjects.has(pid)));
+          if (!inAllowed && emp.userId !== p.userId) return false;
+        }
+        if (wsFilterSet) {
+          const inWs =
+            wsFilterSet.has(emp.workSiteId) ||
+            (Array.isArray(emp.assignedProjectIds) && emp.assignedProjectIds.some((pid) => wsFilterSet.has(pid)));
+          if (!inWs) return false;
+        }
+        if (filterEmpId && emp.id !== filterEmpId && emp.userId !== filterEmpId) return false;
+        return true;
+      };
+
+      for (const d of storedDocs) {
+        const cleanType = (d.docType || '').trim().toLowerCase();
+        if (!cleanType || EXCLUDED_DOC_TYPES_IN_DOCS_PAGE.has(cleanType) || cleanType.startsWith('system_')) continue;
+        const emp = empByAnyId.get(d.employeeId);
+        if (!emp || !isEmpAllowed(emp)) continue;
+        seenDocIds.add(d.legacyFileId || d.id);
+        seenDocIds.add(d.id);
+        items.push({
+          id: d.id,
+          employeeId: emp.id,
+          employeeUserId: emp.userId,
+          employeeCode: emp.employeeCode,
+          employeeName: emp.fullName,
+          department: emp.department,
+          workSiteId: emp.workSiteId,
+          workSiteName: siteMap.get(emp.workSiteId)?.name || emp.workSiteId,
+          docType: d.docType,
+          originalName: d.originalName,
+          mimeType: d.mimeType,
+          sizeBytes: d.sizeBytes,
+          uploadedAtUtc: d.uploadedAtUtc,
+          reviewStatus: d.reviewStatus || 'pending',
+          reviewComment: d.reviewComment,
+          reviewedByName: d.reviewedByName,
+          reviewedAtUtc: d.reviewedAtUtc,
+          url: `/api/v1/employees/${encodeURIComponent(emp.id)}/documents/${encodeURIComponent(d.id)}`,
+        });
+      }
+
+      for (const emp of employees) {
+        if (!isEmpAllowed(emp)) continue;
+        const prof = ctx.mobile.getOrCreateProfile(cid, emp);
+        for (const md of prof.documents) {
+          const cleanType = (md.kind || '').trim().toLowerCase();
+          if (!cleanType || EXCLUDED_DOC_TYPES_IN_DOCS_PAGE.has(cleanType)) continue;
+          if (seenDocIds.has(md.fileId) || seenDocIds.has(md.id)) continue;
+          seenDocIds.add(md.fileId);
+          items.push({
+            id: md.fileId,
+            employeeId: emp.id,
+            employeeUserId: emp.userId,
+            employeeCode: emp.employeeCode,
+            employeeName: emp.fullName,
+            department: emp.department,
+            workSiteId: emp.workSiteId,
+            workSiteName: siteMap.get(emp.workSiteId)?.name || emp.workSiteId,
+            docType: md.kind,
+            originalName: md.fileName,
+            mimeType: md.mimeType,
+            sizeBytes: md.sizeBytes,
+            uploadedAtUtc: md.uploadedAtUtc,
+            reviewStatus: 'pending',
+            url: `/api/v1/employees/${encodeURIComponent(emp.id)}/documents/${encodeURIComponent(md.fileId)}`,
+          });
+        }
+      }
+
+      const filtered = items
+        .filter((item) => {
+          if (filterDocType && item.docType.toLowerCase() !== filterDocType) return false;
+          if (filterStatus && item.reviewStatus !== filterStatus) return false;
+          if (q) {
+            const hay = `${item.employeeName} ${item.employeeCode || ''} ${item.originalName} ${item.docType} ${item.workSiteName}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => b.uploadedAtUtc.localeCompare(a.uploadedAtUtc));
+
+      res.json({ items: filtered });
+    }),
+  );
+
+  router.post(
+    '/employees/:employeeId/documents/:docId/review',
+    authMiddleware,
+    requireModule('employees'),
+    requirePermission('employees:write'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const targetKey = String(req.params.employeeId || '').trim();
+      const docId = String(req.params.docId || '').trim();
+      const decisionRaw = String(req.body?.decision || '').trim().toLowerCase();
+      const comment = typeof req.body?.comment === 'string' ? req.body.comment.trim() : '';
+      if (decisionRaw !== 'approve' && decisionRaw !== 'reject') {
+        res.status(400).json({ error: 'decision must be approve or reject', code: 'INVALID_DECISION' });
+        return;
+      }
+      const nextStatus = decisionRaw === 'approve' ? ('approved' as const) : ('rejected' as const);
+      if (nextStatus === 'rejected' && !comment) {
+        res.status(400).json({ error: 'Rejection reason is required', code: 'COMMENT_REQUIRED' });
+        return;
+      }
+      const store = ctx.getStore();
+      const employees = await store.listEmployees(cid, '', '');
+      const emp = employees.find((e) => e.id === targetKey || e.userId === targetKey);
+      if (!emp) {
+        res.status(404).json({ error: 'Employee not found', code: 'NOT_FOUND' });
+        return;
+      }
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      if (
+        allowedProjects &&
+        !allowedProjects.has(emp.workSiteId) &&
+        !(Array.isArray(emp.assignedProjectIds) && emp.assignedProjectIds.some((pid) => allowedProjects.has(pid)))
+      ) {
+        res.status(403).json({ error: 'Cross-project document review denied', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const existingStored =
+        (await store.getStoredDocumentById(cid, docId)) ??
+        (await store.getStoredDocumentByLegacyFileId(cid, docId));
+      let stored: import('../modules/document-vault.ts').StoredDocumentRecord;
+      if (existingStored) {
+        stored = {
+          ...existingStored,
+          reviewStatus: nextStatus,
+          reviewComment: comment || undefined,
+          reviewedBy: p.userId,
+          reviewedByName: p.fullName,
+          reviewedAtUtc: nowIso,
+        };
+        await store.updateStoredDocument(stored);
+      } else {
+        const prof = ctx.mobile.getOrCreateProfile(cid, emp);
+        const md = prof.documents.find((d) => d.fileId === docId || d.id === docId);
+        if (!md) {
+          res.status(404).json({ error: 'Document not found for employee', code: 'NOT_FOUND' });
+          return;
+        }
+        stored = {
+          id: md.fileId,
+          companyId: cid,
+          employeeId: emp.userId,
+          legacyFileId: md.fileId,
+          docType: md.kind,
+          provider: 'builtin',
+          providerRef: md.fileId,
+          originalName: md.fileName,
+          mimeType: md.mimeType,
+          sizeBytes: md.sizeBytes,
+          checksumSha256: '',
+          uploaderUserId: emp.userId,
+          uploadedAtUtc: md.uploadedAtUtc,
+          reviewStatus: nextStatus,
+          reviewComment: comment || undefined,
+          reviewedBy: p.userId,
+          reviewedByName: p.fullName,
+          reviewedAtUtc: nowIso,
+        };
+        await store.createStoredDocument(stored);
+      }
+
+      await store.appendAudit({
+        companyId: cid,
+        actorUserId: p.userId,
+        actorRole: p.role,
+        action: `employees.document_${nextStatus}`,
+        targetType: 'stored_document',
+        targetId: stored.id,
+        summary: `${nextStatus === 'approved' ? 'Approved' : 'Rejected'} ${stored.docType} (${stored.originalName}) for ${emp.fullName}`,
+        reason: comment || undefined,
+      });
+
+      res.json({
+        id: stored.id,
+        employeeId: emp.id,
+        reviewStatus: stored.reviewStatus,
+        reviewComment: stored.reviewComment,
+        reviewedByName: stored.reviewedByName,
+        reviewedAtUtc: stored.reviewedAtUtc,
+      });
     }),
   );
 
@@ -528,7 +1133,7 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       if (nextEmployeeType === 'Contractor') {
         const custodies = await store.listAssetCustodies(cid);
         const primaryCustodies = custodies.filter(
-          (c) => !c.returnedAtUtc && (c.primaryEmployeeId === emp.id || c.primaryEmployeeId === emp.userId),
+          (c) => c.status === 'active' && !c.returnedAtUtc && (c.primaryEmployeeId === emp.id || c.primaryEmployeeId === emp.userId),
         );
         if (primaryCustodies.length > 0) {
           res.status(409).json({
@@ -544,6 +1149,7 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         const custodies = await store.listAssetCustodies(cid);
         const heldCustodies = custodies.filter(
           (c) =>
+            c.status === 'active' &&
             !c.returnedAtUtc &&
             (c.primaryEmployeeId === emp.id ||
               c.primaryEmployeeId === emp.userId ||
@@ -558,7 +1164,7 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
             const a = assetMap.get(c.assetId);
             return {
               id: c.assetId,
-              assetTag: a?.assetTag ?? c.assetTag,
+              assetTag: a?.tag ?? c.assetTag,
               description: a?.description ?? '',
               custodyNumber: c.handoverNumber,
               role:
@@ -587,7 +1193,7 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
           projectMoveReasonNote = reasonRaw;
           const nowIso = new Date().toISOString();
           for (const oa of outstandingAssets) {
-            await store.createAssetActivity({
+            await store.appendAssetActivity({
               id: uuidv7(),
               companyId: cid,
               assetId: oa.id,
@@ -679,12 +1285,13 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       const storedDocs = (await store.listStoredDocuments(cid)).filter(
         (d) =>
           (d.employeeId === emp.id || d.employeeId === emp.userId) &&
-          d.docType !== 'profile_photo_original',
+          !EXCLUDED_DOC_TYPES_IN_DOCS_PAGE.has((d.docType || '').trim().toLowerCase()) &&
+          !(d.docType || '').trim().toLowerCase().startsWith('system_'),
       );
       const seenIds = new Set<string>(storedDocs.map((d) => d.legacyFileId || d.id));
       const profile = ctx.mobile.getOrCreateProfile(cid, emp);
       const legacyItems = profile.documents
-        .filter((d) => !seenIds.has(d.fileId))
+        .filter((d) => !seenIds.has(d.fileId) && !EXCLUDED_DOC_TYPES_IN_DOCS_PAGE.has((d.kind || '').trim().toLowerCase()))
         .map((d) => ({
           id: d.fileId,
           employeeId: emp.id,
@@ -694,6 +1301,7 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
           mimeType: d.mimeType,
           sizeBytes: d.sizeBytes,
           uploadedAtUtc: d.uploadedAtUtc,
+          reviewStatus: 'pending' as const,
           url: `/api/v1/employees/${encodeURIComponent(emp.id)}/documents/${encodeURIComponent(d.fileId)}`,
         }));
       const items = [
@@ -707,6 +1315,10 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
           sizeBytes: d.sizeBytes,
           checksumSha256: d.checksumSha256,
           uploadedAtUtc: d.uploadedAtUtc,
+          reviewStatus: d.reviewStatus || ('pending' as const),
+          reviewComment: d.reviewComment,
+          reviewedByName: d.reviewedByName,
+          reviewedAtUtc: d.reviewedAtUtc,
           url: `/api/v1/employees/${encodeURIComponent(emp.id)}/documents/${encodeURIComponent(d.id)}`,
         })),
         ...legacyItems,
@@ -1766,7 +2378,17 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
     requireModule('invitations'),
     requirePermission('invitations:read'),
     asyncHandler(async (req, res) => {
-      const items = ctx.invitations.listByCompany(req.principal!.activeCompanyId);
+      const cid = req.principal!.activeCompanyId;
+      const list = ctx.invitations.listByCompany(cid);
+      const items = list.map((inv) => {
+        const sub = ctx.onboarding.getSubmission(cid, inv.id);
+        const comp = evaluateCandidateCompleteness(inv, sub);
+        return {
+          ...inv,
+          completenessPercent: comp.completenessPercent,
+          missingItems: comp.missingItems,
+        };
+      });
       res.json({ items });
     }),
   );
@@ -2258,6 +2880,112 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
   );
 
   router.get(
+    '/onboarding/dashboard',
+    authMiddleware,
+    requireModule('invitations'),
+    requirePermission('invitations:read'),
+    asyncHandler(async (req, res) => {
+      const cid = req.principal!.activeCompanyId;
+      const filterSiteId = typeof req.query.workSiteId === 'string' ? req.query.workSiteId.trim() : '';
+      const [sites, invitations] = await Promise.all([
+        ctx.getStore().listWorkSites(cid),
+        Promise.resolve(ctx.invitations.listByCompany(cid)),
+      ]);
+      const siteMap = new Map(sites.map((s) => [s.id, s.name]));
+
+      const kpis = {
+        invited: 0,
+        inProgress: 0,
+        readyForReview: 0,
+        approved: 0,
+        rejectedOrExpired: 0,
+        total: 0,
+      };
+      const incompleteBreakdown = {
+        missingDoc: 0,
+        missingPhoto: 0,
+        missingFields: 0,
+      };
+      const projectMap = new Map<
+        string,
+        {
+          workSiteId: string;
+          workSiteName: string;
+          invited: number;
+          inProgress: number;
+          readyForReview: number;
+          approved: number;
+          rejectedOrExpired: number;
+          total: number;
+        }
+      >();
+      const statusCounts = new Map<string, number>();
+
+      for (const inv of invitations) {
+        const sub = ctx.onboarding.getSubmission(cid, inv.id);
+        const siteId = sub?.workSiteId || inv.workSiteId || 'unassigned';
+        if (filterSiteId && siteId !== filterSiteId) continue;
+
+        const siteName = siteMap.get(siteId) || (siteId === 'unassigned' ? 'Unassigned' : siteId);
+        if (!projectMap.has(siteId)) {
+          projectMap.set(siteId, {
+            workSiteId: siteId,
+            workSiteName: siteName,
+            invited: 0,
+            inProgress: 0,
+            readyForReview: 0,
+            approved: 0,
+            rejectedOrExpired: 0,
+            total: 0,
+          });
+        }
+        const proj = projectMap.get(siteId)!;
+        proj.total += 1;
+        kpis.total += 1;
+
+        const comp = evaluateCandidateCompleteness(inv, sub);
+        const effectiveStatus = inv.status;
+        statusCounts.set(effectiveStatus, (statusCounts.get(effectiveStatus) ?? 0) + 1);
+
+        if (inv.status === 'Approved' || sub?.status === 'Approved') {
+          kpis.approved += 1;
+          proj.approved += 1;
+        } else if (
+          inv.status === 'Rejected' ||
+          inv.status === 'Revoked' ||
+          inv.status === 'Expired' ||
+          sub?.status === 'Rejected'
+        ) {
+          kpis.rejectedOrExpired += 1;
+          proj.rejectedOrExpired += 1;
+        } else if (sub && (sub.status === 'Submitted' || (sub.status !== 'Draft' && sub.status !== 'ChangesRequested' && comp.completenessPercent === 100))) {
+          kpis.readyForReview += 1;
+          proj.readyForReview += 1;
+        } else if (inv.status === 'Verified' || inv.status === 'ChangesRequested' || Boolean(sub)) {
+          kpis.inProgress += 1;
+          proj.inProgress += 1;
+          if (comp.missingDoc) incompleteBreakdown.missingDoc += 1;
+          if (comp.missingPhoto) incompleteBreakdown.missingPhoto += 1;
+          if (comp.missingFields) incompleteBreakdown.missingFields += 1;
+        } else {
+          kpis.invited += 1;
+          proj.invited += 1;
+          if (comp.missingDoc) incompleteBreakdown.missingDoc += 1;
+          if (comp.missingPhoto) incompleteBreakdown.missingPhoto += 1;
+          if (comp.missingFields) incompleteBreakdown.missingFields += 1;
+        }
+      }
+
+      res.json({
+        kpis,
+        incompleteBreakdown,
+        byProject: Array.from(projectMap.values()).sort((a, b) => b.total - a.total),
+        byStatus: Array.from(statusCounts.entries()).map(([status, count]) => ({ status, count })),
+      });
+    }),
+  );
+
+  router.get(
     '/onboarding-reviews',
     authMiddleware,
     requireModule('invitations'),
@@ -2267,9 +2995,14 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       const submissions = ctx.onboarding.listByCompany(cid);
       const items = submissions.map((s) => {
         const inv = ctx.invitations.getById(cid, s.invitationId);
+        const comp = evaluateCandidateCompleteness(inv, s);
         return {
-          submission: s,
-          invitation: inv ? toInvitationDTO(inv) : null,
+          submission: {
+            ...s,
+            completenessPercent: comp.completenessPercent,
+            missingItems: comp.missingItems,
+          },
+          invitation: inv ? { ...toInvitationDTO(inv), completenessPercent: comp.completenessPercent, missingItems: comp.missingItems } : null,
         };
       });
       res.json({ items });
@@ -3117,6 +3850,225 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
     }),
   );
 
+  router.get(
+    '/attendance/my-status',
+    authMiddleware,
+    requireModule('attendance'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const store = ctx.getStore();
+      const [company, allSites, employees, shifts, openAttendance, allAppeals, empAttendance] = await Promise.all([
+        store.getCompanyById(cid),
+        store.listWorkSites(cid),
+        store.listEmployees(cid, '', ''),
+        store.listCompanyShifts(cid),
+        store.findOpenAttendance(cid, p.userId),
+        store.listAttendanceAppeals(cid),
+        store.listAttendance(cid, p.userId),
+      ]);
+
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      const visibleSites = allowedProjects ? allSites.filter((s) => allowedProjects.has(s.id)) : allSites;
+      const currentEmp = employees.find((e) => e.userId === p.userId);
+      const requestedSiteId =
+        typeof req.query.workSiteId === 'string' && req.query.workSiteId.trim()
+          ? req.query.workSiteId.trim()
+          : '';
+      if (requestedSiteId && allowedProjects && !allowedProjects.has(requestedSiteId)) {
+        res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
+        return;
+      }
+
+      const site =
+        (requestedSiteId ? visibleSites.find((s) => s.id === requestedSiteId) : undefined) ??
+        (currentEmp?.workSiteId ? visibleSites.find((s) => s.id === currentEmp.workSiteId) : undefined) ??
+        visibleSites.find((s) => s.active) ??
+        visibleSites[0] ??
+        null;
+
+      const tz = site?.timezone || company?.defaultTimezone || 'Asia/Riyadh';
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const siteLocalDate = localDateInTimezone(now, tz);
+      const { minutes } = getLocalMinutesOfDay(nowIso, tz);
+      const siteLocalTime = formatUtcToLocalHHMM(nowIso, tz);
+      const siteLocalTime12h = formatUtcTime12h(now, tz);
+      const timezoneOffsetLabel = getTimezoneOffsetLabel(now, tz);
+      const greetingPeriod = resolveGreetingPeriod(minutes);
+
+      const matchedShift =
+        shifts.find((s) => s.id === currentEmp?.shiftId || s.id === site?.defaultShiftId) ?? null;
+      const shiftStartLocal = matchedShift?.startLocal || site?.shiftStartLocal || company?.defaultShift.startLocal || '08:30';
+      const shiftEndLocal = matchedShift?.endLocal || site?.shiftEndLocal || company?.defaultShift.endLocal || '17:00';
+      const crossMidnight = Boolean(matchedShift?.crossMidnight);
+
+      const allowedPunchSources = resolveEffectivePunchSources({ site, shift: matchedShift, company });
+      const earlyCheckoutReasonMode = resolveEarlyCheckoutMode(company);
+      const earlyCheckoutRequiredNow =
+        earlyCheckoutReasonMode === 'always' ||
+        (earlyCheckoutReasonMode === 'early_only' &&
+          isCheckOutBeforeShiftEnd({
+            checkOutTimeUtc: nowIso,
+            timeZone: tz,
+            shiftStartLocal,
+            shiftEndLocal,
+            crossMidnight,
+          }));
+
+      const clientIp = extractClientIp(req);
+      const webPolicy = site?.webPunchPolicy ?? 'allow';
+      const webSourceAllowed = allowedPunchSources.includes('web');
+      const webPunchAllowed =
+        Boolean(site) &&
+        webSourceAllowed &&
+        (webPolicy === 'allow' ||
+          (webPolicy === 'allow_network_only' && isIpAllowedInCidrs(clientIp, site?.allowedNetworkCidrs)));
+
+      const todayPunchesRaw = ctx.attendanceEngine
+        .listPunches(cid, p.userId, siteLocalDate)
+        .filter((ev) => !ev.superseded)
+        .sort((a, b) => a.serverTimeUtc.localeCompare(b.serverTimeUtc));
+
+      const todayPunches = todayPunchesRaw.map((ev) => ({
+        id: ev.id,
+        punchType: ev.punchType,
+        occurredAtUtc: ev.serverTimeUtc,
+        localTime: formatUtcToLocalHHMM(ev.serverTimeUtc, tz),
+        localTime12h: formatUtcTime12h(new Date(ev.serverTimeUtc), tz),
+        source: ev.sourceLabel || ev.source,
+        workSiteId: ev.workSiteId,
+        zoneName: ev.checkedZoneName || site?.name || '',
+        needsReview: ev.needsReview,
+      }));
+
+      const activeRecords = empAttendance
+        .filter((rec) => !rec.supersededAtUtc)
+        .sort((a, b) => (b.workDateLocal || b.checkInUtc).localeCompare(a.workDateLocal || a.checkInUtc));
+
+      const todayAttRec =
+        openAttendance ||
+        activeRecords.find(
+          (rec) => (rec.workDateLocal || localDateInTimezone(new Date(rec.checkInUtc), rec.siteTimezone || tz)) === siteLocalDate,
+        ) ||
+        null;
+
+      const formatAttRecord = (rec: NonNullable<typeof todayAttRec>) => {
+        const recTz = rec.siteTimezone || tz;
+        const recDate = rec.workDateLocal || localDateInTimezone(new Date(rec.checkInUtc), recTz);
+        return {
+          id: rec.id,
+          workDateLocal: recDate,
+          status: rec.status,
+          source: rec.sourceLabel || rec.source || 'web',
+          checkInUtc: rec.checkInUtc,
+          checkOutUtc: rec.checkOutUtc || undefined,
+          checkInLocal12: rec.checkInUtc ? formatUtcTime12h(new Date(rec.checkInUtc), recTz) : null,
+          checkOutLocal12: rec.checkOutUtc ? formatUtcTime12h(new Date(rec.checkOutUtc), recTz) : null,
+          workedMinutes: rec.workedMinutes || 0,
+          earlyCheckoutReason: rec.earlyCheckoutReason,
+        };
+      };
+
+      const todayRecord = todayAttRec ? formatAttRecord(todayAttRec) : null;
+      const recentRecords = activeRecords.slice(0, 10).map(formatAttRecord);
+      const lastPunchEv = todayPunchesRaw.length > 0 ? todayPunchesRaw[todayPunchesRaw.length - 1] : null;
+      const lastPunch = lastPunchEv
+        ? {
+            id: lastPunchEv.id,
+            punchType: lastPunchEv.punchType,
+            source: lastPunchEv.sourceLabel || lastPunchEv.source,
+            occurredAtUtc: lastPunchEv.serverTimeUtc,
+            occurredLocal12: formatUtcTime12h(new Date(lastPunchEv.serverTimeUtc), tz),
+          }
+        : null;
+
+      const myAppeals = allAppeals
+        .filter((a) => a.employeeUserId === p.userId)
+        .sort((a, b) => b.createdAtUtc.localeCompare(a.createdAtUtc))
+        .slice(0, 15);
+
+      const start12 = formatHHMM24To12Label(shiftStartLocal);
+      const end12 = formatHHMM24To12Label(shiftEndLocal);
+      const blockedReason = webPunchAllowed ? null : 'Open the Workspace app to punch';
+
+      res.json({
+        serverNowUtc: nowIso,
+        timezone: tz,
+        timezoneOffsetLabel,
+        siteLocalDate,
+        workDateLocal: siteLocalDate,
+        siteLocalTime,
+        siteLocalTime24: siteLocalTime,
+        siteLocalTime12h,
+        siteLocalTime12: siteLocalTime12h,
+        greetingPeriod,
+        employee: {
+          id: currentEmp?.id || p.userId,
+          userId: p.userId,
+          fullName: currentEmp?.fullName || p.fullName,
+          employeeCode: currentEmp?.employeeCode || '',
+          department: currentEmp?.department || '',
+          workSiteId: site?.id || currentEmp?.workSiteId || '',
+          workSiteName: site?.name || '',
+          workSiteCode: site?.code || site?.id || '',
+        },
+        site: site
+          ? {
+              id: site.id,
+              code: site.code || site.id,
+              name: site.name,
+              nameAr: site.nameAr || site.name,
+              timezone: site.timezone,
+              webPunchPolicy: webPolicy,
+              hasQrSecret: Boolean(site.qrSecret),
+              active: site.active,
+            }
+          : null,
+        projects: visibleSites.map((s) => ({
+          id: s.id,
+          code: s.code,
+          name: s.name,
+          nameAr: s.nameAr,
+          timezone: s.timezone,
+          active: s.active,
+        })),
+        shift: {
+          id: matchedShift?.id || null,
+          name: matchedShift ? matchedShift.nameEn : 'Default Shift',
+          nameAr: matchedShift ? matchedShift.nameAr : 'الوردية الافتراضية',
+          startLocal: shiftStartLocal,
+          endLocal: shiftEndLocal,
+          startLocal24: shiftStartLocal,
+          endLocal24: shiftEndLocal,
+          start12h: start12,
+          end12h: end12,
+          startLocal12: start12,
+          endLocal12: end12,
+          graceMinutes: matchedShift?.graceMinutes ?? 15,
+          crossMidnight,
+        },
+        allowedPunchSources,
+        webPunchPolicy: webPolicy,
+        earlyCheckoutReasonMode,
+        earlyCheckoutRequiredNow,
+        earlyCheckoutReasonRequiredNow: earlyCheckoutRequiredNow,
+        webPunchAllowed,
+        requireMobileAppForWeb: !webSourceAllowed || webPolicy === 'require_mobile_app',
+        webPunchBlockedMessage: blockedReason,
+        webPunchBlockedReason: blockedReason,
+        appealMaxDaysBack: company?.appealMaxDaysBack ?? 7,
+        appealTwoStageApproval: Boolean(company?.appealTwoStageApproval),
+        openAttendance,
+        todayRecord,
+        lastPunch,
+        todayPunches,
+        recentRecords,
+        recentAppeals: myAppeals,
+      });
+    }),
+  );
+
   router.post(
     '/attendance/punch',
     authMiddleware,
@@ -3131,11 +4083,11 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         ['check_in', 'check_out', 'break_start', 'break_end'].includes(b.punchType) ? b.punchType : 'check_in'
       ) as PunchType;
 
-      // R9: Server strictly derives punch source from web portal client (never user input)
-      // and NEVER uses or stores coordinates from web punches.
-      const sourceType: PunchSourceType = 'web';
-
-      const employees = await store.listEmployees(cid, '', '');
+      const [company, employees, shifts] = await Promise.all([
+        store.getCompanyById(cid),
+        store.listEmployees(cid, '', ''),
+        store.listCompanyShifts(cid),
+      ]);
       const emp = employees.find((e) => e.userId === p.userId);
       const allowedProjects = getAllowedProjectIds(p, employees);
       const siteId = typeof b.workSiteId === 'string' && b.workSiteId ? b.workSiteId : emp?.workSiteId || '';
@@ -3156,27 +4108,56 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         return;
       }
 
-      // Enforce R9 per-project web policy
-      const webPolicy = site.webPunchPolicy ?? 'allow';
-      const clientIp = extractClientIp(req);
-      if (webPolicy === 'require_mobile_app') {
+      const qrTokenRaw = typeof b.qrToken === 'string' ? b.qrToken.trim() : '';
+      let sourceType: PunchSourceType = 'web';
+      if (qrTokenRaw) {
+        if (!verifyWorkSiteQrToken(site, qrTokenRaw)) {
+          res.status(403).json({
+            error: 'Invalid or expired project QR code token',
+            code: 'INVALID_QR_TOKEN',
+          });
+          return;
+        }
+        sourceType = 'qr';
+      }
+
+      const matchedShift =
+        shifts.find((s) => s.id === emp?.shiftId || s.id === site.defaultShiftId) ?? null;
+      const allowedChannels = resolveEffectivePunchSources({ site, shift: matchedShift, company });
+      if (!allowedChannels.includes(sourceType === 'qr' ? 'qr' : 'web')) {
         res.status(403).json({
-          error: 'Open the Workspace app to punch',
-          code: 'WEB_PUNCH_BLOCKED',
-          policy: 'require_mobile_app',
-          appLink: '/mobile',
+          error: sourceType === 'qr'
+            ? 'QR attendance punching is disabled for this project/shift'
+            : 'Open the Workspace app to punch',
+          code: 'SOURCE_NOT_ALLOWED',
+          allowedPunchSources: allowedChannels,
         });
         return;
       }
-      if (webPolicy === 'allow_network_only' && !isIpAllowedInCidrs(clientIp, site.allowedNetworkCidrs)) {
-        res.status(403).json({
-          error: 'Open the Workspace app to punch',
-          code: 'WEB_NETWORK_BLOCKED',
-          policy: 'allow_network_only',
-          appLink: '/mobile',
-          clientIp,
-        });
-        return;
+
+      // Enforce R9 per-project web policy when punching via web browser without QR
+      const webPolicy = site.webPunchPolicy ?? 'allow';
+      const clientIp = extractClientIp(req);
+      if (sourceType === 'web') {
+        if (webPolicy === 'require_mobile_app') {
+          res.status(403).json({
+            error: 'Open the Workspace app to punch',
+            code: 'WEB_PUNCH_BLOCKED',
+            policy: 'require_mobile_app',
+            appLink: '/mobile',
+          });
+          return;
+        }
+        if (webPolicy === 'allow_network_only' && !isIpAllowedInCidrs(clientIp, site.allowedNetworkCidrs)) {
+          res.status(403).json({
+            error: 'Open the Workspace app to punch',
+            code: 'WEB_NETWORK_BLOCKED',
+            policy: 'allow_network_only',
+            appLink: '/mobile',
+            clientIp,
+          });
+          return;
+        }
       }
 
       const now = new Date();
@@ -3194,12 +4175,45 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         return;
       }
 
+      const earlyCheckoutMode = resolveEarlyCheckoutMode(company);
+      const earlyCheckoutReason =
+        typeof b.earlyCheckoutReason === 'string' && b.earlyCheckoutReason.trim()
+          ? b.earlyCheckoutReason.trim()
+          : typeof b.reason === 'string' && b.reason.trim()
+            ? b.reason.trim()
+            : '';
+      if (punchType === 'check_out') {
+        const shiftStart = matchedShift?.startLocal || site.shiftStartLocal || company?.defaultShift.startLocal || '08:30';
+        const shiftEnd = matchedShift?.endLocal || site.shiftEndLocal || company?.defaultShift.endLocal || '17:00';
+        const needsReason =
+          earlyCheckoutMode === 'always' ||
+          (earlyCheckoutMode === 'early_only' &&
+            isCheckOutBeforeShiftEnd({
+              checkOutTimeUtc: serverTimeUtc,
+              timeZone: site.timezone,
+              shiftStartLocal: shiftStart,
+              shiftEndLocal: shiftEnd,
+              crossMidnight: Boolean(matchedShift?.crossMidnight),
+            }));
+        if (needsReason && earlyCheckoutReason.length < 3) {
+          res.status(422).json({
+            error:
+              earlyCheckoutMode === 'always'
+                ? 'Please provide a check-out note or reason before clocking out.'
+                : 'Early check-out requires a brief reason before scheduled shift end.',
+            code: 'EARLY_CHECKOUT_REASON_REQUIRED',
+            earlyCheckoutReasonMode: earlyCheckoutMode,
+          });
+          return;
+        }
+      }
+
       const idempotencyKey =
         typeof b.idempotencyKey === 'string' && b.idempotencyKey.trim()
           ? b.idempotencyKey.trim()
           : `${punchType}:${workDateLocal}:${Math.floor(now.getTime() / 5000)}`;
 
-      const deviceId = 'web-browser';
+      const deviceId = sourceType === 'qr' ? 'web-qr-kiosk' : 'web-browser';
       const remoteNote = typeof b.remoteNote === 'string' ? b.remoteNote.trim() : '';
 
       const punchSource = new StandardPunchSource(sourceType);
@@ -3214,7 +4228,7 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         serverTimeUtc,
         deviceId,
         idempotencyKey,
-        remoteNote,
+        remoteNote: earlyCheckoutReason || remoteNote,
         isMockedLocation: false,
       });
 
@@ -3229,7 +4243,6 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         needsReview: false,
       });
 
-      const company = await store.getCompanyById(cid);
       const schedule = resolveEmployeeSchedule({
         store: ctx.scheduling,
         companyId: cid,
@@ -3244,7 +4257,7 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         employeeId: p.userId,
         workDateLocal,
         schedule,
-        reason: `Web ${punchType} punch`,
+        reason: `${sourceType} ${punchType} punch`,
       });
 
       let attendanceRecordId: string | undefined;
@@ -3272,7 +4285,7 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
               checkedZoneSnapshot: null,
               remoteNote,
               workedMinutes: 0,
-              source: 'web',
+              source: sourceType,
             });
           } else {
             attendanceRecordId = open.id;
@@ -3284,6 +4297,9 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
             open.checkOutUtc = serverTimeUtc;
             open.workedMinutes = summaryRes.ok ? summaryRes.summary.workedMinutes : 1;
             open.status = 'checked_out';
+            if (earlyCheckoutReason) {
+              open.earlyCheckoutReason = earlyCheckoutReason;
+            }
             await store.updateAttendance(open);
           }
         }
@@ -3301,7 +4317,7 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
           stagesRequired,
           exceptionFlags: [],
           workedMinutes: summaryRes.ok ? summaryRes.summary.workedMinutes : 0,
-          source: 'web',
+          source: sourceType,
         });
 
         ctx.monitoring.appendEvent(
@@ -3344,13 +4360,14 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
           action: `attendance.punch_${punchType}`,
           targetType: 'punch',
           targetId: recorded.event.id,
-          summary: `Recorded web ${punchType} at "${site.name}" (no coordinates collected)`,
+          summary: `Recorded ${sourceType} ${punchType} at "${site.name}"`,
+          ...(earlyCheckoutReason ? { reason: earlyCheckoutReason } : {}),
         });
       }
 
       res.status(recorded.deduplicated ? 200 : 201).json({
         punch: recorded.event,
-        source: 'web',
+        source: sourceType,
         deduplicated: recorded.deduplicated,
         geofence: {
           inside: true,
@@ -5268,6 +6285,35 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         summary: `Purged ${purgedCount} expired location coordinate record(s) older than ${retentionDays} days`,
       });
       res.json({ purgedCount, retentionDays });
+    }),
+  );
+
+  router.use(
+    createAttendanceAppealsRouter({
+      ctx,
+      authMiddleware,
+      requireModule,
+      requirePermission,
+      asyncHandler,
+    }),
+  );
+
+  router.use(
+    createMySpaceRouter({
+      ctx,
+      authMiddleware,
+      requireModule,
+      asyncHandler,
+    }),
+  );
+
+  router.use(
+    createAttendanceReportRouter({
+      ctx,
+      authMiddleware,
+      requireModule,
+      requirePermission,
+      asyncHandler,
     }),
   );
 

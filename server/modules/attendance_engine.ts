@@ -3,7 +3,7 @@ import type { CheckedZoneSnapshot } from '../store.ts';
 import type { ResolvedEmployeeSchedule } from './scheduling.ts';
 import { parseTimeToMinutes } from './scheduling.ts';
 
-export type PunchSourceType = 'web' | 'mobile' | 'manual' | 'biometric' | 'kiosk' | 'qr';
+export type PunchSourceType = 'web' | 'mobile' | 'manual' | 'biometric' | 'kiosk' | 'qr' | 'Appeal';
 export type PunchType = 'check_in' | 'check_out' | 'break_start' | 'break_end';
 
 export type DailyAttendanceStatus =

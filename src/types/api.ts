@@ -1,4 +1,17 @@
-export type Role = 'SuperAdmin' | 'CompanyAdmin' | 'HR' | 'Manager' | 'ProjectAdmin' | 'ProjectManager' | 'Employee';
+export type Role =
+  | 'SuperAdmin'
+  | 'CompanyAdmin'
+  | 'HR'
+  | 'Manager'
+  | 'ProjectAdmin'
+  | 'ProjectManager'
+  | 'Employee'
+  | 'User'
+  | 'AssetManager'
+  | 'StoreKeeper'
+  | 'ProjectITAdmin'
+  | 'DepartmentHead'
+  | 'Auditor';
 
 export type ThemeMode = 'light' | 'dark' | 'system';
 
@@ -78,6 +91,8 @@ export interface Principal {
   mustChangePassword?: boolean;
   themePreference?: ThemeMode;
   assignedProjectIds?: string[];
+  projectScope?: 'all' | 'assigned';
+  pageMatrix?: Record<string, string[]>;
   processedPhotoUrl?: string | null;
   photoStatus?: PhotoStatus;
   photoConsentLine?: string;
@@ -234,6 +249,10 @@ export interface OnboardingConfig {
   customFieldDefinitions: Array<{ key: string; label: string; required: boolean }>;
 }
 
+export type PunchChannel = 'web' | 'mobile' | 'qr';
+export type EarlyCheckoutReasonMode = 'early_only' | 'always' | 'never';
+export type GreetingPeriod = 'morning' | 'afternoon' | 'evening';
+
 export interface Company {
   id: string;
   name: string;
@@ -265,6 +284,10 @@ export interface Company {
   onboardingConfig?: OnboardingConfig;
   photoSettings?: PhotoSettings;
   attendanceWorkflow?: AttendanceWorkflowConfig;
+  earlyCheckoutReasonMode?: EarlyCheckoutReasonMode;
+  appealMaxDaysBack?: number;
+  appealTwoStageApproval?: boolean;
+  allowedPunchSources?: PunchChannel[];
   allowFutureBulkAttendance?: boolean;
   featureFlags?: Record<string, boolean>;
   hideSoonBadges?: boolean;
@@ -335,6 +358,10 @@ export interface WorkSite {
   canDelete?: boolean;
   webPunchPolicy?: 'allow' | 'allow_network_only' | 'require_mobile_app';
   allowedNetworkCidrs?: string[];
+  allowedPunchSources?: PunchChannel[];
+  hasQrSecret?: boolean;
+  qrUpdatedAtUtc?: string;
+  locations?: ProjectLocationDTO[];
 }
 
 export interface WizardWorkSiteDraft {
@@ -449,15 +476,23 @@ export interface EmployeeDTO {
   shiftId?: string;
   geofenceZoneId?: string;
   nationalIdMasked: string;
+  nationalId?: string;
   mobileMasked: string;
+  mobile?: string;
   consentRecordedAtUtc: string;
   consentVersion: string;
   retentionUntilUtc: string;
   active: boolean;
   assignedProjectIds?: string[];
+  employeeType?: 'TDC' | 'Contractor';
+  contractorId?: string;
+  jobTitle?: string;
+  designation?: string;
+  workSiteName?: string;
   processedPhotoUrl?: string | null;
   photoStatus?: PhotoStatus;
   photoReviewComment?: string;
+  createdAtUtc?: string;
 }
 
 export interface CheckedZoneSnapshot {
@@ -558,6 +593,8 @@ export interface InvitationDTO {
   updatedAtUtc: string;
   expiresAtUtc: string;
   lastSentAtUtc: string;
+  completenessPercent?: number;
+  missingItems?: string[];
 }
 
 export interface ImportRowResult {
@@ -597,6 +634,8 @@ export interface OnboardingSubmissionDTO {
   createdEmployeeId?: string;
   createdEmployeeCode?: string;
   updatedAtUtc: string;
+  completenessPercent?: number;
+  missingItems?: string[];
 }
 
 // --- Task 7: Scheduling ---
@@ -1372,5 +1411,955 @@ export interface EmployeeStoredDocumentDTO {
   uploadedAtUtc: string;
   url: string;
 }
+
+// --- Assets & Custody Module (Tasks A1–A8) ---
+export type AssetColorToken =
+  | 'red'
+  | 'orange'
+  | 'yellow'
+  | 'emerald'
+  | 'blue'
+  | 'indigo'
+  | 'amber'
+  | 'slate'
+  | 'rose'
+  | 'teal';
+
+export type QrVisibilityTier = 'anyone' | 'logged_in' | 'managers' | 'admins';
+
+export type QrFieldKey =
+  | 'tag'
+  | 'description'
+  | 'category'
+  | 'brandModel'
+  | 'serialNumber'
+  | 'oemSerialNumber'
+  | 'statusCondition'
+  | 'projectLocation'
+  | 'custodianName'
+  | 'custodianCode'
+  | 'custodianCompany'
+  | 'warrantyExpiry'
+  | 'vendorInvoice'
+  | 'purchaseValue'
+  | 'bookValue'
+  | 'notes';
+
+export interface AssetCategorySpecFieldDTO {
+  key: string;
+  labelEn: string;
+  labelAr: string;
+  required?: boolean;
+}
+
+export interface AssetCategoryDTO {
+  id: string;
+  companyId: string;
+  key: string;
+  nameEn: string;
+  nameAr: string;
+  defaultClass: string;
+  usefulLifeMonths: number;
+  specFields: AssetCategorySpecFieldDTO[];
+  active: boolean;
+  createdAtUtc: string;
+  updatedAtUtc: string;
+}
+
+export interface ProjectLocationDTO {
+  id: string;
+  companyId: string;
+  projectId: string;
+  type: 'camp' | 'site';
+  name: string;
+  nameAr?: string;
+  code?: string;
+  address?: string;
+  notes?: string;
+  active: boolean;
+  createdAtUtc: string;
+  updatedAtUtc: string;
+}
+
+export interface ContractorDTO {
+  id: string;
+  companyId: string;
+  companyName: string;
+  contactPerson?: string;
+  phone?: string;
+  email?: string;
+  contractNumber?: string;
+  contractStart?: string;
+  contractExpiry?: string;
+  notes?: string;
+  active: boolean;
+  createdAtUtc: string;
+  updatedAtUtc: string;
+}
+
+export interface HandoverTemplateSnapshotDTO {
+  version: number;
+  orientation: 'portrait' | 'landscape';
+  assetsPerPage?: 6 | 8;
+  showRemarksColumn: 'auto' | 'always' | 'never';
+  showValueColumn: boolean;
+  showSignatureSection: boolean;
+  headerTitleEn: string;
+  headerTitleAr: string;
+  termsEn: string;
+  termsAr: string;
+  footerNoteEn: string;
+  footerNoteAr: string;
+  savedAtUtc: string;
+  savedBy: string;
+  savedByName: string;
+}
+
+export interface AssetWarrantyTiersDTO {
+  criticalDays: number;
+  warningDays: number;
+  noticeDays: number;
+  criticalColor: AssetColorToken;
+  warningColor: AssetColorToken;
+  noticeColor: AssetColorToken;
+  expiredColor: AssetColorToken;
+  validColor: AssetColorToken;
+}
+
+export interface AssetConfigDTO {
+  id: string;
+  companyId: string;
+  tagPattern: string;
+  handoverPattern: string;
+  depreciationMethod: 'straight_line';
+  salvageValuePct: number;
+  warrantyTiers: AssetWarrantyTiersDTO;
+  customClasses: string[];
+  customConditions: string[];
+  customStatuses: string[];
+  vendors: string[];
+  projectMovePolicy: 'block' | 'ask_reason';
+  nextTagSeq: number;
+  nextHandoverSeq: number;
+  qrVisibility: Record<QrFieldKey, QrVisibilityTier>;
+  qrShowPublicCompanyBrand: boolean;
+  handoverTemplate: {
+    version: number;
+    orientation: 'portrait' | 'landscape';
+    assetsPerPage?: 6 | 8;
+    showRemarksColumn: 'auto' | 'always' | 'never';
+    showValueColumn: boolean;
+    showSignatureSection: boolean;
+    headerTitleEn: string;
+    headerTitleAr: string;
+    termsEn: string;
+    termsAr: string;
+    footerNoteEn: string;
+    footerNoteAr: string;
+    history: HandoverTemplateSnapshotDTO[];
+  };
+  updatedBy?: string;
+  updatedByName?: string;
+  updatedAtUtc: string;
+}
+
+export interface AssetCustodyDTO {
+  id: string;
+  companyId: string;
+  assetId: string;
+  assetTag: string;
+  handoverNumber: string;
+  baseFormNumber?: string;
+  revisionNumber?: number;
+  status: 'active' | 'transferred' | 'returned';
+  primaryEmployeeId: string;
+  primaryEmployeeName: string;
+  primaryEmployeeCode?: string;
+  primaryEmployeeType: 'TDC';
+  primaryEmployeeDepartment?: string;
+  primaryEmployeeJobTitle?: string;
+  primaryEmployeeIqama?: string;
+  primaryEmployeePhotoUrl?: string | null;
+  secondaryEmployeeId?: string;
+  secondaryEmployeeName?: string;
+  secondaryEmployeeCode?: string;
+  secondaryEmployeeType?: 'TDC' | 'Contractor';
+  secondaryEmployeeDepartment?: string;
+  secondaryEmployeePhotoUrl?: string | null;
+  secondaryContractorId?: string;
+  secondaryContractorName?: string;
+  projectId: string;
+  projectName: string;
+  projectCode?: string;
+  locationId?: string;
+  locationName?: string;
+  locationType?: string;
+  deployDate: string;
+  accessories?: string;
+  note?: string;
+  remarks?: string;
+  incompleteOverrideBy?: string;
+  incompleteOverrideReason?: string;
+  signedCopyDocId?: string;
+  signedCopyName?: string;
+  returnedAtUtc?: string;
+  returnedBy?: string;
+  returnedByName?: string;
+  returnCondition?: string;
+  returnNote?: string;
+  transferReason?: string;
+  transferredToCustodyId?: string;
+  createdBy: string;
+  createdByName: string;
+  createdAtUtc: string;
+  updatedAtUtc: string;
+  // Enriched on /assets/handover
+  assetDescription?: string;
+  assetBrand?: string;
+  assetModel?: string;
+  assetSerialNumber?: string;
+  assetCategoryName?: string;
+  assetStatus?: string;
+  assetCondition?: string;
+  assetQrToken?: string;
+  missingMandatoryDetails?: boolean;
+  missingFields?: string[];
+  totalCostValue?: number;
+  currentBookValue?: number;
+}
+
+export interface EmployeeHandoverFormDTO {
+  primaryEmployeeId: string;
+  primaryEmployeeName: string;
+  primaryEmployeeCode?: string;
+  primaryEmployeeDepartment?: string;
+  primaryEmployeeIqama?: string;
+  formNumber: string;
+  baseFormNumber: string;
+  revisionNumber: number;
+  issueDate: string;
+  projectId: string;
+  projectName: string;
+  locationName?: string;
+  assetCount: number;
+  totalValue?: number;
+  custodies: AssetCustodyDTO[];
+}
+
+export type WarrantyStatusKind = 'none' | 'valid' | 'notice' | 'warning' | 'critical' | 'expired';
+
+export interface AssetDTO {
+  id: string;
+  companyId: string;
+  tag: string;
+  description: string;
+  categoryId: string;
+  categoryKey: string;
+  categoryName: string;
+  assetClass: string;
+  brand: string;
+  model: string;
+  serialNumber: string;
+  oemSerialNumber: string;
+  specifications: {
+    processor?: string;
+    ram?: string;
+    storage?: string;
+    os?: string;
+    custom: Record<string, string>;
+  };
+  condition: string;
+  status: string;
+  purchaseDate: string;
+  purchaseValue?: number;
+  additionalCost?: number;
+  currentBookValue?: number;
+  totalCostValue?: number;
+  vendor: string;
+  invoiceNumber: string;
+  oracleRef: string;
+  warrantyStart: string;
+  warrantyExpiry: string;
+  projectId: string;
+  projectName: string;
+  projectCode?: string;
+  locationId: string;
+  locationName: string;
+  locationType?: string;
+  notes: string;
+  qrToken: string;
+  qrDisabled: boolean;
+  qrScanCount: number;
+  hasCustodyHistory: boolean;
+  activeCustodyId?: string;
+  activeCustody?: AssetCustodyDTO | null;
+  missingBill: boolean;
+  missingOracle: boolean;
+  warrantyStatus: WarrantyStatusKind;
+  warrantyColorToken: AssetColorToken;
+  daysToWarrantyExpiry: number | null;
+  missingMandatoryDetails: boolean;
+  missingFields: string[];
+  disposedAtUtc?: string;
+  disposedBy?: string;
+  disposedReason?: string;
+  createdBy: string;
+  createdByName: string;
+  createdAtUtc: string;
+  updatedBy: string;
+  updatedByName: string;
+  updatedAtUtc: string;
+}
+
+export interface AssetStatusHistoryDTO {
+  id: string;
+  companyId: string;
+  assetId: string;
+  fromStatus: string;
+  toStatus: string;
+  fromCondition?: string;
+  toCondition?: string;
+  reason?: string;
+  changedBy: string;
+  changedByName: string;
+  changedAtUtc: string;
+}
+
+export interface AssetSparePartDTO {
+  name: string;
+  partNumber?: string;
+  qty: number;
+  unitCost?: number;
+  totalCost?: number;
+}
+
+export interface AssetServiceDTO {
+  id: string;
+  companyId: string;
+  assetId: string;
+  assetTag: string;
+  serviceDate: string;
+  serviceType: 'repair' | 'maintenance' | 'upgrade' | 'inspection';
+  vendor?: string;
+  invoiceNumber?: string;
+  summary: string;
+  notes?: string;
+  laborCost?: number;
+  spareParts: AssetSparePartDTO[];
+  totalCost?: number;
+  attachmentDocId?: string;
+  attachmentName?: string;
+  createdBy: string;
+  createdByName: string;
+  createdAtUtc: string;
+}
+
+export type AssetDocumentType =
+  | 'invoice'
+  | 'warranty'
+  | 'handover_signed'
+  | 'handover_generated'
+  | 'repair_receipt'
+  | 'photo'
+  | 'other';
+
+export interface AssetDocumentDTO {
+  id: string;
+  companyId: string;
+  assetId: string;
+  assetTag: string;
+  docType: AssetDocumentType;
+  title: string;
+  storedDocumentId: string;
+  legacyFileId: string;
+  originalName: string;
+  mimeType: string;
+  sizeBytes: number;
+  provider: string;
+  uploadedBy: string;
+  uploadedByName: string;
+  uploadedAtUtc: string;
+  assetDescription?: string;
+  projectId?: string;
+  projectName?: string;
+  downloadUrl?: string;
+}
+
+export interface AssetAuditCycleDTO {
+  id: string;
+  companyId: string;
+  name: string;
+  cadence: '1_month' | '3_months' | 'custom';
+  startDate: string;
+  endDate: string;
+  status: 'active' | 'archived';
+  archivedAtUtc?: string;
+  archivedBy?: string;
+  archivedByName?: string;
+  totalCountSnapshot?: number;
+  verifiedCountSnapshot?: number;
+  notFoundCountSnapshot?: number;
+  missingBillSnapshot?: number;
+  createdBy: string;
+  createdByName: string;
+  createdAtUtc: string;
+}
+
+export interface AssetAuditEntryDTO {
+  id: string;
+  companyId: string;
+  cycleId: string;
+  assetId: string;
+  assetTag: string;
+  projectId: string;
+  projectName?: string;
+  locationId?: string;
+  locationName?: string;
+  status: 'pending' | 'verified' | 'not_found';
+  scanMethod?: 'usb_scanner' | 'camera_qr' | 'manual';
+  verifiedCondition?: string;
+  note?: string;
+  checkedBy?: string;
+  checkedByName?: string;
+  checkedAtUtc?: string;
+  updatedAtUtc: string;
+  description?: string;
+  categoryName?: string;
+  brand?: string;
+  model?: string;
+  serialNumber?: string;
+  statusInRegister?: string;
+  condition?: string;
+  custodianName?: string;
+  custodianCode?: string;
+  missingBill?: boolean;
+  missingOracle?: boolean;
+  qrToken?: string;
+}
+
+export interface AssetActivityDTO {
+  id: string;
+  companyId: string;
+  assetId: string;
+  assetTag: string;
+  action: string;
+  summary: string;
+  actorUserId: string;
+  actorName: string;
+  actorRole: string;
+  hasMonetaryMeta?: boolean;
+  meta?: Record<string, unknown>;
+  createdAtUtc: string;
+}
+
+export interface AssetRequestDTO {
+  id: string;
+  companyId: string;
+  requesterUserId: string;
+  requesterName: string;
+  requesterCode?: string;
+  projectId: string;
+  categoryKey: string;
+  description: string;
+  justification: string;
+  status: 'pending' | 'approved' | 'rejected' | 'fulfilled';
+  reviewedBy?: string;
+  reviewedByName?: string;
+  reviewedAtUtc?: string;
+  reviewNote?: string;
+  assignedAssetId?: string;
+  assignedAssetTag?: string;
+  createdAtUtc: string;
+  updatedAtUtc: string;
+}
+
+export interface AssetsDashboardDTO {
+  canViewValue: boolean;
+  totalAssets: number;
+  byStatus: Record<string, number>;
+  underWarrantyCount: number;
+  outOfWarrantyCount: number;
+  damagedCount: number;
+  underRepairCount: number;
+  byCategory: Array<{ categoryKey: string; categoryName: string; count: number }>;
+  financialSummary: {
+    totalAssetValue: number;
+    totalPurchaseValue: number;
+    totalAdditionalCost: number;
+    totalBookValue: number;
+  } | null;
+  projectBreakdown: Array<{
+    projectId: string;
+    projectName: string;
+    assetCount: number;
+    totalValue?: number;
+    bookValue?: number;
+  }>;
+  expiringSoon: Array<{
+    id: string;
+    tag: string;
+    description: string;
+    categoryName: string;
+    projectId: string;
+    projectName: string;
+    warrantyExpiry: string;
+    daysRemaining: number;
+    warrantyColorToken: AssetColorToken;
+    warrantyStatus: WarrantyStatusKind;
+  }>;
+  locations: ProjectLocationDTO[];
+}
+
+export interface AssetsListResponseDTO {
+  items: AssetDTO[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  summaryCounters: {
+    missingBillCount: number;
+    missingOracleCount: number;
+    totalCount: number;
+  };
+  canViewValue: boolean;
+}
+
+export interface AssetDetailResponseDTO {
+  asset: AssetDTO;
+  activeCustody: AssetCustodyDTO | null;
+  custodies: AssetCustodyDTO[];
+  statusHistory: AssetStatusHistoryDTO[];
+  services: AssetServiceDTO[];
+  documents: AssetDocumentDTO[];
+  activities: AssetActivityDTO[];
+  permissions: {
+    canViewValue: boolean;
+    canViewDocuments: boolean;
+    canViewCustodian: boolean;
+    canManage: boolean;
+    canManageQr: boolean;
+    canTransfer: boolean;
+    canApproveTransfer: boolean;
+  };
+}
+
+export interface PublicAssetQrDTO {
+  available: boolean;
+  retired?: boolean;
+  status?: string;
+  companyName?: string;
+  viewerAuthenticated?: boolean;
+  tag?: string;
+  description?: string;
+  categoryName?: string;
+  brand?: string;
+  model?: string;
+  serialNumber?: string;
+  oemSerialNumber?: string;
+  condition?: string;
+  projectName?: string;
+  locationName?: string;
+  custodianName?: string;
+  secondaryCustodianName?: string;
+  custodianCode?: string;
+  custodianType?: string;
+  contractorName?: string;
+  warrantyExpiry?: string;
+  warrantyStatus?: string;
+  vendor?: string;
+  invoiceNumber?: string;
+  oracleRef?: string;
+  purchaseValue?: number;
+  additionalCost?: number;
+  totalCostValue?: number;
+  currentBookValue?: number;
+  notes?: string;
+}
+
+export interface AssetValuationReportDTO {
+  canViewValue: boolean;
+  warrantyDays: number;
+  projectValues: Array<{
+    projectId: string;
+    projectName: string;
+    assetCount: number;
+    movableCount: number;
+    fixedCount: number;
+    nonMovableCount: number;
+    movableValue?: number;
+    fixedValue?: number;
+    nonMovableValue?: number;
+    combinedTotalValue?: number;
+    bookValue?: number;
+  }>;
+  employeeCustody: Array<{
+    employeeId: string;
+    employeeName: string;
+    employeeCode: string;
+    department: string;
+    projectName: string;
+    assetCount: number;
+    tags: string[];
+    totalValue?: number;
+    bookValue?: number;
+  }>;
+  contractorAssets: Array<{
+    contractorId: string;
+    contractorName: string;
+    liveHardwareCount: number;
+    holderCount: number;
+    holders: string[];
+    tags: string[];
+    totalValue?: number;
+    bookValue?: number;
+  }>;
+  warrantyExpiry: Array<{
+    assetId: string;
+    tag: string;
+    description: string;
+    categoryName: string;
+    projectName: string;
+    vendor: string;
+    warrantyExpiry: string;
+    daysRemaining: number;
+    warrantyStatus: WarrantyStatusKind;
+    warrantyColorToken: AssetColorToken;
+  }>;
+  missingDocs: Array<{
+    assetId: string;
+    tag: string;
+    description: string;
+    categoryName: string;
+    projectName: string;
+    locationName: string;
+    invoiceNumber: string;
+    oracleRef: string;
+    missingBill: boolean;
+    missingOracle: boolean;
+    totalValue?: number;
+  }>;
+}
+
+export interface TableColumnPreferenceDTO {
+  tableKey: string;
+  visibleColumns: string[] | null;
+  columnOrder: string[] | null;
+  updatedAtUtc: string | null;
+}
+
+export interface EmployeeDocumentOverviewItemDTO {
+  id: string;
+  employeeId: string;
+  employeeUserId: string;
+  employeeCode?: string;
+  employeeName: string;
+  department: string;
+  workSiteId: string;
+  workSiteName: string;
+  docType: string;
+  originalName: string;
+  mimeType: string;
+  sizeBytes: number;
+  uploadedAtUtc: string;
+  reviewStatus: 'pending' | 'approved' | 'rejected';
+  reviewComment?: string;
+  reviewedByName?: string;
+  reviewedAtUtc?: string;
+  url: string;
+}
+
+export type AttendanceAppealStatus =
+  | 'pending'
+  | 'pending_stage2'
+  | 'approved'
+  | 'rejected'
+  | 'returned';
+
+export interface AttendanceAppealDTO {
+  id: string;
+  companyId: string;
+  employeeId: string;
+  employeeUserId: string;
+  employeeName: string;
+  employeeCode?: string;
+  department: string;
+  workSiteId: string;
+  workSiteName: string;
+  workDateLocal: string;
+  requestedCheckInLocal: string;
+  requestedCheckOutLocal: string;
+  requestedCheckIn12h?: string;
+  requestedCheckOut12h?: string;
+  reasonCategory: string;
+  reasonNote?: string;
+  proofDocumentId?: string;
+  proofDocumentUrl?: string;
+  proofFileName?: string;
+  status: AttendanceAppealStatus;
+  stage1By?: string;
+  stage1ByName?: string;
+  stage1AtUtc?: string;
+  stage2By?: string;
+  stage2ByName?: string;
+  stage2AtUtc?: string;
+  decisionComment?: string;
+  decidedBy?: string;
+  decidedAtUtc?: string;
+  attendanceRecordId?: string;
+  createdAtUtc: string;
+  updatedAtUtc: string;
+}
+
+export interface AttendanceMyStatusDTO {
+  serverNowUtc: string;
+  timezone: string;
+  timezoneOffsetLabel: string;
+  workDateLocal: string;
+  siteLocalTime24: string;
+  siteLocalTime12: string;
+  greetingPeriod: GreetingPeriod;
+  employee: {
+    id: string;
+    userId: string;
+    fullName: string;
+    employeeCode?: string;
+    department: string;
+    workSiteId: string;
+    workSiteName: string;
+    workSiteCode?: string;
+  };
+  shift: {
+    name: string;
+    startLocal24: string;
+    endLocal24: string;
+    startLocal12: string;
+    endLocal12: string;
+    graceMinutes: number;
+    crossMidnight: boolean;
+  };
+  allowedPunchSources: PunchChannel[];
+  webPunchPolicy: 'allow' | 'allow_network_only' | 'require_mobile_app';
+  webPunchAllowed: boolean;
+  webPunchBlockedReason?: string | null;
+  earlyCheckoutReasonMode: EarlyCheckoutReasonMode;
+  earlyCheckoutReasonRequiredNow: boolean;
+  appealMaxDaysBack: number;
+  appealTwoStageApproval: boolean;
+  todayRecord: {
+    id: string;
+    status: string;
+    source?: string;
+    checkInUtc?: string;
+    checkOutUtc?: string;
+    checkInLocal12?: string | null;
+    checkOutLocal12?: string | null;
+    earlyCheckoutReason?: string;
+    workedMinutes?: number;
+  } | null;
+  lastPunch: {
+    id: string;
+    punchType: 'check_in' | 'check_out' | 'break_start' | 'break_end';
+    source: string;
+    occurredAtUtc: string;
+    occurredLocal12: string;
+  } | null;
+  recentRecords: Array<{
+    id: string;
+    workDateLocal: string;
+    status: string;
+    source?: string;
+    checkInLocal12: string | null;
+    checkOutLocal12: string | null;
+    workedMinutes: number;
+    earlyCheckoutReason?: string;
+  }>;
+  recentAppeals: AttendanceAppealDTO[];
+}
+
+export interface WorkSiteQrDTO {
+  workSiteId: string;
+  workSiteName: string;
+  workSiteCode?: string;
+  qrToken: string;
+  qrPayload: string;
+  qrSvg: string;
+  qrPngDataUrl: string;
+  qrUpdatedAtUtc: string;
+  allowedPunchSources: PunchChannel[];
+}
+
+export interface MyAttendanceHistoryDTO {
+  yearMonth: string;
+  timezone: string;
+  employee: {
+    id: string;
+    fullName: string;
+    employeeCode?: string;
+    department: string;
+    workSiteName: string;
+  };
+  counts: {
+    present: number;
+    late: number;
+    absent: number;
+    leave: number;
+    holiday: number;
+    off: number;
+    appealed: number;
+    totalWorkedMinutes: number;
+  };
+  rows: Array<{
+    workDateLocal: string;
+    weekday: string;
+    status: string;
+    code: string;
+    source: string;
+    checkInLocal24: string | null;
+    checkOutLocal24: string | null;
+    checkInLocal12: string | null;
+    checkOutLocal12: string | null;
+    workedMinutes: number;
+    lateMinutes: number;
+    earlyLeaveMinutes: number;
+    earlyCheckoutReason?: string;
+    appealId?: string;
+    notes?: string;
+  }>;
+  appeals: AttendanceAppealDTO[];
+}
+
+export interface MyDocumentEntryDTO {
+  id: string;
+  docType: string;
+  originalName: string;
+  mimeType: string;
+  sizeBytes: number;
+  uploadedAtUtc: string;
+  reviewStatus: 'pending' | 'approved' | 'rejected';
+  reviewComment?: string;
+  url: string;
+}
+
+export interface MyDocumentsOverviewDTO {
+  employee: {
+    id: string;
+    fullName: string;
+    employeeCode?: string;
+    workSiteName: string;
+  };
+  documents: MyDocumentEntryDTO[];
+  requiredDocuments: Array<{
+    kind: string;
+    label: string;
+    labelAr: string;
+    required: boolean;
+    uploaded: boolean;
+  }>;
+  missingMandatoryDocuments: string[];
+}
+
+export interface MyProfileDetailDTO {
+  employee: {
+    id: string;
+    userId: string;
+    employeeCode?: string;
+    email: string;
+    mobile?: string;
+    department: string;
+    workSiteId: string;
+    workSiteName: string;
+    role: string;
+  };
+  profile: {
+    fullNameEn: string;
+    fullNameAr: string;
+    designation: string;
+    department: string;
+    dateOfBirth: string;
+    nationality: string;
+    gender: string;
+    address: string;
+    emergencyContactName: string;
+    emergencyContactPhone: string;
+    emergencyContactRelation: string;
+    customFields: Record<string, string>;
+    submissionStatus: 'Draft' | 'Submitted' | 'ChangesRequested' | 'Approved' | 'Rejected';
+    hrComments: MobileProfileHRCommentDTO[];
+    latestHrComment?: string;
+    photoUrl: string | null;
+    photoStatus: PhotoStatus;
+  };
+  requiredFields: Array<{ key: string; label: string; labelAr: string; required: boolean; type: string }>;
+  completenessPercent: number;
+  missingFields: string[];
+}
+
+export interface AttendanceReportColumnDTO {
+  key: string;
+  label: string;
+}
+
+export interface AttendanceReportRowDTO {
+  employeeId: string;
+  employeeCode: string;
+  fullName: string;
+  department: string;
+  workSiteId: string;
+  workSiteName: string;
+  days: Record<string, { code: string; workedMinutes: number; overtimeMinutes: number; lateMinutes: number; source?: string }>;
+  totals: {
+    presentDays: number;
+    absentDays: number;
+    lateDays: number;
+    leaveDays: number;
+    holidayDays: number;
+    offDays: number;
+    workedMinutes: number;
+    overtimeMinutes: number;
+    lateMinutes: number;
+  };
+}
+
+export interface AttendanceReportResponseDTO {
+  mode: 'project' | 'department';
+  yearMonth: string;
+  reportType: 'attendance' | 'hourly';
+  hourFormat: 'decimal' | 'hhmm' | 'overtime';
+  daysInMonth: string[];
+  availableColumns: AttendanceReportColumnDTO[];
+  visibleColumns: string[];
+  rows: AttendanceReportRowDTO[];
+}
+
+export interface OnboardingDashboardDTO {
+  kpis: {
+    invited: number;
+    inProgress: number;
+    readyForReview: number;
+    approved: number;
+    rejectedOrExpired: number;
+    total: number;
+  };
+  incompleteBreakdown: {
+    missingDoc: number;
+    missingPhoto: number;
+    missingFields: number;
+  };
+  byProject: Array<{
+    workSiteId: string;
+    workSiteName: string;
+    invited: number;
+    inProgress: number;
+    readyForReview: number;
+    approved: number;
+    rejectedOrExpired: number;
+    total: number;
+  }>;
+  byStatus: Array<{
+    status: string;
+    count: number;
+  }>;
+}
+
 
 

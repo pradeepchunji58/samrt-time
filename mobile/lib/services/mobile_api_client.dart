@@ -291,6 +291,9 @@ class MobileApiClient {
     required String deviceId,
     required bool mockedLocation,
     required String idempotencyKey,
+    String? source,
+    String? qrToken,
+    String? earlyCheckoutReason,
     String? reason,
     String? fieldActivityCategory,
     String? fieldActivityComment,
@@ -309,6 +312,10 @@ class MobileApiClient {
         'deviceId': deviceId,
         'mockedLocation': mockedLocation,
         'idempotencyKey': idempotencyKey,
+        if (source != null && source.trim().isNotEmpty) 'source': source.trim(),
+        if (qrToken != null && qrToken.trim().isNotEmpty) 'qrToken': qrToken.trim(),
+        if (earlyCheckoutReason != null && earlyCheckoutReason.trim().isNotEmpty)
+          'earlyCheckoutReason': earlyCheckoutReason.trim(),
         if (reason != null && reason.trim().isNotEmpty) 'reason': reason.trim(),
         if (fieldActivityCategory != null && fieldActivityCategory.trim().isNotEmpty)
           'fieldActivityCategory': fieldActivityCategory.trim(),
@@ -323,6 +330,44 @@ class MobileApiClient {
       },
     );
     return PunchResponse.fromJson(json);
+  }
+
+  Future<List<AttendanceAppealItem>> fetchAppeals() async {
+    final json = await _requestJson('GET', '/appeals');
+    return (json['items'] as List<dynamic>?)
+            ?.map((e) => AttendanceAppealItem.fromJson(e as Map<String, dynamic>))
+            .toList() ??
+        const <AttendanceAppealItem>[];
+  }
+
+  Future<AttendanceAppealItem> submitAppeal({
+    required String workDateLocal,
+    required String requestedCheckInLocal,
+    required String requestedCheckOutLocal,
+    required String reasonCategory,
+    String? reasonNote,
+    String? attachmentName,
+    String? attachmentMime,
+    List<int>? attachmentBytes,
+  }) async {
+    final json = await _requestJson(
+      'POST',
+      '/appeals',
+      body: {
+        'workDateLocal': workDateLocal,
+        'requestedCheckInLocal': requestedCheckInLocal,
+        'requestedCheckOutLocal': requestedCheckOutLocal,
+        'reasonCategory': reasonCategory,
+        if (reasonNote != null && reasonNote.trim().isNotEmpty) 'reasonNote': reasonNote.trim(),
+        if (attachmentBytes != null && attachmentName != null)
+          'proofFile': {
+            'originalName': attachmentName,
+            'mimeType': attachmentMime ?? 'application/octet-stream',
+            'dataBase64': base64Encode(attachmentBytes),
+          },
+      },
+    );
+    return AttendanceAppealItem.fromJson(json['appeal'] as Map<String, dynamic>? ?? const {});
   }
 
   Future<({List<MobileNotificationItem> items, int unreadCount})> fetchNotifications() async {
@@ -382,6 +427,11 @@ class MobileApiClient {
       },
     );
     return MobileProfilePayload.fromJson(json);
+  }
+
+  Future<MyDocumentsOverview> fetchMyDocuments() async {
+    final json = await _requestJson('GET', '/documents');
+    return MyDocumentsOverview.fromJson(json);
   }
 
   Future<UploadedDocItem> uploadProfileDocument({

@@ -33,7 +33,7 @@ function makeCompany(overrides: Partial<Company> = {}): Company {
   };
 }
 
-test('TASK N1: SuperAdmin menu groups and item labels follow the exact 9-group order', () => {
+test('TASK N1 / C2: SuperAdmin menu groups and item labels follow the exact 9-group order', () => {
   const company = makeCompany();
   const { menuGroups } = filterMenuForPrincipal({
     role: 'SuperAdmin',
@@ -43,24 +43,31 @@ test('TASK N1: SuperAdmin menu groups and item labels follow the exact 9-group o
 
   assert.deepEqual(
     menuGroups.map((g) => g.groupId),
-    ['teams', 'attendance', 'leave', 'payroll', 'onboarding', 'offboarding', 'projects', 'assets', 'settings'],
+    ['my_space', 'teams', 'attendance', 'leave', 'payroll', 'onboarding', 'projects', 'assets', 'settings'],
   );
 
   const byGroup = Object.fromEntries(menuGroups.map((g) => [g.groupId, g.items.map((i) => i.labelEn)]));
 
-  assert.deepEqual(byGroup.teams, ['All employees', 'Add employee', 'Documents', 'Profile updates']);
+  assert.deepEqual(byGroup.my_space, [
+    'My Attendance',
+    'My Attendance History',
+    'My Documents',
+    'Profile Update',
+  ]);
+  assert.deepEqual(byGroup.teams, ['All employees', 'Documents', 'Profile updates']);
   assert.deepEqual(byGroup.attendance, [
     'Attendance Dashboard',
-    'My Attendance',
     'Attendances',
     'Bulk Attendance',
-    'Shifts',
-    'Shift Roster',
+    'Attendance Appeals',
     'Attendance Requests',
-    'Check-in/Check-out Logs',
+    'Attendance Report',
     'Late Arrivals',
     'Early Departures',
     'Monthly Summary',
+    'Check-in/Check-out Logs',
+    'Shifts',
+    'Shift Roster',
     'Time Policy',
   ]);
   assert.deepEqual(byGroup.leave, [
@@ -84,16 +91,18 @@ test('TASK N1: SuperAdmin menu groups and item labels follow the exact 9-group o
     'Reports',
     'Configuration',
   ]);
-  assert.deepEqual(byGroup.onboarding, ['Onboarding Dashboard', 'Candidates', 'Onboarding Tasks']);
-  assert.deepEqual(byGroup.offboarding, ['Offboarding Dashboard']);
+  assert.deepEqual(byGroup.onboarding, ['Onboarding Dashboard', 'Candidates', 'Offboarding Dashboard']);
   assert.deepEqual(byGroup.projects, ['Project Dashboard', 'Project Tasks', 'Timesheets']);
   assert.deepEqual(byGroup.assets, [
     'Asset Dashboard',
-    'Assets',
-    'Asset Branches',
+    'Asset Register',
+    'Deploy and Handover',
+    'Physical Audit',
     'Asset Requests',
-    'Asset Allocation',
-    'Asset History',
+    'Valuation Report',
+    'Document Vault',
+    'System Log',
+    'Configuration',
   ]);
   assert.deepEqual(byGroup.settings, [
     'Company Profile',
@@ -112,7 +121,7 @@ test('TASK N1: SuperAdmin menu groups and item labels follow the exact 9-group o
   }
 });
 
-test('TASK N1: Employee receives only personal-scope 8 menu items', () => {
+test('TASK N1 / C2: Employee receives only personal-scope menu items including My Space', () => {
   const company = makeCompany();
   const { menu } = filterMenuForPrincipal({
     role: 'Employee',
@@ -124,11 +133,13 @@ test('TASK N1: Employee receives only personal-scope 8 menu items', () => {
     menu.map((m) => m.labelEn),
     [
       'My Attendance',
+      'My Attendance History',
+      'My Documents',
+      'Profile Update',
       'My Leave Requests',
       'Pay Slips',
       'Loans and Salary Advances',
       'Reimbursements',
-      'Onboarding Tasks',
       'Timesheets',
       'Asset Requests',
     ],
@@ -202,7 +213,7 @@ test('TASK N1: Feature flags and disabled modules hide menu entries and block di
   assert.equal(payrollAuth.code, 'MODULE_DISABLED');
 });
 
-test('TASK N1: Direct URL authorization blocks unauthorized roles and resolves legacy redirects', () => {
+test('TASK N1 / C2: Direct URL authorization blocks unauthorized roles and resolves legacy redirects', () => {
   const company = makeCompany();
 
   const empCompanyProfile = authorizeMenuRoute({
@@ -250,6 +261,26 @@ test('TASK N1: Direct URL authorization blocks unauthorized roles and resolves l
   assert.equal(mgrRoot.allowed, true);
   assert.equal(mgrRoot.canonicalPath, '/attendance/dashboard');
 
+  const legacyAddEmp = authorizeMenuRoute({
+    rawPath: '/teams/employees/add',
+    role: 'CompanyAdmin',
+    permissions: rolePermissions('CompanyAdmin'),
+    company,
+  });
+  assert.equal(legacyAddEmp.allowed, true);
+  assert.equal(legacyAddEmp.canonicalPath, '/onboarding/candidates');
+  assert.equal(legacyAddEmp.redirectedFrom, '/teams/employees/add');
+
+  const legacyTasks = authorizeMenuRoute({
+    rawPath: '/onboarding/tasks',
+    role: 'Employee',
+    permissions: rolePermissions('Employee'),
+    company,
+  });
+  assert.equal(legacyTasks.allowed, true);
+  assert.equal(legacyTasks.canonicalPath, '/my-space/documents');
+  assert.equal(legacyTasks.redirectedFrom, '/onboarding/tasks');
+
   const legacyWorksites = authorizeMenuRoute({
     rawPath: '/worksites',
     role: 'CompanyAdmin',
@@ -270,12 +301,13 @@ test('TASK N1: Direct URL authorization blocks unauthorized roles and resolves l
   assert.equal(auditAuth.allowed, true);
 });
 
-test('TASK N1: Migration 0002_seed_menu_permissions_1_1_0 dryRun, idempotent up, and down steps work without data loss', async () => {
+test('TASK N1 / C2: Migrations 0002 & 0008 dryRun, idempotent up, and down steps work without data loss', async () => {
   const store = new MemoryStore();
   const legacyCompany = makeCompany({
     enabledModules: ['companies', 'auth', 'worksites', 'employees', 'attendance', 'scheduling', 'geofence', 'monitoring'],
     hideSoonBadges: undefined,
     menuVersion: undefined,
+    featureFlags: {},
   });
   await store.createCompany(legacyCompany);
 
@@ -288,6 +320,9 @@ test('TASK N1: Migration 0002_seed_menu_permissions_1_1_0 dryRun, idempotent up,
   const mig0002Dry = dry.find((d) => d.id === '0002_seed_menu_permissions_1_1_0');
   assert.ok(mig0002Dry);
   assert.equal(mig0002Dry.result.affectedCount, 1);
+  const mig0008Dry = dry.find((d) => d.id === '0008_c2_menu_rbac_update_1_7_0');
+  assert.ok(mig0008Dry);
+  assert.equal(mig0008Dry.result.affectedCount, 1);
 
   // Up run applies all registered migrations cleanly
   const applied = await runner.runUp({ executedBy: 'test-runner', batchSize: 10 });
@@ -296,6 +331,9 @@ test('TASK N1: Migration 0002_seed_menu_permissions_1_1_0 dryRun, idempotent up,
   assert.ok(updatedCompany);
   assert.equal(updatedCompany.menuVersion, '1.1.0');
   assert.equal(updatedCompany.hideSoonBadges, false);
+  assert.equal(updatedCompany.featureFlags?.my_space, true);
+  assert.equal(updatedCompany.featureFlags?.attendance_appeals, true);
+  assert.equal(updatedCompany.featureFlags?.attendance_report, true);
   for (const mod of ['leave', 'payroll', 'offboarding', 'projects', 'assets']) {
     assert.ok(updatedCompany.enabledModules.includes(mod), `Missing ${mod} after 1.1.0 migration`);
   }

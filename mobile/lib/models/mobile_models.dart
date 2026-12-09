@@ -251,12 +251,53 @@ class PunchRecordItem {
   }
 }
 
+class AttendanceAppealItem {
+  final String id;
+  final String workDateLocal;
+  final String requestedCheckInLocal;
+  final String requestedCheckOutLocal;
+  final String reasonCategory;
+  final String? reasonNote;
+  final String status;
+  final String? decisionComment;
+
+  const AttendanceAppealItem({
+    required this.id,
+    required this.workDateLocal,
+    required this.requestedCheckInLocal,
+    required this.requestedCheckOutLocal,
+    required this.reasonCategory,
+    this.reasonNote,
+    required this.status,
+    this.decisionComment,
+  });
+
+  factory AttendanceAppealItem.fromJson(Map<String, dynamic> json) {
+    return AttendanceAppealItem(
+      id: (json['id'] ?? '').toString(),
+      workDateLocal: (json['workDateLocal'] ?? '').toString(),
+      requestedCheckInLocal: (json['requestedCheckIn12h'] ?? json['requestedCheckInLocal'] ?? '').toString(),
+      requestedCheckOutLocal: (json['requestedCheckOut12h'] ?? json['requestedCheckOutLocal'] ?? '').toString(),
+      reasonCategory: (json['reasonCategory'] ?? '').toString(),
+      reasonNote: json['reasonNote']?.toString(),
+      status: (json['status'] ?? 'pending').toString(),
+      decisionComment: json['decisionComment']?.toString(),
+    );
+  }
+}
+
 class HomeDayRecord {
   final String date;
   final String timezone;
+  final String? serverNowUtc;
+  final String? siteLocalTime12h;
+  final String timezoneOffsetLabel;
+  final String greetingPeriod;
   final AssignedShiftInfo assignedShift;
   final String scheduledCheckIn;
   final String scheduledCheckOut;
+  final String? scheduledCheckIn12h;
+  final String? scheduledCheckOut12h;
   final String status;
   final bool checkedIn;
   final String? firstInUtc;
@@ -266,13 +307,26 @@ class HomeDayRecord {
   final int earlyLeaveMinutes;
   final List<PunchRecordItem> actualPunches;
   final String zoneStatus;
+  final List<String> allowedPunchSources;
+  final String earlyCheckoutReasonMode;
+  final bool earlyCheckoutRequiredNow;
+  final int appealMaxDaysBack;
+  final bool appealTwoStageApproval;
+  final bool siteQrEnabled;
+  final List<AttendanceAppealItem> recentAppeals;
 
   const HomeDayRecord({
     required this.date,
     required this.timezone,
+    this.serverNowUtc,
+    this.siteLocalTime12h,
+    this.timezoneOffsetLabel = 'UTC+03:00',
+    this.greetingPeriod = 'morning',
     required this.assignedShift,
     required this.scheduledCheckIn,
     required this.scheduledCheckOut,
+    this.scheduledCheckIn12h,
+    this.scheduledCheckOut12h,
     required this.status,
     required this.checkedIn,
     required this.firstInUtc,
@@ -282,6 +336,13 @@ class HomeDayRecord {
     required this.earlyLeaveMinutes,
     required this.actualPunches,
     required this.zoneStatus,
+    this.allowedPunchSources = const ['web', 'mobile', 'qr'],
+    this.earlyCheckoutReasonMode = 'early_only',
+    this.earlyCheckoutRequiredNow = false,
+    this.appealMaxDaysBack = 7,
+    this.appealTwoStageApproval = true,
+    this.siteQrEnabled = false,
+    this.recentAppeals = const [],
   });
 
   factory HomeDayRecord.fromJson(Map<String, dynamic> json) {
@@ -309,11 +370,17 @@ class HomeDayRecord {
     return HomeDayRecord(
       date: (json['date'] ?? '').toString(),
       timezone: (json['timezone'] ?? 'Asia/Riyadh').toString(),
+      serverNowUtc: json['serverNowUtc']?.toString(),
+      siteLocalTime12h: json['siteLocalTime12h']?.toString(),
+      timezoneOffsetLabel: (json['timezoneOffsetLabel'] ?? 'UTC+03:00').toString(),
+      greetingPeriod: (json['greetingPeriod'] ?? 'morning').toString(),
       assignedShift: AssignedShiftInfo.fromJson(
         json['assignedShift'] as Map<String, dynamic>? ?? const {},
       ),
       scheduledCheckIn: (json['scheduledCheckIn'] ?? '08:30').toString(),
       scheduledCheckOut: (json['scheduledCheckOut'] ?? '17:00').toString(),
+      scheduledCheckIn12h: json['scheduledCheckIn12h']?.toString(),
+      scheduledCheckOut12h: json['scheduledCheckOut12h']?.toString(),
       status: (json['status'] ?? 'Absent').toString(),
       checkedIn: derivedCheckedIn,
       firstInUtc: json['firstInUtc']?.toString(),
@@ -323,6 +390,19 @@ class HomeDayRecord {
       earlyLeaveMinutes: (json['earlyLeaveMinutes'] as num?)?.toInt() ?? 0,
       actualPunches: punches,
       zoneStatus: resolvedZoneStatus,
+      allowedPunchSources: (json['allowedPunchSources'] as List<dynamic>?)
+              ?.map((e) => e.toString())
+              .toList() ??
+          const ['web', 'mobile', 'qr'],
+      earlyCheckoutReasonMode: (json['earlyCheckoutReasonMode'] ?? 'early_only').toString(),
+      earlyCheckoutRequiredNow: json['earlyCheckoutRequiredNow'] == true,
+      appealMaxDaysBack: (json['appealMaxDaysBack'] as num?)?.toInt() ?? 7,
+      appealTwoStageApproval: json['appealTwoStageApproval'] != false,
+      siteQrEnabled: json['siteQrEnabled'] == true,
+      recentAppeals: (json['recentAppeals'] as List<dynamic>?)
+              ?.map((e) => AttendanceAppealItem.fromJson(e as Map<String, dynamic>))
+              .toList() ??
+          const [],
     );
   }
 }
@@ -881,6 +961,8 @@ class MobileProfilePayload {
   final String? photoReviewComment;
   final double photoChinCropRatio;
   final String? photoConsentLine;
+  final int completenessPercent;
+  final List<String> missingFields;
 
   const MobileProfilePayload({
     required this.rawProfile,
@@ -895,6 +977,8 @@ class MobileProfilePayload {
     this.photoReviewComment,
     this.photoChinCropRatio = 0.70,
     this.photoConsentLine,
+    this.completenessPercent = 0,
+    this.missingFields = const [],
   });
 
   factory MobileProfilePayload.fromJson(Map<String, dynamic> json) {
@@ -956,6 +1040,104 @@ class MobileProfilePayload {
       photoChinCropRatio:
           (photoSettings['chinCropRatio'] as num?)?.toDouble() ?? 0.70,
       photoConsentLine: photoSettings['consentLine']?.toString(),
+      completenessPercent: (json['completenessPercent'] as num?)?.toInt() ?? 0,
+      missingFields: (json['missingFields'] as List<dynamic>?)
+              ?.map((e) => e.toString())
+              .toList() ??
+          const [],
+    );
+  }
+}
+
+class MyDocumentEntry {
+  final String id;
+  final String docType;
+  final String originalName;
+  final String mimeType;
+  final int sizeBytes;
+  final String uploadedAtUtc;
+  final String reviewStatus;
+  final String? reviewComment;
+  final String url;
+
+  const MyDocumentEntry({
+    required this.id,
+    required this.docType,
+    required this.originalName,
+    required this.mimeType,
+    required this.sizeBytes,
+    required this.uploadedAtUtc,
+    required this.reviewStatus,
+    this.reviewComment,
+    required this.url,
+  });
+
+  factory MyDocumentEntry.fromJson(Map<String, dynamic> json) {
+    return MyDocumentEntry(
+      id: (json['id'] ?? '').toString(),
+      docType: (json['docType'] ?? '').toString(),
+      originalName: (json['originalName'] ?? '').toString(),
+      mimeType: (json['mimeType'] ?? '').toString(),
+      sizeBytes: (json['sizeBytes'] as num?)?.toInt() ?? 0,
+      uploadedAtUtc: (json['uploadedAtUtc'] ?? '').toString(),
+      reviewStatus: (json['reviewStatus'] ?? 'pending').toString(),
+      reviewComment: json['reviewComment']?.toString(),
+      url: (json['url'] ?? '').toString(),
+    );
+  }
+}
+
+class MyRequiredDocumentItem {
+  final String kind;
+  final String label;
+  final String labelAr;
+  final bool requiredDoc;
+  final bool uploaded;
+
+  const MyRequiredDocumentItem({
+    required this.kind,
+    required this.label,
+    required this.labelAr,
+    required this.requiredDoc,
+    required this.uploaded,
+  });
+
+  factory MyRequiredDocumentItem.fromJson(Map<String, dynamic> json) {
+    return MyRequiredDocumentItem(
+      kind: (json['kind'] ?? '').toString(),
+      label: (json['label'] ?? '').toString(),
+      labelAr: (json['labelAr'] ?? json['label'] ?? '').toString(),
+      requiredDoc: json['required'] == true,
+      uploaded: json['uploaded'] == true,
+    );
+  }
+}
+
+class MyDocumentsOverview {
+  final List<MyDocumentEntry> documents;
+  final List<MyRequiredDocumentItem> requiredDocuments;
+  final List<String> missingMandatoryDocuments;
+
+  const MyDocumentsOverview({
+    required this.documents,
+    required this.requiredDocuments,
+    required this.missingMandatoryDocuments,
+  });
+
+  factory MyDocumentsOverview.fromJson(Map<String, dynamic> json) {
+    return MyDocumentsOverview(
+      documents: (json['documents'] as List<dynamic>?)
+              ?.map((e) => MyDocumentEntry.fromJson(e as Map<String, dynamic>))
+              .toList() ??
+          const [],
+      requiredDocuments: (json['requiredDocuments'] as List<dynamic>?)
+              ?.map((e) => MyRequiredDocumentItem.fromJson(e as Map<String, dynamic>))
+              .toList() ??
+          const [],
+      missingMandatoryDocuments: (json['missingMandatoryDocuments'] as List<dynamic>?)
+              ?.map((e) => e.toString())
+              .toList() ??
+          const [],
     );
   }
 }

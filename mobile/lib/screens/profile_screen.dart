@@ -430,7 +430,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                               borderRadius: BorderRadius.circular(10),
                             ),
                             child: Text(
-                              profile.submissionStatus,
+                              '${profile.submissionStatus} (${profile.completenessPercent}%)',
                               style: const TextStyle(
                                 color: AppColors.checkInBlue,
                                 fontWeight: FontWeight.w700,
@@ -440,6 +440,22 @@ class _ProfileScreenState extends State<ProfileScreen> {
                           ),
                         ],
                       ),
+                      const SizedBox(height: 10),
+                      LinearProgressIndicator(
+                        value: profile.completenessPercent / 100.0,
+                        minHeight: 7,
+                        backgroundColor: AppColors.surfaceMuted,
+                        color: profile.completenessPercent == 100
+                            ? AppColors.todayGreen
+                            : AppColors.checkInBlue,
+                      ),
+                      if (profile.missingFields.isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          'Missing: ${profile.missingFields.join(', ')}',
+                          style: const TextStyle(fontSize: 12, color: AppColors.checkOutRed),
+                        ),
+                      ],
                       if (profile.hrComments.isNotEmpty) ...[
                         const SizedBox(height: 12),
                         Text(

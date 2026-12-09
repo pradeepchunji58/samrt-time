@@ -3,7 +3,7 @@ import styles from './Table.module.css';
 
 export interface Column<T> {
   key: string;
-  header: string;
+  header: ReactNode;
   numeric?: boolean;
   render: (row: T) => ReactNode;
 }

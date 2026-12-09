@@ -125,7 +125,7 @@ test('Company logo validation, resizing, and FileStorage disk persistence across
   try {
     const storage1 = new LocalFileStorage(tmpDir);
 
-    // Reject spoofed SVG pretending to be PNG
+    // Reject spoofed SVG pretending to be PNG (SVG is supported, so PNG declaration triggers MIME_MISMATCH)
     await assert.rejects(
       () =>
         processAndStoreCompanyLogo({
@@ -133,6 +133,19 @@ test('Company logo validation, resizing, and FileStorage disk persistence across
           originalName: 'evil.png',
           declaredMimeType: 'image/png',
           buffer: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>'),
+          fileStorage: storage1,
+        }),
+      (err: unknown) => err instanceof LogoValidationError && err.code === 'MIME_MISMATCH',
+    );
+
+    // Reject invalid non-image garbage content
+    await assert.rejects(
+      () =>
+        processAndStoreCompanyLogo({
+          companyId: 'comp-1',
+          originalName: 'bad.png',
+          declaredMimeType: 'image/png',
+          buffer: Buffer.from('not-an-image-at-all'),
           fileStorage: storage1,
         }),
       (err: unknown) => err instanceof LogoValidationError && err.code === 'INVALID_IMAGE_CONTENT',

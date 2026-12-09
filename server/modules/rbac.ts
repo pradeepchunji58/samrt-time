@@ -88,10 +88,16 @@ export const EXTRA_ACTIONS_BY_PAGE: Record<string, ExtraActionDefinition[]> = {
     { key: 'approveStage2', labelEn: 'Approve Stage 2 (Project Manager)', labelAr: 'الاعتماد المرحلة ٢', permissionCode: 'attendance:approve_stage2' },
     { key: 'export', labelEn: 'Export CSV', labelAr: 'تصدير', permissionCode: 'attendance:export' },
   ],
+  'attendance-appeals': [
+    { key: 'approve', labelEn: 'Approve / Reject / Return Appeals', labelAr: 'اعتماد أو رفض التظلمات', permissionCode: 'attendance:appeals_approve' },
+  ],
   'attendance-requests': [
     { key: 'approve', labelEn: 'Approve / Reject / Return', labelAr: 'اعتماد أو رفض الطلبات', permissionCode: 'attendance:review' },
     { key: 'approveStage1', labelEn: 'Approve Stage 1', labelAr: 'الاعتماد المرحلة ١', permissionCode: 'attendance:approve_stage1' },
     { key: 'approveStage2', labelEn: 'Approve Stage 2', labelAr: 'الاعتماد المرحلة ٢', permissionCode: 'attendance:approve_stage2' },
+  ],
+  'attendance-report': [
+    { key: 'export', labelEn: 'Export A3 PDF / Excel / Print', labelAr: 'تصدير PDF A3 و Excel والطباعة', permissionCode: 'attendance:report_read' },
   ],
   'attendance-bulk': [
     { key: 'bulkSave', labelEn: 'Save / Overwrite Bulk Attendance', labelAr: 'حفظ واستبدال التحضير الجماعي', permissionCode: 'attendance.bulk' },
@@ -156,14 +162,18 @@ export const PAGE_MUTATION_PERMISSION_MAP: Record<
   string,
   { add?: string; edit?: string; delete?: string }
 > = {
+  'my-space-attendance-history': {},
+  'my-space-documents': { add: 'profile:self', edit: 'profile:self' },
+  'my-space-profile': { edit: 'profile:self' },
   'teams-employees-all': { add: 'employees:write', edit: 'employees:write', delete: 'employees:write' },
-  'teams-employees-add': { add: 'employees:write', edit: 'employees:write' },
   'teams-employees-documents': { add: 'employees:write', edit: 'employees:write' },
   'teams-employees-profile-updates': { edit: 'employees:write' },
   'attendance-my': { add: 'attendance:checkin', edit: 'attendance:checkin' },
   'attendance-list': { add: 'attendance:review', edit: 'attendance:review', delete: 'attendance:review' },
   'attendance-bulk': { add: 'attendance.bulk', edit: 'attendance.bulk' },
+  'attendance-appeals': { edit: 'attendance:appeals_approve' },
   'attendance-requests': { edit: 'attendance:review' },
+  'attendance-report': {},
   'attendance-time-policy': { add: 'scheduling:write', edit: 'scheduling:write', delete: 'scheduling:write' },
   'attendance-shifts': { add: 'shifts:add', edit: 'shifts:edit', delete: 'shifts:delete' },
   'attendance-shift-roster': { add: 'roster:add', edit: 'roster:edit', delete: 'roster:delete' },
@@ -175,7 +185,6 @@ export const PAGE_MUTATION_PERMISSION_MAP: Record<
   'leave-config': { edit: 'leave:manage' },
   'onboarding-dashboard': { add: 'invitations:write', edit: 'invitations:write' },
   'onboarding-candidates': { add: 'invitations:write', edit: 'invitations:write' },
-  'onboarding-tasks': { edit: 'onboarding:tasks_own' },
   'projects-dashboard': { add: 'monitoring:heartbeat', edit: 'monitoring:heartbeat' },
   'assets-dashboard': {},
   'assets-list': { add: 'assets:manage', edit: 'assets:manage', delete: 'assets:manage' },
@@ -554,7 +563,7 @@ export function buildDefaultMatrixCells(params: {
 export function createSeedRolesForCompany(companyId: string): CompanyRole[] {
   const now = new Date().toISOString();
   return DEFAULT_COMPANY_ROLES.map((seed) => ({
-    id: `role-${companyId.slice(0, 8)}-${seed.key}`,
+    id: `role-${companyId}-${seed.key}`,
     companyId,
     key: seed.key,
     nameEn: seed.nameEn,
@@ -768,6 +777,13 @@ export function resolveEffectiveRbac(params: {
   if (pageMatrix['settings-company-profile']?.view || pageMatrix['settings-roles']?.view) {
     permSet.add('companies:read');
   }
+  if (pageMatrix['attendance-my']?.view || pageMatrix['my-space-attendance-history']?.view) {
+    permSet.add('attendance:appeal_own');
+    permSet.add('attendance:read');
+  }
+  if (pageMatrix['my-space-documents']?.view || pageMatrix['my-space-profile']?.view) {
+    permSet.add('profile:self');
+  }
   // Any asset viewer needs read access to worksites & employees list (for project/location/custodian lookup)
   if (
     pageMatrix['assets-dashboard']?.view ||
@@ -815,7 +831,7 @@ export function syncRolesAndMatrixWithCatalog(params: {
   const existingKeys = new Set(params.roles.map((r) => r.key));
   const now = new Date().toISOString();
   const missingRoles: CompanyRole[] = DEFAULT_COMPANY_ROLES.filter((seed) => !existingKeys.has(seed.key)).map((seed) => ({
-    id: `role-${params.companyId.slice(0, 8)}-${seed.key}`,
+    id: `role-${params.companyId}-${seed.key}`,
     companyId: params.companyId,
     key: seed.key,
     nameEn: seed.nameEn,
@@ -908,5 +924,5 @@ export function syncRolesAndMatrixWithCatalog(params: {
 }
 
 export function newCompanyRoleId(companyId: string): string {
-  return `role-${companyId.slice(0, 6)}-${uuidv7().slice(-8)}`;
+  return `role-${companyId}-${uuidv7().slice(-8)}`;
 }

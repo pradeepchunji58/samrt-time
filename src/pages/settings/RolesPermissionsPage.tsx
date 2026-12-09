@@ -415,7 +415,7 @@ export function RolesPermissionsPage({ lang, user, company: _company, onRefresh 
                                   checked={Boolean(cell.extras?.[ex.key])}
                                   onChange={(e) => void handleCellChange(r.key, page.pageId, { extraKey: ex.key, value: e.target.checked })}
                                 />
-                                {ex.key.slice(0, 4)}
+                                {lang === 'ar' ? ex.labelAr : ex.labelEn}
                               </label>
                             ))}
                           </div>
@@ -459,6 +459,28 @@ export function RolesPermissionsPage({ lang, user, company: _company, onRefresh 
             value={formDesc}
             onChange={(e) => setFormDesc(e.target.value)}
           />
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <SelectField
+              id="role-color"
+              label="Chip Color"
+              value={formColor}
+              onChange={(e) => setFormColor(e.target.value as CompanyRoleDTO['color'])}
+            >
+              {['amber', 'emerald', 'blue', 'indigo', 'slate', 'teal', 'violet', 'rose'].map((c) => (
+                <option key={c} value={c}>{c}</option>
+              ))}
+            </SelectField>
+            <SelectField
+              id="role-icon"
+              label="Icon"
+              value={formIcon}
+              onChange={(e) => setFormIcon(e.target.value as CompanyRoleDTO['icon'])}
+            >
+              {['shield', 'crown', 'users', 'briefcase', 'user', 'wrench', 'checkSquare', 'star'].map((ic) => (
+                <option key={ic} value={ic}>{ic}</option>
+              ))}
+            </SelectField>
+          </div>
           <SelectField
             id="role-scope"
             label="Project Scope"
@@ -488,6 +510,58 @@ export function RolesPermissionsPage({ lang, user, company: _company, onRefresh 
             <Button type="submit">Create Role</Button>
           </div>
         </form>
+      </Modal>
+
+      {/* Edit Role Modal */}
+      <Modal open={Boolean(editRoleModal)} title={editRoleModal ? `Edit Role · ${editRoleModal.nameEn}` : ''} onClose={() => setEditRoleModal(null)}>
+        {editRoleModal && (
+          <form onSubmit={handleUpdateRole} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <TextField
+              id="edit-role-en"
+              label="Role Name (English)"
+              value={editRoleModal.nameEn}
+              onChange={(e) => setEditRoleModal({ ...editRoleModal, nameEn: e.target.value })}
+              required
+            />
+            <TextField
+              id="edit-role-ar"
+              label="Role Name (Arabic)"
+              value={editRoleModal.nameAr}
+              onChange={(e) => setEditRoleModal({ ...editRoleModal, nameAr: e.target.value })}
+            />
+            <TextField
+              id="edit-role-desc"
+              label="Description"
+              value={editRoleModal.description}
+              onChange={(e) => setEditRoleModal({ ...editRoleModal, description: e.target.value })}
+            />
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <SelectField
+                id="edit-role-color"
+                label="Chip Color"
+                value={editRoleModal.color}
+                onChange={(e) => setEditRoleModal({ ...editRoleModal, color: e.target.value as CompanyRoleDTO['color'] })}
+              >
+                {['amber', 'emerald', 'blue', 'indigo', 'slate', 'teal', 'violet', 'rose'].map((c) => (
+                  <option key={c} value={c}>{c}</option>
+                ))}
+              </SelectField>
+              <SelectField
+                id="edit-role-scope"
+                label="Project Scope"
+                value={editRoleModal.projectScope}
+                onChange={(e) => setEditRoleModal({ ...editRoleModal, projectScope: e.target.value as 'all' | 'assigned' })}
+              >
+                <option value="assigned">Assigned projects only</option>
+                <option value="all">All projects</option>
+              </SelectField>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 12 }}>
+              <Button type="button" variant="secondary" onClick={() => setEditRoleModal(null)}>Cancel</Button>
+              <Button type="submit">Save Changes</Button>
+            </div>
+          </form>
+        )}
       </Modal>
 
       {/* Users Holding Role Drawer */}

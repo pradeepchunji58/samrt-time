@@ -9,6 +9,8 @@ import {
   encodeAuditCursor,
   normalizeCompanyCode,
   redactAuditSnapshot,
+  type AttendanceAppealRecord,
+  type AttendanceAppealStatus,
   type AttendanceRecord,
   type AuditEntry,
   type AuditPage,
@@ -20,9 +22,11 @@ import {
   type CompanyShift,
   type DataStore,
   type DocumentVaultConfigRecord,
+  type EarlyCheckoutReasonMode,
   type EmployeeRecord,
   type ExportedCollectionMap,
   type HelloGreeting,
+  type PunchChannel,
   type RefreshTokenRecord,
   type Role,
   type SchemaMigrationRecord,
@@ -30,6 +34,7 @@ import {
   type StoredDocumentRecord,
   type SystemSchemaState,
   type SystemUpdateHistoryRecord,
+  type TableColumnPreference,
   type ThemePreference,
   type User,
   type VaultProvider,
@@ -121,6 +126,8 @@ export class MongoStore implements DataStore {
   private assetAuditEntries: Collection<StringIdDoc & Record<string, unknown>>;
   private assetActivities: Collection<StringIdDoc & Record<string, unknown>>;
   private assetRequests: Collection<StringIdDoc & Record<string, unknown>>;
+  private tableColumnPreferences: Collection<StringIdDoc & Record<string, unknown>>;
+  private attendanceAppeals: Collection<StringIdDoc & Record<string, unknown>>;
   private companyRoles = new Map<string, CompanyRole[]>();
   private companyPermissionMatrices = new Map<string, CompanyPermissionMatrix>();
   private companyShifts = new Map<string, CompanyShift[]>();
@@ -158,6 +165,8 @@ export class MongoStore implements DataStore {
     this.assetAuditEntries = db.collection('asset_audit_entries');
     this.assetActivities = db.collection('asset_activities');
     this.assetRequests = db.collection('asset_requests');
+    this.tableColumnPreferences = db.collection('table_column_preferences');
+    this.attendanceAppeals = db.collection('attendance_appeals');
   }
 
   static async connect(uri: string, dbName: string): Promise<MongoStore> {
@@ -166,7 +175,9 @@ export class MongoStore implements DataStore {
     const db = client.db(dbName);
     await db.command({ ping: 1 });
     const store = new MongoStore(client, db, dbName);
-    await store.ensureIndexes();
+    void store.ensureIndexes().catch((err) => {
+      console.warn('MongoDB background index sync warning:', err instanceof Error ? err.message : String(err));
+    });
     return store;
   }
 
@@ -194,20 +205,23 @@ export class MongoStore implements DataStore {
       this.documentVaultConfigs.createIndex({ companyId: 1, provider: 1 }, { unique: true }),
       this.storedDocuments.createIndex({ companyId: 1, employeeId: 1 }),
       this.storedDocuments.createIndex({ companyId: 1, legacyFileId: 1 }),
-      this.assetCategories.createIndex({ companyId: 1, code: 1 }),
+      this.assetCategories.createIndex({ companyId: 1, key: 1 }),
       this.projectLocations.createIndex({ companyId: 1, projectId: 1 }),
-      this.contractors.createIndex({ companyId: 1, name: 1 }),
+      this.contractors.createIndex({ companyId: 1, companyName: 1 }),
       this.assets.createIndex({ companyId: 1, tag: 1 }, { unique: true }),
       this.assets.createIndex({ qrToken: 1 }, { unique: true, sparse: true }),
       this.assets.createIndex({ companyId: 1, projectId: 1, status: 1 }),
-      this.assetCustodies.createIndex({ companyId: 1, assetId: 1, active: 1 }),
+      this.assetCustodies.createIndex({ companyId: 1, assetId: 1, status: 1 }),
       this.assetStatusHistory.createIndex({ companyId: 1, assetId: 1, changedAtUtc: -1 }),
       this.assetServices.createIndex({ companyId: 1, assetId: 1, serviceDate: -1 }),
       this.assetDocuments.createIndex({ companyId: 1, assetId: 1 }),
       this.assetAuditCycles.createIndex({ companyId: 1, status: 1 }),
       this.assetAuditEntries.createIndex({ companyId: 1, cycleId: 1, assetId: 1 }),
       this.assetActivities.createIndex({ companyId: 1, assetId: 1, createdAtUtc: -1 }),
-      this.assetRequests.createIndex({ companyId: 1, requesterEmployeeId: 1 }),
+      this.assetRequests.createIndex({ companyId: 1, requesterUserId: 1 }),
+      this.tableColumnPreferences.createIndex({ companyId: 1, userId: 1, tableKey: 1 }, { unique: true }),
+      this.attendanceAppeals.createIndex({ companyId: 1, employeeId: 1, workDateLocal: 1 }),
+      this.attendanceAppeals.createIndex({ companyId: 1, status: 1, createdAtUtc: -1 }),
     ]);
   }
 
@@ -448,6 +462,18 @@ export class MongoStore implements DataStore {
       ...(emp.photoUpdatedAtUtc ? { photoUpdatedAtUtc: emp.photoUpdatedAtUtc } : {}),
       ...(typeof emp.photoChinCropRatio === 'number' ? { photoChinCropRatio: emp.photoChinCropRatio } : {}),
       ...(emp.photoProcessorName ? { photoProcessorName: emp.photoProcessorName } : {}),
+      ...(emp.designation ? { designation: emp.designation } : {}),
+      ...(emp.dob ? { dob: emp.dob } : {}),
+      ...(emp.nationality ? { nationality: emp.nationality } : {}),
+      ...(emp.gender ? { gender: emp.gender } : {}),
+      ...(emp.address ? { address: emp.address } : {}),
+      ...(emp.secondaryPhone ? { secondaryPhone: emp.secondaryPhone } : {}),
+      ...(emp.emergencyContactName ? { emergencyContactName: emp.emergencyContactName } : {}),
+      ...(emp.emergencyContactPhone ? { emergencyContactPhone: emp.emergencyContactPhone } : {}),
+      ...(emp.emergencyContactRelation ? { emergencyContactRelation: emp.emergencyContactRelation } : {}),
+      ...(emp.profileSubmissionStatus ? { profileSubmissionStatus: emp.profileSubmissionStatus } : {}),
+      ...(emp.profileReviewComment ? { profileReviewComment: emp.profileReviewComment } : {}),
+      ...(emp.profileUpdatedAtUtc ? { profileUpdatedAtUtc: emp.profileUpdatedAtUtc } : {}),
       workSiteId: emp.workSiteId,
       ...(emp.managerId ? { managerId: emp.managerId } : {}),
       ...(emp.joiningDate ? { joiningDate: emp.joiningDate } : {}),
@@ -480,6 +506,20 @@ export class MongoStore implements DataStore {
     if (patch.fullName !== undefined) updates.fullName = patch.fullName;
     if (patch.fullNameAr !== undefined) updates.fullNameAr = patch.fullNameAr;
     if (patch.jobTitle !== undefined) updates.jobTitle = patch.jobTitle;
+    if (patch.designation !== undefined) updates.designation = patch.designation;
+    if (patch.dob !== undefined) updates.dob = patch.dob;
+    if (patch.nationality !== undefined) updates.nationality = patch.nationality;
+    if (patch.gender !== undefined) updates.gender = patch.gender;
+    if (patch.address !== undefined) updates.address = patch.address;
+    if (patch.secondaryPhone !== undefined) updates.secondaryPhone = patch.secondaryPhone;
+    if (patch.emergencyContactName !== undefined) updates.emergencyContactName = patch.emergencyContactName;
+    if (patch.emergencyContactPhone !== undefined) updates.emergencyContactPhone = patch.emergencyContactPhone;
+    if (patch.emergencyContactRelation !== undefined) updates.emergencyContactRelation = patch.emergencyContactRelation;
+    if (patch.profileSubmissionStatus !== undefined) updates.profileSubmissionStatus = patch.profileSubmissionStatus;
+    if (patch.profileReviewComment !== undefined) updates.profileReviewComment = patch.profileReviewComment;
+    if (patch.profileUpdatedAtUtc !== undefined) updates.profileUpdatedAtUtc = patch.profileUpdatedAtUtc;
+    if (patch.employeeCode !== undefined) updates.employeeCode = patch.employeeCode;
+    if (patch.active !== undefined) updates.active = patch.active;
     if (patch.photoFileId !== undefined) updates.photoFileId = patch.photoFileId;
     if (patch.originalPhotoFileId !== undefined) updates.originalPhotoFileId = patch.originalPhotoFileId;
     if (patch.processedPhotoFileId !== undefined) updates.processedPhotoFileId = patch.processedPhotoFileId;
@@ -788,6 +828,8 @@ export class MongoStore implements DataStore {
       asset_audit_entries,
       asset_activities,
       asset_requests,
+      table_column_preferences,
+      attendance_appeals,
     ] = await Promise.all([
       this.companies.countDocuments({}),
       this.users.countDocuments({}),
@@ -814,6 +856,8 @@ export class MongoStore implements DataStore {
       this.assetAuditEntries.countDocuments({}),
       this.assetActivities.countDocuments({}),
       this.assetRequests.countDocuments({}),
+      this.tableColumnPreferences.countDocuments({}),
+      this.attendanceAppeals.countDocuments({}),
     ]);
     return {
       companies,
@@ -841,6 +885,8 @@ export class MongoStore implements DataStore {
       asset_audit_entries,
       asset_activities,
       asset_requests,
+      table_column_preferences,
+      attendance_appeals,
     };
   }
 
@@ -886,6 +932,8 @@ export class MongoStore implements DataStore {
       asset_audit_entries: mapDocs(await this.assetAuditEntries.find(cidFilter).toArray()),
       asset_activities: mapDocs(await this.assetActivities.find(cidFilter).toArray()),
       asset_requests: mapDocs(await this.assetRequests.find(cidFilter).toArray()),
+      table_column_preferences: mapDocs(await this.tableColumnPreferences.find(cidFilter).toArray()),
+      attendance_appeals: mapDocs(await this.attendanceAppeals.find(cidFilter).toArray()),
       ...(Object.keys(compFilter).length ? {} : {}),
     };
   }
@@ -917,6 +965,8 @@ export class MongoStore implements DataStore {
         this.assetAuditEntries.deleteMany({}),
         this.assetActivities.deleteMany({}),
         this.assetRequests.deleteMany({}),
+        this.tableColumnPreferences.deleteMany({}),
+        this.attendanceAppeals.deleteMany({}),
       ]);
       this.companyRoles.clear();
       this.companyPermissionMatrices.clear();
@@ -948,6 +998,8 @@ export class MongoStore implements DataStore {
       this.assetAuditEntries.deleteMany({ companyId: cid }),
       this.assetActivities.deleteMany({ companyId: cid }),
       this.assetRequests.deleteMany({ companyId: cid }),
+      this.tableColumnPreferences.deleteMany({ companyId: cid }),
+      this.attendanceAppeals.deleteMany({ companyId: cid }),
     ]);
     this.companyRoles.delete(cid);
     this.companyPermissionMatrices.delete(cid);
@@ -1166,6 +1218,8 @@ export class MongoStore implements DataStore {
       asset_audit_entries: this.assetAuditEntries,
       asset_activities: this.assetActivities,
       asset_requests: this.assetRequests,
+      table_column_preferences: this.tableColumnPreferences,
+      attendance_appeals: this.attendanceAppeals,
     };
     const col = targetMap[collectionName];
     if (!col) return 0;
@@ -1184,7 +1238,9 @@ export class MongoStore implements DataStore {
         count++;
         continue;
       }
-      const id = String(r.id || r._id || (collectionName === 'asset_configs' ? r.companyId : '') || uuidv7());
+      const id = String(
+        (collectionName === 'asset_configs' ? r.companyId : '') || r.id || r._id || uuidv7(),
+      );
       const doc: StringIdDoc & Record<string, unknown> = { ...r, _id: id };
       await col.replaceOne({ _id: id }, doc, { upsert: true });
       count++;
@@ -1200,7 +1256,9 @@ export class MongoStore implements DataStore {
 
   async saveAssetConfig(config: AssetConfig): Promise<void> {
     const cid = assertCompanyId(config.companyId);
-    await this.assetConfigs.replaceOne({ companyId: cid }, { ...config, _id: cid }, { upsert: true });
+    const existing = await this.assetConfigs.findOne({ companyId: cid }, { projection: { _id: 1 } });
+    const targetId = existing?._id ?? cid;
+    await this.assetConfigs.replaceOne({ _id: targetId }, { ...config, _id: targetId }, { upsert: true });
   }
 
   async listAssetCategories(companyId: string): Promise<AssetCategory[]> {
@@ -1397,6 +1455,61 @@ export class MongoStore implements DataStore {
     const cid = assertCompanyId(req.companyId);
     await this.assetRequests.replaceOne({ _id: req.id, companyId: cid }, { ...req, _id: req.id }, { upsert: true });
   }
+
+  async getTableColumnPreference(
+    companyId: string,
+    userId: string,
+    tableKey: string,
+  ): Promise<TableColumnPreference | null> {
+    const cid = assertCompanyId(companyId);
+    const doc = await this.tableColumnPreferences.findOne({ companyId: cid, userId, tableKey });
+    return doc ? (stripMongoId(doc) as unknown as TableColumnPreference) : null;
+  }
+
+  async saveTableColumnPreference(pref: TableColumnPreference): Promise<void> {
+    const cid = assertCompanyId(pref.companyId);
+    const id = pref.id || `${cid}:${pref.userId}:${pref.tableKey}`;
+    await this.tableColumnPreferences.replaceOne(
+      { companyId: cid, userId: pref.userId, tableKey: pref.tableKey },
+      { ...pref, id, _id: id, companyId: cid },
+      { upsert: true },
+    );
+  }
+
+  async deleteTableColumnPreference(companyId: string, userId: string, tableKey: string): Promise<boolean> {
+    const cid = assertCompanyId(companyId);
+    const res = await this.tableColumnPreferences.deleteOne({ companyId: cid, userId, tableKey });
+    return res.deletedCount > 0;
+  }
+
+  async listAttendanceAppeals(
+    companyId: string,
+    filter?: { employeeId?: string; status?: AttendanceAppealStatus },
+  ): Promise<AttendanceAppealRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const q: Record<string, unknown> = { companyId: cid };
+    if (filter?.status) q.status = filter.status;
+    if (filter?.employeeId) {
+      q.$or = [{ employeeId: filter.employeeId }, { employeeUserId: filter.employeeId }];
+    }
+    const docs = await this.attendanceAppeals.find(q).sort({ createdAtUtc: -1 }).toArray();
+    return docs.map((d) => stripMongoId(d) as unknown as AttendanceAppealRecord);
+  }
+
+  async getAttendanceAppealById(companyId: string, appealId: string): Promise<AttendanceAppealRecord | null> {
+    const cid = assertCompanyId(companyId);
+    const doc = await this.attendanceAppeals.findOne({ _id: appealId, companyId: cid });
+    return doc ? (stripMongoId(doc) as unknown as AttendanceAppealRecord) : null;
+  }
+
+  async upsertAttendanceAppeal(appeal: AttendanceAppealRecord): Promise<void> {
+    const cid = assertCompanyId(appeal.companyId);
+    await this.attendanceAppeals.replaceOne(
+      { _id: appeal.id, companyId: cid },
+      { ...appeal, _id: appeal.id, companyId: cid },
+      { upsert: true },
+    );
+  }
 }
 
 function stripMongoId(d: Record<string, unknown>): Record<string, unknown> {
@@ -1461,6 +1574,13 @@ function companyToDoc(c: Company): StringIdDoc & Record<string, unknown> {
     ...(c.attendanceWorkflow ? { attendanceWorkflow: c.attendanceWorkflow } : {}),
     ...(c.featureFlags ? { featureFlags: c.featureFlags } : {}),
     allowFutureBulkAttendance: Boolean(c.allowFutureBulkAttendance),
+    earlyCheckoutReasonMode: c.earlyCheckoutReasonMode || 'never',
+    appealMaxDaysBack: c.appealMaxDaysBack ?? 7,
+    appealTwoStageApproval: Boolean(c.appealTwoStageApproval),
+    allowedPunchSources:
+      Array.isArray(c.allowedPunchSources) && c.allowedPunchSources.length > 0
+        ? c.allowedPunchSources
+        : ['web', 'mobile', 'qr'],
     createdAtUtc: new Date(c.createdAtUtc),
     updatedAtUtc: new Date(c.updatedAtUtc),
   };
@@ -1553,6 +1673,16 @@ function toCompany(d: Record<string, unknown>): Company {
       d.featureFlags && typeof d.featureFlags === 'object' ? (d.featureFlags as Record<string, boolean>) : undefined,
     ),
     allowFutureBulkAttendance: Boolean(d.allowFutureBulkAttendance),
+    earlyCheckoutReasonMode:
+      d.earlyCheckoutReasonMode === 'always' || d.earlyCheckoutReasonMode === 'early_only'
+        ? (d.earlyCheckoutReasonMode as EarlyCheckoutReasonMode)
+        : 'never',
+    appealMaxDaysBack: typeof d.appealMaxDaysBack === 'number' ? d.appealMaxDaysBack : 7,
+    appealTwoStageApproval: Boolean(d.appealTwoStageApproval),
+    allowedPunchSources:
+      Array.isArray(d.allowedPunchSources) && d.allowedPunchSources.length > 0
+        ? (d.allowedPunchSources.map(String) as PunchChannel[])
+        : ['web', 'mobile', 'qr'],
     createdAtUtc: toIso(d.createdAtUtc),
     updatedAtUtc: toIso(d.updatedAtUtc),
   };
@@ -1577,6 +1707,11 @@ function workSiteToDoc(cid: string, site: WorkSite): StringIdDoc & Record<string
     ...(Array.isArray(site.allowedNetworkCidrs) && site.allowedNetworkCidrs.length > 0
       ? { allowedNetworkCidrs: site.allowedNetworkCidrs }
       : {}),
+    ...(Array.isArray(site.allowedPunchSources) && site.allowedPunchSources.length > 0
+      ? { allowedPunchSources: site.allowedPunchSources }
+      : {}),
+    ...(site.qrSecret ? { qrSecret: site.qrSecret } : {}),
+    ...(site.qrUpdatedAtUtc ? { qrUpdatedAtUtc: site.qrUpdatedAtUtc } : {}),
     ...(site.defaultShiftId ? { defaultShiftId: site.defaultShiftId } : {}),
     shiftStartLocal: site.shiftStartLocal,
     shiftEndLocal: site.shiftEndLocal,
@@ -1614,6 +1749,9 @@ function toWorkSite(d: Record<string, unknown>): WorkSite {
       ? String(d.webPunchPolicy)
       : 'allow') as WorkSite['webPunchPolicy'],
     ...(Array.isArray(d.allowedNetworkCidrs) ? { allowedNetworkCidrs: d.allowedNetworkCidrs.map(String) } : {}),
+    ...(Array.isArray(d.allowedPunchSources) ? { allowedPunchSources: d.allowedPunchSources.map(String) as PunchChannel[] } : {}),
+    ...(d.qrSecret ? { qrSecret: String(d.qrSecret) } : {}),
+    ...(d.qrUpdatedAtUtc ? { qrUpdatedAtUtc: toIso(d.qrUpdatedAtUtc) } : {}),
     ...(d.defaultShiftId ? { defaultShiftId: String(d.defaultShiftId) } : {}),
     shiftStartLocal: String(d.shiftStartLocal),
     shiftEndLocal: String(d.shiftEndLocal),
@@ -1643,6 +1781,20 @@ function toEmployee(d: Record<string, unknown>): EmployeeRecord {
     ...(Array.isArray(d.assignedProjectIds) ? { assignedProjectIds: d.assignedProjectIds.map(String) } : {}),
     department: String(d.department),
     ...(d.jobTitle ? { jobTitle: String(d.jobTitle) } : {}),
+    ...(d.designation ? { designation: String(d.designation) } : {}),
+    ...(d.dob ? { dob: String(d.dob) } : {}),
+    ...(d.nationality ? { nationality: String(d.nationality) } : {}),
+    ...(d.gender ? { gender: String(d.gender) } : {}),
+    ...(d.address ? { address: String(d.address) } : {}),
+    ...(d.secondaryPhone ? { secondaryPhone: String(d.secondaryPhone) } : {}),
+    ...(d.emergencyContactName ? { emergencyContactName: String(d.emergencyContactName) } : {}),
+    ...(d.emergencyContactPhone ? { emergencyContactPhone: String(d.emergencyContactPhone) } : {}),
+    ...(d.emergencyContactRelation ? { emergencyContactRelation: String(d.emergencyContactRelation) } : {}),
+    ...(d.profileSubmissionStatus
+      ? { profileSubmissionStatus: String(d.profileSubmissionStatus) as EmployeeRecord['profileSubmissionStatus'] }
+      : {}),
+    ...(d.profileReviewComment ? { profileReviewComment: String(d.profileReviewComment) } : {}),
+    ...(d.profileUpdatedAtUtc ? { profileUpdatedAtUtc: String(d.profileUpdatedAtUtc) } : {}),
     ...(d.photoFileId ? { photoFileId: String(d.photoFileId) } : {}),
     ...(d.originalPhotoFileId ? { originalPhotoFileId: String(d.originalPhotoFileId) } : {}),
     ...(d.processedPhotoFileId ? { processedPhotoFileId: String(d.processedPhotoFileId) } : {}),
@@ -1709,6 +1861,8 @@ function attendanceToDoc(cid: string, r: AttendanceRecord): StringIdDoc & Record
     ...(r.fieldActivityId ? { fieldActivityId: r.fieldActivityId } : {}),
     ...(r.fieldActivityCategory ? { fieldActivityCategory: r.fieldActivityCategory } : {}),
     ...(r.fieldActivityStatus ? { fieldActivityStatus: r.fieldActivityStatus } : {}),
+    ...(r.earlyCheckoutReason ? { earlyCheckoutReason: r.earlyCheckoutReason } : {}),
+    ...(r.appealId ? { appealId: r.appealId } : {}),
     ...(r.reviewedBy ? { reviewedBy: r.reviewedBy } : {}),
     ...(r.reviewedAtUtc ? { reviewedAtUtc: new Date(r.reviewedAtUtc) } : {}),
   };
@@ -1755,6 +1909,8 @@ function toAttendance(d: Record<string, unknown>): AttendanceRecord {
     ...(d.fieldActivityStatus
       ? { fieldActivityStatus: String(d.fieldActivityStatus) as AttendanceRecord['fieldActivityStatus'] }
       : {}),
+    ...(d.earlyCheckoutReason ? { earlyCheckoutReason: String(d.earlyCheckoutReason) } : {}),
+    ...(d.appealId ? { appealId: String(d.appealId) } : {}),
     ...(d.reviewedBy ? { reviewedBy: String(d.reviewedBy) } : {}),
     ...(d.reviewedAtUtc ? { reviewedAtUtc: toIso(d.reviewedAtUtc) } : {}),
   };

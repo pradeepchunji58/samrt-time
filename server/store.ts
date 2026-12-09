@@ -71,6 +71,9 @@ export function isValidCompanyCode(raw: string, allowSeededCode?: string): boole
   return COMPANY_CODE_RE.test(norm);
 }
 
+export type PunchChannel = 'web' | 'mobile' | 'qr';
+export type EarlyCheckoutReasonMode = 'early_only' | 'always' | 'never';
+
 export interface ShiftConfig {
   startLocal: string;
   endLocal: string;
@@ -89,6 +92,7 @@ export interface CompanyShift {
   crossMidnight: boolean;
   graceMinutes: number;
   overtimeAllowed: boolean;
+  allowedPunchSources?: PunchChannel[];
   effectiveFrom: string;
   effectiveTo?: string;
   workSiteId?: string;
@@ -219,6 +223,10 @@ export interface Company {
   featureFlags?: Record<string, boolean>;
   hideSoonBadges?: boolean;
   allowFutureBulkAttendance?: boolean;
+  earlyCheckoutReasonMode?: EarlyCheckoutReasonMode;
+  appealMaxDaysBack?: number;
+  appealTwoStageApproval?: boolean;
+  allowedPunchSources?: PunchChannel[];
   menuVersion?: string;
   createdAtUtc: string;
   updatedAtUtc: string;
@@ -299,6 +307,16 @@ export function withCompanyLogoUrl(c: Company): Company {
     ...(c.allowFutureBulkAttendance !== undefined
       ? { allowFutureBulkAttendance: Boolean(c.allowFutureBulkAttendance) }
       : {}),
+    earlyCheckoutReasonMode: c.earlyCheckoutReasonMode || 'never',
+    appealMaxDaysBack:
+      typeof c.appealMaxDaysBack === 'number' && Number.isFinite(c.appealMaxDaysBack) && c.appealMaxDaysBack >= 1
+        ? Math.min(90, Math.round(c.appealMaxDaysBack))
+        : 7,
+    appealTwoStageApproval: Boolean(c.appealTwoStageApproval),
+    allowedPunchSources:
+      Array.isArray(c.allowedPunchSources) && c.allowedPunchSources.length > 0
+        ? c.allowedPunchSources
+        : ['web', 'mobile', 'qr'],
     menuVersion: c.menuVersion,
   };
   if (c.logoFileId) {
@@ -368,6 +386,9 @@ export interface WorkSite {
   verificationMode: 'geofence' | 'remote_reason' | 'supervisor_approval';
   webPunchPolicy?: 'allow' | 'allow_network_only' | 'require_mobile_app';
   allowedNetworkCidrs?: string[];
+  allowedPunchSources?: PunchChannel[];
+  qrSecret?: string;
+  qrUpdatedAtUtc?: string;
   defaultShiftId?: string;
   shiftStartLocal: string;
   shiftEndLocal: string;
@@ -395,6 +416,18 @@ export interface EmployeeRecord {
   assignedProjectIds?: string[];
   department: string;
   jobTitle?: string;
+  designation?: string;
+  dob?: string;
+  nationality?: string;
+  gender?: string;
+  address?: string;
+  secondaryPhone?: string;
+  emergencyContactName?: string;
+  emergencyContactPhone?: string;
+  emergencyContactRelation?: string;
+  profileSubmissionStatus?: 'Draft' | 'Submitted' | 'ChangesRequested' | 'Approved' | 'Rejected';
+  profileReviewComment?: string;
+  profileUpdatedAtUtc?: string;
   photoFileId?: string;
   originalPhotoFileId?: string;
   processedPhotoFileId?: string;
@@ -589,7 +622,7 @@ export interface AttendanceRecord {
   checkedZoneSnapshot?: CheckedZoneSnapshot | null;
   remoteNote: string;
   workedMinutes: number;
-  source?: 'web' | 'mobile' | 'manual' | 'biometric' | 'kiosk' | 'qr';
+  source?: 'web' | 'mobile' | 'manual' | 'biometric' | 'kiosk' | 'qr' | 'Appeal';
   sourceLabel?: string;
   workDateLocal?: string;
   bulkStatus?: 'Full Day' | 'Off Day' | 'Absent';
@@ -604,6 +637,8 @@ export interface AttendanceRecord {
   fieldActivityId?: string;
   fieldActivityCategory?: 'Field visit' | 'Government office' | 'Client site' | 'Other';
   fieldActivityStatus?: 'pending' | 'approved' | 'rejected';
+  earlyCheckoutReason?: string;
+  appealId?: string;
   checkInLatitude?: number;
   checkInLongitude?: number;
   checkInAccuracyMeters?: number;
@@ -614,6 +649,65 @@ export interface AttendanceRecord {
   checkOutInsideZone?: boolean;
   reviewedBy?: string;
   reviewedAtUtc?: string;
+}
+
+export interface TableColumnPreference {
+  id: string;
+  companyId: string;
+  userId: string;
+  tableKey: string;
+  visibleColumns: string[];
+  columnOrder: string[];
+  updatedAtUtc: string;
+}
+
+export type AttendanceAppealReasonCode =
+  | 'forgot_punch'
+  | 'gps_signal_issue'
+  | 'device_issue'
+  | 'field_visit'
+  | 'shift_exception'
+  | 'other';
+
+export type AttendanceAppealStatus =
+  | 'pending'
+  | 'pending_stage2'
+  | 'approved'
+  | 'rejected'
+  | 'returned';
+
+export interface AttendanceAppealRecord {
+  id: string;
+  companyId: string;
+  employeeId: string;
+  employeeUserId: string;
+  employeeName: string;
+  employeeCode?: string;
+  workSiteId: string;
+  workSiteName: string;
+  siteTimezone: string;
+  workDateLocal: string;
+  claimedCheckInLocal: string;
+  claimedCheckOutLocal: string;
+  claimedCheckInUtc: string;
+  claimedCheckOutUtc: string;
+  workedMinutes: number;
+  reasonCode: AttendanceAppealReasonCode;
+  reasonNote: string;
+  proofDocumentId?: string;
+  proofFileName?: string;
+  status: AttendanceAppealStatus;
+  stage1By?: string;
+  stage1ByName?: string;
+  stage1AtUtc?: string;
+  stage1Note?: string;
+  reviewedBy?: string;
+  reviewedByName?: string;
+  reviewedAtUtc?: string;
+  decisionComment?: string;
+  attendanceRecordId?: string;
+  createdAtUtc: string;
+  updatedAtUtc: string;
 }
 
 export interface AuditEntry {
@@ -712,6 +806,20 @@ export interface DataStore {
       contractorId?: string | null;
       role?: Role;
       assignedProjectIds?: string[];
+      designation?: string;
+      dob?: string;
+      nationality?: string;
+      gender?: string;
+      address?: string;
+      secondaryPhone?: string;
+      emergencyContactName?: string;
+      emergencyContactPhone?: string;
+      emergencyContactRelation?: string;
+      profileSubmissionStatus?: 'Draft' | 'Submitted' | 'ChangesRequested' | 'Approved' | 'Rejected';
+      profileReviewComment?: string;
+      profileUpdatedAtUtc?: string;
+      employeeCode?: string;
+      active?: boolean;
     },
   ): Promise<EmployeeRecord | null>;
 
@@ -819,6 +927,17 @@ export interface DataStore {
   listAssetRequests(companyId: string): Promise<AssetRequestRecord[]>;
   upsertAssetRequest(req: AssetRequestRecord): Promise<void>;
 
+  getTableColumnPreference(companyId: string, userId: string, tableKey: string): Promise<TableColumnPreference | null>;
+  saveTableColumnPreference(pref: TableColumnPreference): Promise<void>;
+  deleteTableColumnPreference(companyId: string, userId: string, tableKey: string): Promise<boolean>;
+
+  listAttendanceAppeals(
+    companyId: string,
+    filter?: { employeeId?: string; status?: AttendanceAppealStatus },
+  ): Promise<AttendanceAppealRecord[]>;
+  getAttendanceAppealById(companyId: string, appealId: string): Promise<AttendanceAppealRecord | null>;
+  upsertAttendanceAppeal(appeal: AttendanceAppealRecord): Promise<void>;
+
   clearCollections(opts?: { companyIdFilter?: string }): Promise<void>;
 }
 
@@ -869,7 +988,9 @@ export const LEGACY_ROUTE_REDIRECTS: Record<string, string> = {
   '/scheduling': '/attendance/time-policy',
   '/geofence': '/settings/work-sites-geofences',
   '/employees': '/teams/employees',
+  '/teams/employees/add': '/onboarding/candidates',
   '/invitations': '/onboarding/dashboard',
+  '/onboarding/tasks': '/my-space/documents',
   '/worksites': '/settings/work-sites-geofences',
   '/settings': '/settings/company-profile',
   '/assets': '/assets/dashboard',
@@ -1005,8 +1126,44 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
     permissions: [
       { code: 'employees:read', description: 'View and search employee directory' },
       { code: 'employees:write', description: 'Onboard employees with encrypted PII and consent' },
+      { code: 'employees:view_sensitive', description: 'View full National ID / Iqama numbers' },
+      { code: 'profile:self', description: 'Manage own profile update draft and personal documents' },
     ],
     menuEntries: [
+      {
+        id: 'my-space-documents',
+        groupId: 'my_space',
+        groupLabelEn: 'My Space',
+        groupLabelAr: 'مساحتي',
+        groupIcon: 'userCheck',
+        groupOrder: 5,
+        labelEn: 'My Documents',
+        labelAr: 'مستنداتي',
+        icon: 'fileText',
+        path: '/my-space/documents',
+        permission: 'profile:self',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager', 'Employee'],
+        featureFlag: 'my_space',
+        status: 'built',
+        order: 5.3,
+      },
+      {
+        id: 'my-space-profile',
+        groupId: 'my_space',
+        groupLabelEn: 'My Space',
+        groupLabelAr: 'مساحتي',
+        groupIcon: 'userCheck',
+        groupOrder: 5,
+        labelEn: 'Profile Update',
+        labelAr: 'تحديث الملف الشخصي',
+        icon: 'userCog',
+        path: '/my-space/profile',
+        permission: 'profile:self',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager', 'Employee'],
+        featureFlag: 'my_space',
+        status: 'built',
+        order: 5.4,
+      },
       {
         id: 'teams-employees-all',
         groupId: 'teams',
@@ -1026,24 +1183,6 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
         order: 11,
       },
       {
-        id: 'teams-employees-add',
-        groupId: 'teams',
-        groupLabelEn: 'Teams',
-        groupLabelAr: 'الفرق',
-        groupIcon: 'users',
-        groupOrder: 10,
-        subGroup: 'Employees',
-        subGroupAr: 'الموظفون',
-        labelEn: 'Add employee',
-        labelAr: 'إضافة موظف',
-        icon: 'userPlus',
-        path: '/teams/employees/add',
-        permission: 'employees:write',
-        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR'],
-        status: 'built',
-        order: 12,
-      },
-      {
         id: 'teams-employees-documents',
         groupId: 'teams',
         groupLabelEn: 'Teams',
@@ -1057,7 +1196,7 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
         icon: 'fileText',
         path: '/teams/employees/documents',
         permission: 'employees:read',
-        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR'],
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager'],
         status: 'built',
         order: 13,
       },
@@ -1092,8 +1231,45 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
       { code: 'attendance:review', description: 'Approve/reject punches, lock payroll months, and run auto-close' },
       { code: 'attendance:approve_stage1', description: 'Stage 1 project daily attendance approval and bulk verification' },
       { code: 'attendance:approve_stage2', description: 'Stage 2 project manager period approval, return, and field activity decisions' },
+      { code: 'attendance:appeal_own', description: 'Submit and view own attendance appeals' },
+      { code: 'attendance:appeals_read', description: 'View employee attendance appeals queue' },
+      { code: 'attendance:appeals_approve', description: 'Approve, reject, or return employee attendance appeals' },
+      { code: 'attendance:report_read', description: 'View and export multi-month attendance reports' },
     ],
     menuEntries: [
+      {
+        id: 'attendance-my',
+        groupId: 'my_space',
+        groupLabelEn: 'My Space',
+        groupLabelAr: 'مساحتي',
+        groupIcon: 'userCheck',
+        groupOrder: 5,
+        labelEn: 'My Attendance',
+        labelAr: 'حضوري',
+        icon: 'clock',
+        path: '/attendance/my',
+        permission: 'attendance:checkin',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager', 'Employee'],
+        status: 'built',
+        order: 5.1,
+      },
+      {
+        id: 'my-space-attendance-history',
+        groupId: 'my_space',
+        groupLabelEn: 'My Space',
+        groupLabelAr: 'مساحتي',
+        groupIcon: 'userCheck',
+        groupOrder: 5,
+        labelEn: 'My Attendance History',
+        labelAr: 'سجل حضوري',
+        icon: 'history',
+        path: '/my-space/attendance-history',
+        permission: 'attendance:checkin',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager', 'Employee'],
+        featureFlag: 'my_space',
+        status: 'built',
+        order: 5.2,
+      },
       {
         id: 'attendance-dashboard',
         groupId: 'attendance',
@@ -1111,22 +1287,6 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
         order: 20,
       },
       {
-        id: 'attendance-my',
-        groupId: 'attendance',
-        groupLabelEn: 'Attendance',
-        groupLabelAr: 'الحضور',
-        groupIcon: 'clock',
-        groupOrder: 20,
-        labelEn: 'My Attendance',
-        labelAr: 'حضوري',
-        icon: 'clock',
-        path: '/attendance/my',
-        permission: 'attendance:checkin',
-        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager', 'Employee'],
-        status: 'built',
-        order: 21,
-      },
-      {
         id: 'attendance-list',
         groupId: 'attendance',
         groupLabelEn: 'Attendance',
@@ -1140,7 +1300,7 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
         permission: 'attendance:read',
         defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager'],
         status: 'built',
-        order: 22,
+        order: 21,
       },
       {
         id: 'attendance-bulk',
@@ -1157,41 +1317,24 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
         defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager'],
         featureFlag: 'bulk_attendance',
         status: 'built',
+        order: 22,
+      },
+      {
+        id: 'attendance-appeals',
+        groupId: 'attendance',
+        groupLabelEn: 'Attendance',
+        groupLabelAr: 'الحضور',
+        groupIcon: 'clock',
+        groupOrder: 20,
+        labelEn: 'Attendance Appeals',
+        labelAr: 'تظلمات الحضور',
+        icon: 'rotateCcw',
+        path: '/attendance/appeals',
+        permission: 'attendance:appeals_read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager'],
+        featureFlag: 'attendance_appeals',
+        status: 'built',
         order: 23,
-      },
-      {
-        id: 'attendance-shifts',
-        groupId: 'attendance',
-        groupLabelEn: 'Attendance',
-        groupLabelAr: 'الحضور',
-        groupIcon: 'clock',
-        groupOrder: 20,
-        labelEn: 'Shifts',
-        labelAr: 'الورديات',
-        icon: 'calendarDays',
-        path: '/attendance/shifts',
-        permission: 'scheduling:read',
-        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin'],
-        featureFlag: 'attendance_shifts',
-        status: 'built',
-        order: 23.5,
-      },
-      {
-        id: 'attendance-shift-roster',
-        groupId: 'attendance',
-        groupLabelEn: 'Attendance',
-        groupLabelAr: 'الحضور',
-        groupIcon: 'clock',
-        groupOrder: 20,
-        labelEn: 'Shift Roster',
-        labelAr: 'جدول الورديات',
-        icon: 'table',
-        path: '/attendance/shift-roster',
-        permission: 'scheduling:read',
-        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager'],
-        featureFlag: 'attendance_shift_roster',
-        status: 'built',
-        order: 23.6,
       },
       {
         id: 'attendance-requests',
@@ -1210,18 +1353,19 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
         order: 24,
       },
       {
-        id: 'attendance-logs',
+        id: 'attendance-report',
         groupId: 'attendance',
         groupLabelEn: 'Attendance',
         groupLabelAr: 'الحضور',
         groupIcon: 'clock',
         groupOrder: 20,
-        labelEn: 'Check-in/Check-out Logs',
-        labelAr: 'سجل الدخول والخروج',
-        icon: 'fingerprint',
-        path: '/attendance/logs',
-        permission: 'attendance:read',
+        labelEn: 'Attendance Report',
+        labelAr: 'تقرير الحضور',
+        icon: 'fileSpreadsheet',
+        path: '/attendance/report',
+        permission: 'attendance:report_read',
         defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager'],
+        featureFlag: 'attendance_report',
         status: 'built',
         order: 25,
       },
@@ -1273,6 +1417,56 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
         status: 'built',
         order: 28,
       },
+      {
+        id: 'attendance-logs',
+        groupId: 'attendance',
+        groupLabelEn: 'Attendance',
+        groupLabelAr: 'الحضور',
+        groupIcon: 'clock',
+        groupOrder: 20,
+        labelEn: 'Check-in/Check-out Logs',
+        labelAr: 'سجل الدخول والخروج',
+        icon: 'fingerprint',
+        path: '/attendance/logs',
+        permission: 'attendance:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager'],
+        status: 'built',
+        order: 29,
+      },
+      {
+        id: 'attendance-shifts',
+        groupId: 'attendance',
+        groupLabelEn: 'Attendance',
+        groupLabelAr: 'الحضور',
+        groupIcon: 'clock',
+        groupOrder: 20,
+        labelEn: 'Shifts',
+        labelAr: 'الورديات',
+        icon: 'calendarDays',
+        path: '/attendance/shifts',
+        permission: 'scheduling:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin'],
+        featureFlag: 'attendance_shifts',
+        status: 'built',
+        order: 29.1,
+      },
+      {
+        id: 'attendance-shift-roster',
+        groupId: 'attendance',
+        groupLabelEn: 'Attendance',
+        groupLabelAr: 'الحضور',
+        groupIcon: 'clock',
+        groupOrder: 20,
+        labelEn: 'Shift Roster',
+        labelAr: 'جدول الورديات',
+        icon: 'table',
+        path: '/attendance/shift-roster',
+        permission: 'scheduling:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager'],
+        featureFlag: 'attendance_shift_roster',
+        status: 'built',
+        order: 29.2,
+      },
     ],
   },
   {
@@ -1299,7 +1493,7 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
         defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager'],
         featureFlag: 'scheduling',
         status: 'built',
-        order: 29,
+        order: 29.3,
       },
       {
         id: 'leave-public-holidays',
@@ -1631,8 +1825,8 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
       {
         id: 'onboarding-dashboard',
         groupId: 'onboarding',
-        groupLabelEn: 'Onboarding',
-        groupLabelAr: 'تهيئة الموظفين',
+        groupLabelEn: 'Onboarding and Offboarding',
+        groupLabelAr: 'التأهيل وإنهاء الخدمة',
         groupIcon: 'userPlus',
         groupOrder: 50,
         labelEn: 'Onboarding Dashboard',
@@ -1647,8 +1841,8 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
       {
         id: 'onboarding-candidates',
         groupId: 'onboarding',
-        groupLabelEn: 'Onboarding',
-        groupLabelAr: 'تهيئة الموظفين',
+        groupLabelEn: 'Onboarding and Offboarding',
+        groupLabelAr: 'التأهيل وإنهاء الخدمة',
         groupIcon: 'userPlus',
         groupOrder: 50,
         labelEn: 'Candidates',
@@ -1659,22 +1853,6 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
         defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin'],
         status: 'built',
         order: 52,
-      },
-      {
-        id: 'onboarding-tasks',
-        groupId: 'onboarding',
-        groupLabelEn: 'Onboarding',
-        groupLabelAr: 'تهيئة الموظفين',
-        groupIcon: 'userPlus',
-        groupOrder: 50,
-        labelEn: 'Onboarding Tasks',
-        labelAr: 'مهام التهيئة',
-        icon: 'checkSquare',
-        path: '/onboarding/tasks',
-        permission: 'onboarding:tasks_own',
-        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager', 'Employee'],
-        status: 'built',
-        order: 53,
       },
     ],
   },
@@ -1688,20 +1866,20 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
     menuEntries: [
       {
         id: 'offboarding-dashboard',
-        groupId: 'offboarding',
-        groupLabelEn: 'Offboarding',
-        groupLabelAr: 'إنهاء الخدمة',
-        groupIcon: 'userMinus',
-        groupOrder: 60,
+        groupId: 'onboarding',
+        groupLabelEn: 'Onboarding and Offboarding',
+        groupLabelAr: 'التأهيل وإنهاء الخدمة',
+        groupIcon: 'userPlus',
+        groupOrder: 50,
         labelEn: 'Offboarding Dashboard',
         labelAr: 'لوحة إنهاء الخدمة',
-        icon: 'layoutDashboard',
+        icon: 'userMinus',
         path: '/offboarding/dashboard',
         permission: 'offboarding:read',
         defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR'],
         featureFlag: 'menu_offboarding',
         status: 'placeholder',
-        order: 61,
+        order: 53,
       },
     ],
   },
@@ -2071,6 +2249,7 @@ export function rolePermissions(role: Role): string[] {
         'auth:session',
         'invitations:read',
         'onboarding:tasks_own',
+        'profile:self',
         'worksites:read',
         'worksites:write',
         'employees:read',
@@ -2081,6 +2260,10 @@ export function rolePermissions(role: Role): string[] {
         'attendance.bulk',
         'attendance:review',
         'attendance:approve_stage1',
+        'attendance:appeal_own',
+        'attendance:appeals_read',
+        'attendance:appeals_approve',
+        'attendance:report_read',
         'leave:request_own',
         'leave:read',
         'payroll:payslips_own',
@@ -2100,6 +2283,7 @@ export function rolePermissions(role: Role): string[] {
         'companies:read',
         'auth:session',
         'onboarding:tasks_own',
+        'profile:self',
         'worksites:read',
         'employees:read',
         'scheduling:read',
@@ -2109,6 +2293,10 @@ export function rolePermissions(role: Role): string[] {
         'attendance.bulk',
         'attendance:review',
         'attendance:approve_stage2',
+        'attendance:appeal_own',
+        'attendance:appeals_read',
+        'attendance:appeals_approve',
+        'attendance:report_read',
         'leave:request_own',
         'leave:read',
         'payroll:payslips_own',
@@ -2130,6 +2318,7 @@ export function rolePermissions(role: Role): string[] {
         'companies:read',
         'auth:session',
         'onboarding:tasks_own',
+        'profile:self',
         'worksites:read',
         'employees:read',
         'scheduling:read',
@@ -2138,6 +2327,10 @@ export function rolePermissions(role: Role): string[] {
         'attendance:checkin',
         'attendance:review',
         'attendance:approve_stage2',
+        'attendance:appeal_own',
+        'attendance:appeals_read',
+        'attendance:appeals_approve',
+        'attendance:report_read',
         'leave:request_own',
         'leave:read',
         'payroll:payslips_own',
@@ -2158,6 +2351,8 @@ export function rolePermissions(role: Role): string[] {
         'scheduling:read',
         'attendance:read',
         'attendance:checkin',
+        'attendance:appeal_own',
+        'profile:self',
         'leave:request_own',
         'payroll:payslips_own',
         'payroll:requests_own',
@@ -2572,6 +2767,8 @@ export class MemoryStore implements DataStore {
   assetAuditEntries = new Map<string, AssetAuditEntry[]>();
   assetActivities = new Map<string, AssetActivityRecord[]>();
   assetRequests = new Map<string, AssetRequestRecord[]>();
+  tableColumnPreferences = new Map<string, TableColumnPreference>();
+  attendanceAppeals = new Map<string, AttendanceAppealRecord[]>();
 
   async listCompanyRoles(companyId: string): Promise<CompanyRole[]> {
     const cid = assertCompanyId(companyId);
@@ -3078,6 +3275,20 @@ export class MemoryStore implements DataStore {
       contractorId?: string | null;
       role?: Role;
       assignedProjectIds?: string[];
+      designation?: string;
+      dob?: string;
+      nationality?: string;
+      gender?: string;
+      address?: string;
+      secondaryPhone?: string;
+      emergencyContactName?: string;
+      emergencyContactPhone?: string;
+      emergencyContactRelation?: string;
+      profileSubmissionStatus?: 'Draft' | 'Submitted' | 'ChangesRequested' | 'Approved' | 'Rejected';
+      profileReviewComment?: string;
+      profileUpdatedAtUtc?: string;
+      employeeCode?: string;
+      active?: boolean;
     },
   ): Promise<EmployeeRecord | null> {
     const cid = assertCompanyId(companyId);
@@ -3088,6 +3299,24 @@ export class MemoryStore implements DataStore {
       ...(patch.fullName !== undefined ? { fullName: patch.fullName } : {}),
       ...(patch.fullNameAr !== undefined ? { fullNameAr: patch.fullNameAr } : {}),
       ...(patch.jobTitle !== undefined ? { jobTitle: patch.jobTitle } : {}),
+      ...(patch.designation !== undefined ? { designation: patch.designation } : {}),
+      ...(patch.dob !== undefined ? { dob: patch.dob } : {}),
+      ...(patch.nationality !== undefined ? { nationality: patch.nationality } : {}),
+      ...(patch.gender !== undefined ? { gender: patch.gender } : {}),
+      ...(patch.address !== undefined ? { address: patch.address } : {}),
+      ...(patch.secondaryPhone !== undefined ? { secondaryPhone: patch.secondaryPhone } : {}),
+      ...(patch.emergencyContactName !== undefined ? { emergencyContactName: patch.emergencyContactName } : {}),
+      ...(patch.emergencyContactPhone !== undefined ? { emergencyContactPhone: patch.emergencyContactPhone } : {}),
+      ...(patch.emergencyContactRelation !== undefined
+        ? { emergencyContactRelation: patch.emergencyContactRelation }
+        : {}),
+      ...(patch.profileSubmissionStatus !== undefined
+        ? { profileSubmissionStatus: patch.profileSubmissionStatus }
+        : {}),
+      ...(patch.profileReviewComment !== undefined ? { profileReviewComment: patch.profileReviewComment } : {}),
+      ...(patch.profileUpdatedAtUtc !== undefined ? { profileUpdatedAtUtc: patch.profileUpdatedAtUtc } : {}),
+      ...(patch.employeeCode !== undefined ? { employeeCode: patch.employeeCode } : {}),
+      ...(patch.active !== undefined ? { active: patch.active } : {}),
       ...(patch.photoFileId !== undefined ? { photoFileId: patch.photoFileId } : {}),
       ...(patch.originalPhotoFileId !== undefined ? { originalPhotoFileId: patch.originalPhotoFileId } : {}),
       ...(patch.processedPhotoFileId !== undefined ? { processedPhotoFileId: patch.processedPhotoFileId } : {}),
@@ -3286,6 +3515,8 @@ export class MemoryStore implements DataStore {
       asset_audit_entries: countMapLists(this.assetAuditEntries),
       asset_activities: countMapLists(this.assetActivities),
       asset_requests: countMapLists(this.assetRequests),
+      table_column_preferences: this.tableColumnPreferences.size,
+      attendance_appeals: countMapLists(this.attendanceAppeals),
     };
   }
 
@@ -3344,6 +3575,10 @@ export class MemoryStore implements DataStore {
       asset_audit_entries: flattenMapLists(this.assetAuditEntries),
       asset_activities: flattenMapLists(this.assetActivities),
       asset_requests: flattenMapLists(this.assetRequests),
+      table_column_preferences: Array.from(this.tableColumnPreferences.values())
+        .filter((p) => matchCompany(p.companyId))
+        .map((p) => ({ ...p })),
+      attendance_appeals: flattenMapLists(this.attendanceAppeals),
     };
   }
 
@@ -3373,6 +3608,8 @@ export class MemoryStore implements DataStore {
       this.assetAuditEntries.clear();
       this.assetActivities.clear();
       this.assetRequests.clear();
+      this.tableColumnPreferences.clear();
+      this.attendanceAppeals.clear();
       return;
     }
     this.companies.delete(cid);
@@ -3406,6 +3643,10 @@ export class MemoryStore implements DataStore {
     this.assetAuditEntries.delete(cid);
     this.assetActivities.delete(cid);
     this.assetRequests.delete(cid);
+    for (const [k, v] of this.tableColumnPreferences.entries()) {
+      if (v.companyId === cid) this.tableColumnPreferences.delete(k);
+    }
+    this.attendanceAppeals.delete(cid);
   }
 
   async importCollectionRecords(
@@ -3627,6 +3868,26 @@ export class MemoryStore implements DataStore {
         }
         break;
       }
+      case 'table_column_preferences': {
+        for (const row of filtered) {
+          const pref = row as unknown as TableColumnPreference;
+          if (pref.companyId && pref.userId && pref.tableKey) {
+            await this.saveTableColumnPreference(pref);
+            imported++;
+          }
+        }
+        break;
+      }
+      case 'attendance_appeals': {
+        for (const row of filtered) {
+          const app = row as unknown as AttendanceAppealRecord;
+          if (app.companyId && app.id) {
+            await this.upsertAttendanceAppeal(app);
+            imported++;
+          }
+        }
+        break;
+      }
     }
     return imported;
   }
@@ -3825,6 +4086,59 @@ export class MemoryStore implements DataStore {
 
   async upsertAssetRequest(req: AssetRequestRecord): Promise<void> {
     this.upsertInList(this.assetRequests, req);
+  }
+
+  async getTableColumnPreference(
+    companyId: string,
+    userId: string,
+    tableKey: string,
+  ): Promise<TableColumnPreference | null> {
+    const cid = assertCompanyId(companyId);
+    const key = `${cid}:${userId}:${tableKey}`;
+    const hit = this.tableColumnPreferences.get(key);
+    return hit ? { ...hit, visibleColumns: [...hit.visibleColumns], columnOrder: [...hit.columnOrder] } : null;
+  }
+
+  async saveTableColumnPreference(pref: TableColumnPreference): Promise<void> {
+    const cid = assertCompanyId(pref.companyId);
+    const key = `${cid}:${pref.userId}:${pref.tableKey}`;
+    this.tableColumnPreferences.set(key, {
+      ...pref,
+      companyId: cid,
+      visibleColumns: [...pref.visibleColumns],
+      columnOrder: [...pref.columnOrder],
+    });
+  }
+
+  async deleteTableColumnPreference(companyId: string, userId: string, tableKey: string): Promise<boolean> {
+    const cid = assertCompanyId(companyId);
+    const key = `${cid}:${userId}:${tableKey}`;
+    return this.tableColumnPreferences.delete(key);
+  }
+
+  async listAttendanceAppeals(
+    companyId: string,
+    filter?: { employeeId?: string; status?: AttendanceAppealStatus },
+  ): Promise<AttendanceAppealRecord[]> {
+    const cid = assertCompanyId(companyId);
+    let rows = [...(this.attendanceAppeals.get(cid) ?? [])];
+    if (filter?.employeeId) {
+      rows = rows.filter((a) => a.employeeId === filter.employeeId || a.employeeUserId === filter.employeeId);
+    }
+    if (filter?.status) {
+      rows = rows.filter((a) => a.status === filter.status);
+    }
+    return rows.sort((a, b) => b.createdAtUtc.localeCompare(a.createdAtUtc));
+  }
+
+  async getAttendanceAppealById(companyId: string, appealId: string): Promise<AttendanceAppealRecord | null> {
+    const cid = assertCompanyId(companyId);
+    const hit = (this.attendanceAppeals.get(cid) ?? []).find((a) => a.id === appealId);
+    return hit ? { ...hit } : null;
+  }
+
+  async upsertAttendanceAppeal(appeal: AttendanceAppealRecord): Promise<void> {
+    this.upsertInList(this.attendanceAppeals, appeal);
   }
 }
 

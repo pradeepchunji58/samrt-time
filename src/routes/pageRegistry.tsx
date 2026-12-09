@@ -12,6 +12,7 @@ import { AuditLogPage } from '../pages/AuditLogPage';
 import { CompanySettingsPage } from '../pages/CompanySettingsPage';
 import { DashboardPage } from '../pages/DashboardPage';
 import { EmployeesPage } from '../pages/EmployeesPage';
+import { EmployeeDocumentsPage } from '../pages/EmployeeDocumentsPage';
 import { HelloPage } from '../pages/HelloPage';
 import { InvitationsOnboardingPage } from '../pages/InvitationsOnboardingPage';
 import { MonitoringPage } from '../pages/MonitoringPage';
@@ -21,10 +22,26 @@ import { RolesPermissionsPage } from '../pages/settings/RolesPermissionsPage';
 import { DocumentVaultPage } from '../pages/settings/DocumentVaultPage';
 import { ShiftsPage } from '../pages/attendance/ShiftsPage';
 import { ShiftRosterPage } from '../pages/attendance/ShiftRosterPage';
+import { AttendanceAppealsPage } from '../pages/attendance/AttendanceAppealsPage';
+import { AttendanceReportPage } from '../pages/attendance/AttendanceReportPage';
+import { MyAttendancePage } from '../pages/MyAttendancePage';
+import { MyAttendanceHistoryPage } from '../pages/my-space/MyAttendanceHistoryPage';
+import { MyDocumentsPage } from '../pages/my-space/MyDocumentsPage';
+import { MyProfileUpdatePage } from '../pages/my-space/MyProfileUpdatePage';
 import { TimesheetsPage } from '../pages/AttendanceAnalyticsPages';
 import { SchedulingPage } from '../pages/SchedulingPage';
 import { SystemUpdatesPage } from '../pages/SystemUpdatesPage';
 import { WorkSitesAndGeofencePage } from '../pages/WorkSitesAndGeofencePage';
+import { AssetsConfigurationPage } from '../pages/assets/AssetsConfigurationPage';
+import { AssetsDashboardPage } from '../pages/assets/AssetsDashboardPage';
+import { AssetsRegisterPage } from '../pages/assets/AssetsRegisterPage';
+import { AssetDetailPage } from '../pages/assets/AssetDetailPage';
+import { AssetsHandoverPage } from '../pages/assets/AssetsHandoverPage';
+import { AssetsAuditPage } from '../pages/assets/AssetsAuditPage';
+import { AssetsValuationReportPage } from '../pages/assets/AssetsValuationReportPage';
+import { AssetsDocumentVaultPage } from '../pages/assets/AssetsDocumentVaultPage';
+import { AssetsSystemLogPage } from '../pages/assets/AssetsSystemLogPage';
+import { AssetsRequestsPage } from '../pages/assets/AssetsRequestsPage';
 import type {
   AttendanceRecord,
   AuditEntry,
@@ -43,9 +60,13 @@ export const LEGACY_ROUTE_REDIRECTS: Record<string, string> = {
   '/scheduling': '/attendance/time-policy',
   '/geofence': '/settings/work-sites-geofences',
   '/employees': '/teams/employees',
+  '/teams/employees/add': '/onboarding/candidates',
   '/invitations': '/onboarding/dashboard',
+  '/onboarding/tasks': '/my-space/documents',
   '/worksites': '/settings/work-sites-geofences',
   '/settings': '/settings/company-profile',
+  '/assets': '/assets/dashboard',
+  '/assets/register': '/assets/list',
 };
 
 export function resolveClientLegacyRoute(rawPath: string, role?: Role): string {
@@ -97,32 +118,12 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
       />
     </RouteGuard>
   ),
-  '/teams/employees/add': (ctx) => (
-    <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="employees" permission="employees:write">
-      <EmployeesPage
-        lang={ctx.lang}
-        user={ctx.user}
-        employees={ctx.employees}
-        workSites={ctx.workSites}
-        loading={ctx.loadingData}
-        initialTab="directory"
-        initialOpenAdd={true}
-        onSearch={ctx.onSearchEmployees}
-        onRefresh={() => ctx.onRefresh(ctx.activeCompanyId)}
-      />
-    </RouteGuard>
-  ),
   '/teams/employees/documents': (ctx) => (
     <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="employees" permission="employees:read">
-      <EmployeesPage
+      <EmployeeDocumentsPage
         lang={ctx.lang}
         user={ctx.user}
-        employees={ctx.employees}
         workSites={ctx.workSites}
-        loading={ctx.loadingData}
-        initialTab="photos"
-        onSearch={ctx.onSearchEmployees}
-        onRefresh={() => ctx.onRefresh(ctx.activeCompanyId)}
       />
     </RouteGuard>
   ),
@@ -158,14 +159,37 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
   ),
   '/attendance/my': (ctx) => (
     <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="attendance" permission="attendance:checkin">
-      <DashboardPage
+      <MyAttendancePage
+        lang={ctx.lang}
+        user={ctx.user}
+        onRefresh={() => ctx.onRefresh(ctx.activeCompanyId)}
+      />
+    </RouteGuard>
+  ),
+  '/my-space/attendance-history': (ctx) => (
+    <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="attendance" permission="attendance:checkin">
+      <MyAttendanceHistoryPage lang={ctx.lang} />
+    </RouteGuard>
+  ),
+  '/my-space/documents': (ctx) => (
+    <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="employees" permission="profile:self">
+      <MyDocumentsPage lang={ctx.lang} />
+    </RouteGuard>
+  ),
+  '/my-space/profile': (ctx) => (
+    <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="employees" permission="profile:self">
+      <MyProfileUpdatePage
+        lang={ctx.lang}
+        onRefresh={() => ctx.onRefresh(ctx.activeCompanyId)}
+      />
+    </RouteGuard>
+  ),
+  '/attendance/appeals': (ctx) => (
+    <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="attendance" permission="attendance:appeals_approve">
+      <AttendanceAppealsPage
         lang={ctx.lang}
         user={ctx.user}
         workSites={ctx.workSites}
-        employees={ctx.employees}
-        attendance={ctx.attendance}
-        loading={ctx.loadingData}
-        view="my"
         onRefresh={() => ctx.onRefresh(ctx.activeCompanyId)}
       />
     </RouteGuard>
@@ -256,6 +280,11 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
       />
     </RouteGuard>
   ),
+  '/attendance/report': (ctx) => (
+    <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="attendance" permission="attendance:report_read">
+      <AttendanceReportPage lang={ctx.lang} workSites={ctx.workSites} />
+    </RouteGuard>
+  ),
   '/attendance/time-policy': (ctx) => (
     <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="scheduling" permission="scheduling:read">
       <SchedulingPage
@@ -318,21 +347,6 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
         workSites={ctx.workSites}
         employees={ctx.employees}
         mode="candidates"
-        initialTab="reviews"
-        onOpenPhoto={ctx.onOpenPhoto}
-        onOpenSecurity={ctx.onOpenSecurity}
-        onRefreshWorkspace={() => ctx.onRefresh(ctx.activeCompanyId)}
-      />
-    </RouteGuard>
-  ),
-  '/onboarding/tasks': (ctx) => (
-    <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="invitations" permission="onboarding:tasks_own">
-      <InvitationsOnboardingPage
-        lang={ctx.lang}
-        user={ctx.user}
-        workSites={ctx.workSites}
-        employees={ctx.employees}
-        mode="tasks"
         initialTab="reviews"
         onOpenPhoto={ctx.onOpenPhoto}
         onOpenSecurity={ctx.onOpenSecurity}
@@ -455,6 +469,114 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
     </RouteGuard>
   ),
 
+  // Assets Module (A1-A8)
+  '/assets/dashboard': (ctx) => (
+    <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="assets" permission="assets:read">
+      <AssetsDashboardPage
+        lang={ctx.lang}
+        user={ctx.user}
+        company={ctx.company}
+        workSites={ctx.workSites}
+        onNavigate={ctx.onNavigate}
+      />
+    </RouteGuard>
+  ),
+  '/assets/list': (ctx) => (
+    <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="assets" permission="assets:read">
+      <AssetsRegisterPage
+        lang={ctx.lang}
+        user={ctx.user}
+        company={ctx.company}
+        workSites={ctx.workSites}
+        onNavigate={ctx.onNavigate}
+      />
+    </RouteGuard>
+  ),
+  '/assets/handover': (ctx) => (
+    <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="assets" permission="assets:read">
+      <AssetsHandoverPage
+        lang={ctx.lang}
+        user={ctx.user}
+        company={ctx.company}
+        workSites={ctx.workSites}
+        employees={ctx.employees}
+      />
+    </RouteGuard>
+  ),
+  '/assets/audit': (ctx) => (
+    <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="assets" permission="assets:read">
+      <AssetsAuditPage
+        lang={ctx.lang}
+        user={ctx.user}
+        company={ctx.company}
+        workSites={ctx.workSites}
+      />
+    </RouteGuard>
+  ),
+  '/assets/requests': (ctx) => (
+    <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="assets" permission="assets:read">
+      <AssetsRequestsPage
+        lang={ctx.lang}
+        user={ctx.user}
+        company={ctx.company}
+        workSites={ctx.workSites}
+      />
+    </RouteGuard>
+  ),
+  '/assets/reports/valuation': (ctx) => (
+    <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="assets" permission="assets:read">
+      <AssetsValuationReportPage
+        lang={ctx.lang}
+        user={ctx.user}
+        company={ctx.company}
+        workSites={ctx.workSites}
+        onNavigate={ctx.onNavigate}
+      />
+    </RouteGuard>
+  ),
+  '/assets/reports/warranty': (ctx) => (
+    <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="assets" permission="assets:read">
+      <AssetsValuationReportPage
+        lang={ctx.lang}
+        user={ctx.user}
+        company={ctx.company}
+        workSites={ctx.workSites}
+        onNavigate={ctx.onNavigate}
+      />
+    </RouteGuard>
+  ),
+  '/assets/document-vault': (ctx) => (
+    <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="assets" permission="assets:read">
+      <AssetsDocumentVaultPage
+        lang={ctx.lang}
+        user={ctx.user}
+        company={ctx.company}
+        workSites={ctx.workSites}
+        onNavigate={ctx.onNavigate}
+      />
+    </RouteGuard>
+  ),
+  '/assets/system-log': (ctx) => (
+    <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="assets" permission="assets:read">
+      <AssetsSystemLogPage
+        lang={ctx.lang}
+        company={ctx.company}
+        onNavigate={ctx.onNavigate}
+      />
+    </RouteGuard>
+  ),
+  '/assets/configuration': (ctx) => (
+    <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="assets" permission="assets:read">
+      <AssetsConfigurationPage
+        lang={ctx.lang}
+        user={ctx.user}
+        company={ctx.company}
+        workSites={ctx.workSites}
+        onRefresh={() => ctx.onRefresh(ctx.activeCompanyId)}
+      />
+    </RouteGuard>
+  ),
+
   // Legacy orphan utility routes kept working and linked from Roles and Access
   '/audit': (ctx) => (
     <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="audit" permission="audit:read">
@@ -479,6 +601,20 @@ export function renderRegisteredPage(
   ctx: PageRegistryContext,
   matchedEntry?: MenuEntry,
 ): ReactNode {
+  if (path.startsWith('/assets/detail/')) {
+    const assetId = decodeURIComponent(path.slice('/assets/detail/'.length).split('/')[0] || '');
+    return (
+      <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="assets" permission="assets:read">
+        <AssetDetailPage
+          assetId={assetId}
+          lang={ctx.lang}
+          user={ctx.user}
+          company={ctx.company}
+          onNavigate={ctx.onNavigate}
+        />
+      </RouteGuard>
+    );
+  }
   const entry = matchedEntry || ctx.menu.find((m) => m.path === path);
   const handler = BUILT_PAGE_HANDLERS[path];
   if (handler) {

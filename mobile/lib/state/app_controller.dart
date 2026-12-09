@@ -239,6 +239,34 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<List<AttendanceAppealItem>> fetchAppeals() async {
+    return api.fetchAppeals();
+  }
+
+  Future<AttendanceAppealItem> submitAppeal({
+    required String workDateLocal,
+    required String requestedCheckInLocal,
+    required String requestedCheckOutLocal,
+    required String reasonCategory,
+    String? reasonNote,
+    String? attachmentName,
+    String? attachmentMime,
+    List<int>? attachmentBytes,
+  }) async {
+    final item = await api.submitAppeal(
+      workDateLocal: workDateLocal,
+      requestedCheckInLocal: requestedCheckInLocal,
+      requestedCheckOutLocal: requestedCheckOutLocal,
+      reasonCategory: reasonCategory,
+      reasonNote: reasonNote,
+      attachmentName: attachmentName,
+      attachmentMime: attachmentMime,
+      attachmentBytes: attachmentBytes,
+    );
+    await loadHome().catchError((_) => null);
+    return item;
+  }
+
   Future<void> loadNotifications() async {
     final res = await api.fetchNotifications();
     notifications = res.items;

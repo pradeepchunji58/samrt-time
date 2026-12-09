@@ -264,10 +264,10 @@ test('TASK R9: Attendance Overview tiles, web coordinate-free source lock, per-p
     assert.equal(dashboardSrc.includes('navigator.geolocation'), false);
 
     const mobileHomeSrc = fs.readFileSync(path.join(process.cwd(), 'mobile/lib/screens/home_screen.dart'), 'utf8');
-    assert.ok(mobileHomeSrc.includes('turnOnLocationTitle'));
+    assert.ok(mobileHomeSrc.includes('locationPermissionDenied'));
     assert.ok(mobileHomeSrc.includes('LocationAccuracy.best'));
-    assert.ok(mobileHomeSrc.includes('testLocationBtn'));
-    assert.equal(mobileHomeSrc.includes('getPositionStream'), false);
+    assert.ok(mobileHomeSrc.includes('getPositionStream'));
+    assert.equal(mobileHomeSrc.includes('testLocationBtn'), false);
   } finally {
     await h.close();
   }

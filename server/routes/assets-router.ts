@@ -32,6 +32,10 @@ import {
   type QrVisibilityTier,
   QR_FIELD_KEYS,
 } from '../modules/assets.ts';
+import {
+  renderEmployeeCustodyFormPdf,
+  renderGenericTableReportPdf,
+} from '../modules/pdf-engine.ts';
 import type { Company, DataStore, EmployeeRecord, WorkSite } from '../store.ts';
 import type { RequestWithAuth } from './modules-router.ts';
 
@@ -115,23 +119,43 @@ function extractQrTokenFromScannedInput(raw: string): string {
   return trimmed;
 }
 
+const assetsSetupInFlight = new WeakMap<
+  DataStore,
+  Map<string, Promise<{ config: AssetConfig; categories: AssetCategory[] }>>
+>();
+
 export async function ensureCompanyAssetsSetup(
   store: DataStore,
   companyId: string,
 ): Promise<{ config: AssetConfig; categories: AssetCategory[] }> {
-  let config = await store.getAssetConfig(companyId);
-  if (!config) {
-    config = defaultAssetConfig(companyId);
-    await store.saveAssetConfig(config);
+  let byCompany = assetsSetupInFlight.get(store);
+  if (!byCompany) {
+    byCompany = new Map();
+    assetsSetupInFlight.set(store, byCompany);
   }
-  let categories = await store.listAssetCategories(companyId);
-  if (categories.length === 0) {
-    categories = defaultAssetCategoriesSeed(companyId);
-    for (const c of categories) {
-      await store.upsertAssetCategory(c);
+  const existingPromise = byCompany.get(companyId);
+  if (existingPromise) {
+    return existingPromise;
+  }
+  const run = (async () => {
+    let config = await store.getAssetConfig(companyId);
+    if (!config) {
+      config = defaultAssetConfig(companyId);
+      await store.saveAssetConfig(config);
     }
-  }
-  return { config, categories };
+    let categories = await store.listAssetCategories(companyId);
+    if (categories.length === 0) {
+      categories = defaultAssetCategoriesSeed(companyId);
+      for (const c of categories) {
+        await store.upsertAssetCategory(c);
+      }
+    }
+    return { config, categories };
+  })().finally(() => {
+    byCompany?.delete(companyId);
+  });
+  byCompany.set(companyId, run);
+  return run;
 }
 
 export async function generateUniqueAssetTag(
@@ -170,6 +194,40 @@ export function generateNextHandoverNumber(
     companyCode: company.code || company.slug.slice(0, 4).toUpperCase(),
   });
   return { handoverNumber, nextSeq: seq + 1 };
+}
+
+async function resolveEmployeeHandoverRevision(params: {
+  store: DataStore;
+  company: Company | null;
+  config: AssetConfig;
+  primaryEmployeeId: string;
+  projectCode?: string;
+}): Promise<{ baseFormNumber: string; revisionNumber: number; handoverNumber: string; nextSeq: number }> {
+  const { store, company, config, primaryEmployeeId, projectCode } = params;
+  const all = await store.listAssetCustodies(config.companyId);
+  const empCustodies = all.filter((c) => c.primaryEmployeeId === primaryEmployeeId);
+  let baseFormNumber = empCustodies.find((c) => c.baseFormNumber)?.baseFormNumber;
+  if (!baseFormNumber && empCustodies.length > 0) {
+    baseFormNumber = empCustodies[0].handoverNumber.replace(/-R\d+$/i, '');
+  }
+  let nextSeq = config.nextHandoverSeq;
+  if (!baseFormNumber) {
+    if (company) {
+      const gen = generateNextHandoverNumber(company, config, projectCode);
+      baseFormNumber = gen.handoverNumber;
+      nextSeq = gen.nextSeq;
+    } else {
+      baseFormNumber = `HO-${Date.now()}`;
+      nextSeq = (config.nextHandoverSeq || 1) + 1;
+    }
+  }
+  const maxRev = empCustodies.reduce((m, c) => {
+    const rev = typeof c.revisionNumber === 'number' ? c.revisionNumber : 1;
+    return Math.max(m, rev);
+  }, 0);
+  const revisionNumber = empCustodies.length === 0 ? 1 : maxRev + 1;
+  const handoverNumber = `${baseFormNumber}-R${revisionNumber}`;
+  return { baseFormNumber, revisionNumber, handoverNumber, nextSeq };
 }
 
 function buildAssetDto(params: {
@@ -510,6 +568,7 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
           const ht = b.handoverTemplate as Record<string, unknown>;
           const prevSnap = {
             version: existing.handoverTemplate.version,
+            assetsPerPage: (existing.handoverTemplate.assetsPerPage === 6 ? 6 : 8) as 6 | 8,
             orientation: existing.handoverTemplate.orientation,
             showRemarksColumn: existing.handoverTemplate.showRemarksColumn,
             showValueColumn: existing.handoverTemplate.showValueColumn,
@@ -526,6 +585,7 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
           };
           next.handoverTemplate = {
             version: (existing.handoverTemplate.version || 1) + 1,
+            assetsPerPage: Number(ht.assetsPerPage) === 6 ? 6 : 8,
             orientation: ht.orientation === 'landscape' ? 'landscape' : 'portrait',
             showRemarksColumn:
               ht.showRemarksColumn === 'always' || ht.showRemarksColumn === 'never' ? ht.showRemarksColumn : 'auto',
@@ -1377,6 +1437,8 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
         'ram',
         'storage',
         'os',
+        'primaryEmployeeCode',
+        'secondaryEmployeeCode',
         'notes',
       ];
       const sample = [
@@ -1389,7 +1451,7 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
         'SN-9001234',
         'OEM-5540-01',
         'Good',
-        'In store',
+        'Deployed',
         '2025-01-15',
         '5200',
         'Dell Technologies',
@@ -1397,13 +1459,15 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
         'ORA-10023',
         '2025-01-15',
         '2028-01-14',
-        'RUH',
-        '',
+        'RAK-01',
+        'RAK-MAIN',
         'Intel Core i7-1365U',
         '16GB',
         '512GB NVMe',
         'Windows 11 Pro',
-        'Initial store stock',
+        '306786',
+        '',
+        'Initial store stock or RAK project deployment',
       ];
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
       res.setHeader('Content-Disposition', 'attachment; filename="assets-import-template.csv"');
@@ -1478,6 +1542,25 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
       const pVal = Number(get('purchaseValue') || 0);
       if (Number.isNaN(pVal) || pVal < 0) errors.push('purchaseValue must be a valid positive number');
 
+      const primaryCode = get('primaryEmployeeCode') || get('custodianEmployeeId');
+      const secondaryCode = get('secondaryEmployeeCode') || get('secondaryEmployeeId');
+      let matchedPrimaryEmp: EmployeeRecord | undefined;
+      let matchedSecondaryEmp: EmployeeRecord | undefined;
+      if (primaryCode) {
+        matchedPrimaryEmp = employees.find((e) => (e.employeeCode || '').toUpperCase() === primaryCode.toUpperCase());
+        if (!matchedPrimaryEmp) {
+          errors.push(`Unknown primaryEmployeeCode "${primaryCode}"`);
+        } else if ((matchedPrimaryEmp.employeeType ?? 'TDC') !== 'TDC') {
+          errors.push(`Primary custodian "${primaryCode}" must be a TDC employee`);
+        }
+      }
+      if (secondaryCode) {
+        matchedSecondaryEmp = employees.find((e) => (e.employeeCode || '').toUpperCase() === secondaryCode.toUpperCase());
+        if (!matchedSecondaryEmp) {
+          errors.push(`Unknown secondaryEmployeeCode "${secondaryCode}"`);
+        }
+      }
+
       if (errors.length === 0) validCount += 1;
       else errorCount += 1;
 
@@ -1492,7 +1575,7 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
         serialNumber: get('serialNumber'),
         oemSerialNumber: get('oemSerialNumber'),
         condition: get('condition') || 'Good',
-        status: get('status') || 'In store',
+        status: get('status') || (matchedPrimaryEmp ? 'Deployed' : 'In store'),
         purchaseDate: get('purchaseDate'),
         purchaseValue: pVal,
         vendor: get('vendor'),
@@ -1508,6 +1591,10 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
         ram: get('ram'),
         storage: get('storage'),
         os: get('os'),
+        primaryEmployeeId: matchedPrimaryEmp?.id || '',
+        primaryEmployeeCode: matchedPrimaryEmp?.employeeCode || primaryCode,
+        secondaryEmployeeId: matchedSecondaryEmp?.id || '',
+        secondaryEmployeeCode: matchedSecondaryEmp?.employeeCode || secondaryCode,
         notes: get('notes'),
         errors,
       });
@@ -1548,9 +1635,12 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
       const { config, categories } = await ensureCompanyAssetsSetup(store, cid);
       const catByKey = new Map(categories.map((c) => [c.key, c]));
       const sitesById = new Map((await store.listWorkSites(cid)).map((s) => [s.id, s]));
+      const empsById = new Map((await store.listEmployees(cid, '', '')).map((e) => [e.id, e]));
+      const contractorsById = new Map((await store.listContractors(cid)).map((c) => [c.id, c]));
 
       const created: AssetRecord[] = [];
       let nextSeq = config.nextTagSeq;
+      let nextHandoverSeq = config.nextHandoverSeq;
       for (const row of validRows) {
         const catKey = String(row.categoryKey);
         const cat = catByKey.get(catKey);
@@ -1567,6 +1657,8 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
         }
         const nowIso = new Date().toISOString();
         const purchaseValue = Number(row.purchaseValue || 0);
+        const primaryEmp = row.primaryEmployeeId ? empsById.get(String(row.primaryEmployeeId)) : undefined;
+        const secondaryEmp = row.secondaryEmployeeId ? empsById.get(String(row.secondaryEmployeeId)) : undefined;
         const asset: AssetRecord = {
           id: newAssetId('ast'),
           companyId: cid,
@@ -1588,7 +1680,7 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
             custom: {},
           },
           condition: String(row.condition || 'Good'),
-          status: String(row.status || 'In store'),
+          status: primaryEmp ? 'Deployed' : String(row.status || 'In store'),
           purchaseDate: String(row.purchaseDate || ''),
           purchaseValue,
           additionalCost: 0,
@@ -1604,7 +1696,7 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
           qrToken: generateQrToken(),
           qrDisabled: false,
           qrScanCount: 0,
-          hasCustodyHistory: false,
+          hasCustodyHistory: Boolean(primaryEmp),
           createdBy: p.userId,
           createdByName: p.fullName,
           createdAtUtc: nowIso,
@@ -1627,9 +1719,51 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
           changedByName: p.fullName,
           changedAtUtc: nowIso,
         });
+        if (primaryEmp) {
+          const contractor = secondaryEmp?.contractorId ? contractorsById.get(secondaryEmp.contractorId) : undefined;
+          const handoverNumber = renderAssetPattern(config.handoverPattern, {
+            seq: nextHandoverSeq,
+            companyCode: company?.code || 'TDC',
+            projectCode: site?.code,
+          });
+          nextHandoverSeq += 1;
+          await store.upsertAssetCustody({
+            id: newAssetId('cst'),
+            companyId: cid,
+            assetId: asset.id,
+            assetTag: asset.tag,
+            handoverNumber,
+            status: 'active',
+            primaryEmployeeId: primaryEmp.id,
+            primaryEmployeeName: primaryEmp.fullName,
+            primaryEmployeeCode: primaryEmp.employeeCode || '',
+            primaryEmployeeType: 'TDC',
+            ...(secondaryEmp
+              ? {
+                  secondaryEmployeeId: secondaryEmp.id,
+                  secondaryEmployeeName: secondaryEmp.fullName,
+                  secondaryEmployeeCode: secondaryEmp.employeeCode || '',
+                  secondaryEmployeeType: secondaryEmp.employeeType ?? 'Contractor',
+                  ...(contractor
+                    ? { secondaryContractorId: contractor.id, secondaryContractorName: contractor.companyName }
+                    : {}),
+                }
+              : {}),
+            projectId: projId,
+            projectName: site?.name || '',
+            locationId: asset.locationId,
+            deployDate: nowIso.slice(0, 10),
+            note: 'Assigned during CSV import',
+            createdBy: p.userId,
+            createdByName: p.fullName,
+            createdAtUtc: nowIso,
+            updatedAtUtc: nowIso,
+          });
+        }
         created.push(asset);
       }
       config.nextTagSeq = nextSeq;
+      config.nextHandoverSeq = nextHandoverSeq;
       await store.saveAssetConfig(config);
       await logAssetActivity(store, {
         companyId: cid,
@@ -2018,18 +2152,28 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
                 }),
             primaryEmployeeDepartment: primEmp?.department || '',
             primaryEmployeeJobTitle: primEmp?.jobTitle || '',
+            primaryEmployeeIqama:
+              canViewCustodian && primEmp
+                ? hasPerm(p, 'employees:view_sensitive') || hasPerm(p, 'assets:manage')
+                  ? ctx.cipher.decrypt(primEmp.nationalIdEncrypted) || primEmp.nationalIdMasked
+                  : primEmp.nationalIdMasked
+                : '',
             secondaryEmployeeDepartment: secEmp?.department || '',
             secondaryContractorName: cu.secondaryContractorName || secContr?.companyName || '',
             assetDescription: asset?.description || '',
             assetBrand: asset?.brand || '',
             assetModel: asset?.model || '',
             assetSerialNumber: asset?.serialNumber || '',
+            assetBillNumber: asset?.invoiceNumber || '',
+            assetOracleRef: asset?.oracleRef || '',
             assetCategoryName: asset?.categoryName || '',
             assetStatus: asset?.status || '',
             assetCondition: asset?.condition || '',
             assetQrToken: asset?.qrToken || '',
             locationType: cu.locationId ? locMap.get(cu.locationId)?.type || '' : '',
             projectCode: siteMap.get(cu.projectId)?.code || '',
+            baseFormNumber: cu.baseFormNumber || cu.handoverNumber.replace(/-R\d+$/i, ''),
+            revisionNumber: cu.revisionNumber ?? 1,
             missingMandatoryDetails: flags?.missingMandatoryDetails || false,
             missingFields: flags?.missingFields || [],
             ...(canViewValue && flags
@@ -2037,6 +2181,66 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
               : {}),
           };
         });
+
+      // Group active custodies into ONE custody form per employee
+      const byEmpMap = new Map<
+        string,
+        {
+          primaryEmployeeId: string;
+          primaryEmployeeName: string;
+          primaryEmployeeCode?: string;
+          primaryEmployeeDepartment?: string;
+          primaryEmployeeIqama?: string;
+          formNumber: string;
+          baseFormNumber: string;
+          revisionNumber: number;
+          issueDate: string;
+          projectId: string;
+          projectName: string;
+          locationName?: string;
+          assetCount: number;
+          totalValue?: number;
+          custodies: typeof items;
+        }
+      >();
+      if (tab === 'active') {
+        for (const it of items) {
+          const prev = byEmpMap.get(it.primaryEmployeeId);
+          const itemRev = Number(it.revisionNumber ?? 1);
+          const itemBase = String(it.baseFormNumber || it.handoverNumber.replace(/-R\d+$/i, ''));
+          if (!prev) {
+            byEmpMap.set(it.primaryEmployeeId, {
+              primaryEmployeeId: it.primaryEmployeeId,
+              primaryEmployeeName: it.primaryEmployeeName,
+              primaryEmployeeCode: it.primaryEmployeeCode,
+              primaryEmployeeDepartment: it.primaryEmployeeDepartment,
+              primaryEmployeeIqama: it.primaryEmployeeIqama,
+              formNumber: `${itemBase}-R${itemRev}`,
+              baseFormNumber: itemBase,
+              revisionNumber: itemRev,
+              issueDate: it.deployDate,
+              projectId: it.projectId,
+              projectName: it.projectName,
+              locationName: it.locationName,
+              assetCount: 1,
+              ...(canViewValue ? { totalValue: Number(it.totalCostValue || 0) } : {}),
+              custodies: [it],
+            });
+          } else {
+            prev.custodies.push(it);
+            prev.assetCount += 1;
+            if (itemRev >= prev.revisionNumber) {
+              prev.revisionNumber = itemRev;
+              prev.baseFormNumber = itemBase;
+              prev.formNumber = `${itemBase}-R${itemRev}`;
+            }
+            if (it.deployDate > prev.issueDate) prev.issueDate = it.deployDate;
+            if (canViewValue) {
+              prev.totalValue = Number(((prev.totalValue || 0) + Number(it.totalCostValue || 0)).toFixed(2));
+            }
+          }
+        }
+      }
 
       const storeAssets = assets
         .filter((a) => a.status === 'In store' && (!allowedProjects || allowedProjects.has(a.projectId)))
@@ -2052,7 +2256,194 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
           }),
         );
 
-      res.json({ items, storeAssets, handoverTemplate: config.handoverTemplate, canViewValue });
+      res.json({
+        items,
+        employeeForms: Array.from(byEmpMap.values()),
+        storeAssets,
+        handoverTemplate: config.handoverTemplate,
+        canViewValue,
+      });
+    }),
+  );
+
+  // Per-employee B&W A4 PDF Custody Form (6 or 8 assets/page, QR codes per page, optional Document Vault save)
+  router.get(
+    '/assets/handover/pdf',
+    authMiddleware,
+    requireModule('assets'),
+    requirePermission('assets:read'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const store = resolveStore();
+      const employeeId = String(req.query.employeeId || '').trim();
+      const handoverNumberFilter = String(req.query.handoverNumber || '').trim();
+      const orientationOverride =
+        req.query.orientation === 'landscape'
+          ? 'landscape'
+          : req.query.orientation === 'portrait'
+            ? 'portrait'
+            : undefined;
+      const saveToVault = req.query.save === '1' || req.query.save === 'true';
+
+      if (!employeeId && !handoverNumberFilter) {
+        res.status(400).json({ error: 'employeeId or handoverNumber is required', code: 'VALIDATION_ERROR' });
+        return;
+      }
+
+      const [company, { config, categories }, custodies, assets, employees, sites, locations, contractors] = await Promise.all([
+        store.getCompanyById(cid),
+        ensureCompanyAssetsSetup(store, cid),
+        store.listAssetCustodies(cid),
+        store.listAssets(cid),
+        store.listEmployees(cid, '', ''),
+        store.listWorkSites(cid),
+        store.listProjectLocations(cid),
+        store.listContractors(cid),
+      ]);
+      if (!company) {
+        res.status(404).json({ error: 'Company not found', code: 'NOT_FOUND' });
+        return;
+      }
+
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      const canViewValue = hasPerm(p, 'assets:view_value');
+      const canViewCustodian = hasPerm(p, 'assets:view_custodian');
+
+      let matching = custodies.filter((c) => {
+        if (allowedProjects && !allowedProjects.has(c.projectId)) return false;
+        if (employeeId) return c.status === 'active' && c.primaryEmployeeId === employeeId;
+        return c.handoverNumber === handoverNumberFilter;
+      });
+      if (matching.length === 0 && employeeId) {
+        matching = custodies.filter(
+          (c) => c.primaryEmployeeId === employeeId && (!allowedProjects || allowedProjects.has(c.projectId)),
+        );
+      }
+      if (matching.length === 0) {
+        res.status(404).json({ error: 'No custody records found for employee', code: 'NOT_FOUND' });
+        return;
+      }
+
+      const primEmp = employees.find((e) => e.id === matching[0].primaryEmployeeId || e.userId === matching[0].primaryEmployeeId);
+      const assetMap = new Map(assets.map((a) => [a.id, a]));
+      const catMap = new Map(categories.map((c) => [c.key, c]));
+      const siteMap = new Map(sites.map((s) => [s.id, s]));
+      const locMap = new Map(locations.map((l) => [l.id, l]));
+      const contractorMap = new Map(contractors.map((c) => [c.id, c]));
+
+      const latestRev = matching.reduce((m, c) => Math.max(m, Number(c.revisionNumber ?? 1)), 1);
+      const baseNum = matching[0].baseFormNumber || matching[0].handoverNumber.replace(/-R\d+$/i, '');
+      const formNumber = `${baseNum}-R${latestRev}`;
+      const issueDate = matching.reduce((d, c) => (c.deployDate > d ? c.deployDate : d), matching[0].deployDate);
+      const secMatch = matching.find((c) => c.secondaryEmployeeName || c.secondaryContractorName);
+
+      const basePublicUrl = `${req.protocol}://${req.get('host') || 'localhost'}`;
+      const lines = matching.map((cu) => {
+        const asset = assetMap.get(cu.assetId);
+        const flags = asset ? computeAssetFlags(asset, config, catMap.get(asset.categoryKey)) : null;
+        return {
+          assetId: cu.assetId,
+          assetTag: cu.assetTag,
+          description: asset?.description || '—',
+          categoryName: asset?.categoryName || '—',
+          brandModel: [asset?.brand, asset?.model].filter(Boolean).join(' ') || '—',
+          serialNumber: asset?.serialNumber || '—',
+          billNumber: asset?.invoiceNumber || '',
+          oracleRef: asset?.oracleRef || '',
+          value: canViewValue && flags ? flags.totalCostValue : undefined,
+          remarks: [cu.remarks, cu.note, cu.accessories].filter(Boolean).join(' · '),
+          status: asset?.status || cu.status,
+          qrUrl: asset?.qrToken ? `${basePublicUrl}/a/${encodeURIComponent(asset.qrToken)}` : cu.assetTag,
+        };
+      });
+
+      const iqamaPlain =
+        canViewCustodian && primEmp
+          ? hasPerm(p, 'employees:view_sensitive') || hasPerm(p, 'assets:manage')
+            ? ctx.cipher.decrypt(primEmp.nationalIdEncrypted) || primEmp.nationalIdMasked
+            : primEmp.nationalIdMasked
+          : 'Restricted';
+
+      const pdfBuffer = await renderEmployeeCustodyFormPdf({
+        company,
+        fileStorage: ctx.fileStorage,
+        formNumber,
+        revisionNumber: latestRev,
+        issueDate,
+        titleEn: config.handoverTemplate.headerTitleEn,
+        titleAr: config.handoverTemplate.headerTitleAr,
+        projectName: siteMap.get(matching[0].projectId)?.name || matching[0].projectName,
+        locationName: matching[0].locationId ? locMap.get(matching[0].locationId)?.name : matching[0].locationName,
+        custodian: {
+          fullName: canViewCustodian ? primEmp?.fullName || matching[0].primaryEmployeeName : 'Restricted',
+          fullNameAr: canViewCustodian ? primEmp?.fullNameAr : undefined,
+          employeeCode: canViewCustodian ? primEmp?.employeeCode || matching[0].primaryEmployeeCode : undefined,
+          department: primEmp?.department,
+          jobTitle: primEmp?.jobTitle,
+          iqamaNumber: iqamaPlain,
+          projectName: matching[0].projectName,
+        },
+        secondaryCustodian: secMatch
+          ? {
+              fullName: canViewCustodian ? secMatch.secondaryEmployeeName || secMatch.secondaryContractorName || '' : 'Restricted',
+              employeeCode: canViewCustodian ? secMatch.secondaryEmployeeCode : undefined,
+              employeeType: secMatch.secondaryEmployeeType,
+              contractorName:
+                secMatch.secondaryContractorName ||
+                (secMatch.secondaryContractorId ? contractorMap.get(secMatch.secondaryContractorId)?.companyName : ''),
+            }
+          : null,
+        assets: lines,
+        assetsPerPage: config.handoverTemplate.assetsPerPage === 6 ? 6 : 8,
+        showValueColumn: canViewValue && config.handoverTemplate.showValueColumn,
+        showRemarksColumn: config.handoverTemplate.showRemarksColumn,
+        showSignatureSection: config.handoverTemplate.showSignatureSection,
+        orientation: orientationOverride ?? config.handoverTemplate.orientation,
+        termsEn: config.handoverTemplate.termsEn,
+        termsAr: config.handoverTemplate.termsAr,
+        footerNote: config.handoverTemplate.footerNoteEn,
+        preparedBy: p.fullName,
+      });
+
+      if (saveToVault) {
+        try {
+          const stored = await ctx.documentVault.storeUploadedDocument({
+            company,
+            employeeId: matching[0].primaryEmployeeId,
+            assetTag: matching[0].assetTag,
+            docType: 'handover_generated',
+            originalName: `${formNumber}.pdf`,
+            mimeType: 'application/pdf',
+            buffer: pdfBuffer,
+            uploaderUserId: p.userId,
+          });
+          await store.upsertAssetDocument({
+            id: newAssetId('adoc'),
+            companyId: cid,
+            assetId: matching[0].assetId,
+            assetTag: formNumber,
+            docType: 'handover_generated',
+            title: `Custody Form ${formNumber} — ${matching[0].primaryEmployeeName}`,
+            storedDocumentId: stored.id,
+            legacyFileId: stored.legacyFileId || stored.id,
+            originalName: stored.originalName,
+            mimeType: 'application/pdf',
+            sizeBytes: stored.sizeBytes,
+            provider: stored.provider,
+            uploadedBy: p.userId,
+            uploadedByName: p.fullName,
+            uploadedAtUtc: stored.uploadedAtUtc,
+          });
+        } catch {
+          // Do not block PDF stream if archive fails
+        }
+      }
+
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `inline; filename="${formNumber}.pdf"`);
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.send(pdfBuffer);
     }),
   );
 
@@ -2183,10 +2574,14 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
         }
       }
 
-      const gen = company
-        ? generateNextHandoverNumber(company, config, site.code)
-        : { handoverNumber: `HO-${Date.now()}`, nextSeq: config.nextHandoverSeq + 1 };
-      config.nextHandoverSeq = gen.nextSeq;
+      const rev = await resolveEmployeeHandoverRevision({
+        store,
+        company,
+        config,
+        primaryEmployeeId: primaryEmp.id,
+        projectCode: site.code,
+      });
+      config.nextHandoverSeq = rev.nextSeq;
       await store.saveAssetConfig(config);
 
       const nowIso = new Date().toISOString();
@@ -2197,7 +2592,9 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
           companyId: cid,
           assetId: asset.id,
           assetTag: asset.tag,
-          handoverNumber: gen.handoverNumber,
+          handoverNumber: rev.handoverNumber,
+          baseFormNumber: rev.baseFormNumber,
+          revisionNumber: rev.revisionNumber,
           status: 'active',
           primaryEmployeeId: primaryEmp.id,
           primaryEmployeeName: primaryEmp.fullName,
@@ -2250,7 +2647,7 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
           assetId: asset.id,
           fromStatus: prevStatus,
           toStatus: 'Deployed',
-          reason: `Deployed on ${gen.handoverNumber} to ${primaryEmp.fullName}`,
+          reason: `Deployed on ${rev.handoverNumber} to ${primaryEmp.fullName}`,
           changedBy: p.userId,
           changedByName: p.fullName,
           changedAtUtc: nowIso,
@@ -2260,15 +2657,15 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
           assetId: asset.id,
           assetTag: asset.tag,
           action: 'assets.deployed',
-          summary: `Deployed ${asset.tag} to ${primaryEmp.fullName} (${gen.handoverNumber})`,
+          summary: `Deployed ${asset.tag} to ${primaryEmp.fullName} (${rev.handoverNumber})`,
           actorUserId: p.userId,
           actorName: p.fullName,
           actorRole: p.role,
-          meta: { handoverNumber: gen.handoverNumber, projectId: site.id },
+          meta: { handoverNumber: rev.handoverNumber, baseFormNumber: rev.baseFormNumber, revisionNumber: rev.revisionNumber, projectId: site.id },
         });
       }
 
-      res.status(201).json({ handoverNumber: gen.handoverNumber, custodies: createdCustodies });
+      res.status(201).json({ handoverNumber: rev.handoverNumber, baseFormNumber: rev.baseFormNumber, revisionNumber: rev.revisionNumber, custodies: createdCustodies });
     }),
   );
 
@@ -2317,10 +2714,13 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
       const secContrId = secondaryEmp?.contractorId || (typeof b.secondaryContractorId === 'string' ? b.secondaryContractorId.trim() : '');
       const secContractor = secContrId ? contractors.find((c) => c.id === secContrId) : undefined;
 
-      const gen = company
-        ? generateNextHandoverNumber(company, config)
-        : { handoverNumber: `HO-${Date.now()}`, nextSeq: config.nextHandoverSeq + 1 };
-      config.nextHandoverSeq = gen.nextSeq;
+      const rev = await resolveEmployeeHandoverRevision({
+        store,
+        company,
+        config,
+        primaryEmployeeId: primaryEmp.id,
+      });
+      config.nextHandoverSeq = rev.nextSeq;
       await store.saveAssetConfig(config);
 
       const nowIso = new Date().toISOString();
@@ -2329,7 +2729,9 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
         companyId: cid,
         assetId: prev.assetId,
         assetTag: prev.assetTag,
-        handoverNumber: gen.handoverNumber,
+        handoverNumber: rev.handoverNumber,
+        baseFormNumber: rev.baseFormNumber,
+        revisionNumber: rev.revisionNumber,
         status: 'active',
         primaryEmployeeId: primaryEmp.id,
         primaryEmployeeName: primaryEmp.fullName,
@@ -2382,12 +2784,12 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
         assetId: prev.assetId,
         assetTag: prev.assetTag,
         action: 'assets.custody_transferred_person',
-        summary: `Transferred ${prev.assetTag} from ${prev.primaryEmployeeName} to ${primaryEmp.fullName} (${gen.handoverNumber})`,
+        summary: `Transferred ${prev.assetTag} from ${prev.primaryEmployeeName} to ${primaryEmp.fullName} (${rev.handoverNumber})`,
         actorUserId: p.userId,
         actorName: p.fullName,
         actorRole: p.role,
       });
-      res.json({ handoverNumber: gen.handoverNumber, custody: nextCustody });
+      res.json({ handoverNumber: rev.handoverNumber, custody: nextCustody });
     }),
   );
 
@@ -2448,10 +2850,14 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
         return;
       }
 
-      const gen = company
-        ? generateNextHandoverNumber(company, config, targetSite.code)
-        : { handoverNumber: `HO-${Date.now()}`, nextSeq: config.nextHandoverSeq + 1 };
-      config.nextHandoverSeq = gen.nextSeq;
+      const rev = await resolveEmployeeHandoverRevision({
+        store,
+        company,
+        config,
+        primaryEmployeeId: nextPrimary.id,
+        projectCode: targetSite.code,
+      });
+      config.nextHandoverSeq = rev.nextSeq;
       await store.saveAssetConfig(config);
 
       const nowIso = new Date().toISOString();
@@ -2460,7 +2866,9 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
         companyId: cid,
         assetId: prev.assetId,
         assetTag: prev.assetTag,
-        handoverNumber: gen.handoverNumber,
+        handoverNumber: rev.handoverNumber,
+        baseFormNumber: rev.baseFormNumber,
+        revisionNumber: rev.revisionNumber,
         status: 'active',
         primaryEmployeeId: nextPrimary.id,
         primaryEmployeeName: nextPrimary.fullName,
@@ -2502,12 +2910,12 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
         assetId: prev.assetId,
         assetTag: prev.assetTag,
         action: 'assets.custody_transferred_project',
-        summary: `Transferred ${prev.assetTag} from ${prev.projectName} to ${targetSite.name} (${gen.handoverNumber})`,
+        summary: `Transferred ${prev.assetTag} from ${prev.projectName} to ${targetSite.name} (${rev.handoverNumber})`,
         actorUserId: p.userId,
         actorName: p.fullName,
         actorRole: p.role,
       });
-      res.json({ handoverNumber: gen.handoverNumber, custody: nextCustody });
+      res.json({ handoverNumber: rev.handoverNumber, custody: nextCustody });
     }),
   );
 
@@ -3079,6 +3487,74 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
     }),
   );
 
+  router.get(
+    '/assets/audit/pdf',
+    authMiddleware,
+    requireModule('assets'),
+    requirePermission('assets:read'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const store = resolveStore();
+      const cycleId = typeof req.query.cycleId === 'string' ? req.query.cycleId.trim() : '';
+      const orientation = req.query.orientation === 'portrait' ? 'portrait' : 'landscape';
+      const [company, { activeCycle, allCycles }] = await Promise.all([
+        store.getCompanyById(cid),
+        ensureActiveAuditCycle(store, cid, p.userId, p.fullName),
+      ]);
+      if (!company) {
+        res.status(404).json({ error: 'Company not found', code: 'NOT_FOUND' });
+        return;
+      }
+      const cycle = allCycles.find((c) => c.id === cycleId) ?? activeCycle;
+      const [entries, assets, sites, employees] = await Promise.all([
+        store.listAssetAuditEntries(cid, cycle.id),
+        store.listAssets(cid),
+        store.listWorkSites(cid),
+        store.listEmployees(cid, '', ''),
+      ]);
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      const assetMap = new Map(assets.map((a) => [a.id, a]));
+      const siteMap = new Map(sites.map((s) => [s.id, s]));
+      const rows = entries.filter((e) => !allowedProjects || allowedProjects.has(e.projectId));
+
+      const pdfBuffer = await renderGenericTableReportPdf({
+        company,
+        fileStorage: ctx.fileStorage,
+        title: `Physical Audit Report — ${cycle.name}`,
+        filtersSummary: `Cycle: ${cycle.startDate} to ${cycle.endDate} · Total: ${rows.length}`,
+        preparedBy: p.fullName,
+        paperSize: 'A4',
+        orientation,
+        columns: [
+          { key: 'tag', header: 'Tag', widthWeight: 1.1 },
+          { key: 'desc', header: 'Description', widthWeight: 1.9 },
+          { key: 'serial', header: 'Serial #', widthWeight: 1.1 },
+          { key: 'proj', header: 'Project', widthWeight: 1.2 },
+          { key: 'status', header: 'Audit Status', widthWeight: 0.9 },
+          { key: 'by', header: 'Checked By', widthWeight: 1.1 },
+          { key: 'note', header: 'Note', widthWeight: 1.2 },
+        ],
+        rows: rows.map((e) => {
+          const a = assetMap.get(e.assetId);
+          return {
+            tag: e.assetTag,
+            desc: a?.description || '—',
+            serial: a?.serialNumber || '—',
+            proj: siteMap.get(e.projectId)?.name || '—',
+            status: e.status === 'verified' ? 'OK' : e.status === 'not_found' ? 'Missing' : 'Pending',
+            by: e.checkedByName || '—',
+            note: e.note || '—',
+          };
+        }),
+      });
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `inline; filename="physical-audit-${cycle.startDate}.pdf"`);
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.send(pdfBuffer);
+    }),
+  );
+
   // =========================================================================
   // TASK A8: Valuation Report, Document Vault Hub, System Log & Requests
   // =========================================================================
@@ -3485,6 +3961,168 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
   );
 
   router.get(
+    '/assets/reports/valuation/pdf',
+    authMiddleware,
+    requireModule('assets'),
+    requirePermission('assets:read'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const store = resolveStore();
+      const company = await store.getCompanyById(p.activeCompanyId);
+      if (!company) {
+        res.status(404).json({ error: 'Company not found', code: 'NOT_FOUND' });
+        return;
+      }
+      const report = await computeValuationReport(req);
+      const tab = String(req.query.tab || 'project_values');
+      const orientation = req.query.orientation === 'portrait' ? 'portrait' : 'landscape';
+
+      let title = 'Asset Valuation Report — Project Values';
+      let columns: Array<{ key: string; header: string; widthWeight: number; align?: 'left' | 'right' | 'center' }> = [];
+      let rows: Array<Record<string, string | number>> = [];
+
+      if (tab === 'employee_custody') {
+        title = 'Asset Valuation — Employee Custody Summary';
+        columns = [
+          { key: 'code', header: 'Emp ID', widthWeight: 1 },
+          { key: 'name', header: 'Employee Name', widthWeight: 1.8 },
+          { key: 'dept', header: 'Department', widthWeight: 1.2 },
+          { key: 'proj', header: 'Project', widthWeight: 1.4 },
+          { key: 'cnt', header: 'Assets', widthWeight: 0.7, align: 'right' },
+          { key: 'tags', header: 'Tags', widthWeight: 2.2 },
+          ...(report.canViewValue
+            ? [
+                { key: 'val', header: 'Total Value', widthWeight: 1.1, align: 'right' as const },
+                { key: 'book', header: 'Book Value', widthWeight: 1.1, align: 'right' as const },
+              ]
+            : []),
+        ];
+        rows = report.employeeCustody.map((r) => ({
+          code: r.employeeCode || '—',
+          name: r.employeeName,
+          dept: r.department || '—',
+          proj: r.projectName || '—',
+          cnt: r.assetCount,
+          tags: r.tags.join(', '),
+          ...(report.canViewValue
+            ? {
+                val: Number((r as { totalValue?: number }).totalValue || 0).toFixed(2),
+                book: Number((r as { bookValue?: number }).bookValue || 0).toFixed(2),
+              }
+            : {}),
+        }));
+      } else if (tab === 'contractor_assets') {
+        title = 'Asset Valuation — Contractor Hardware';
+        columns = [
+          { key: 'name', header: 'Contractor', widthWeight: 2 },
+          { key: 'cnt', header: 'Live Hardware', widthWeight: 0.9, align: 'right' },
+          { key: 'tags', header: 'Asset Tags', widthWeight: 2.6 },
+          ...(report.canViewValue
+            ? [
+                { key: 'val', header: 'Total Value', widthWeight: 1.1, align: 'right' as const },
+                { key: 'book', header: 'Book Value', widthWeight: 1.1, align: 'right' as const },
+              ]
+            : []),
+        ];
+        rows = report.contractorAssets.map((r) => ({
+          name: r.contractorName,
+          cnt: r.liveHardwareCount,
+          tags: r.tags.join(', '),
+          ...(report.canViewValue
+            ? {
+                val: Number((r as { totalValue?: number }).totalValue || 0).toFixed(2),
+                book: Number((r as { bookValue?: number }).bookValue || 0).toFixed(2),
+              }
+            : {}),
+        }));
+      } else if (tab === 'warranty_expiry') {
+        title = `Warranty Expiry Report (${report.warrantyDays} Days Window)`;
+        columns = [
+          { key: 'tag', header: 'Tag', widthWeight: 1.2 },
+          { key: 'desc', header: 'Description', widthWeight: 2.0 },
+          { key: 'proj', header: 'Project', widthWeight: 1.3 },
+          { key: 'vendor', header: 'Vendor', widthWeight: 1.2 },
+          { key: 'exp', header: 'Expiry Date', widthWeight: 1.0 },
+          { key: 'days', header: 'Days Left', widthWeight: 0.8, align: 'right' },
+          { key: 'st', header: 'Status', widthWeight: 0.9 },
+        ];
+        rows = report.warrantyExpiry.map((r) => ({
+          tag: String(r.tag),
+          desc: String(r.description),
+          proj: String(r.projectName),
+          vendor: String(r.vendor || '—'),
+          exp: String(r.warrantyExpiry),
+          days: Number(r.daysRemaining),
+          st: String(r.warrantyStatus),
+        }));
+      } else if (tab === 'missing_docs') {
+        title = 'Missing Documents & Oracle Reference Report';
+        columns = [
+          { key: 'tag', header: 'Tag', widthWeight: 1.2 },
+          { key: 'desc', header: 'Description', widthWeight: 2.1 },
+          { key: 'proj', header: 'Project', widthWeight: 1.3 },
+          { key: 'bill', header: 'Bill / Invoice', widthWeight: 1.1 },
+          { key: 'ora', header: 'Oracle Ref', widthWeight: 1.1 },
+        ];
+        rows = report.missingDocs.map((r) => ({
+          tag: String(r.tag),
+          desc: String(r.description),
+          proj: String(r.projectName),
+          bill: r.missingBill ? 'Missing' : String(r.invoiceNumber || 'OK'),
+          ora: r.missingOracle ? 'Missing' : String(r.oracleRef || 'OK'),
+        }));
+      } else {
+        columns = [
+          { key: 'proj', header: 'Project', widthWeight: 1.8 },
+          { key: 'cnt', header: 'Assets', widthWeight: 0.7, align: 'right' },
+          { key: 'mov', header: 'Movable', widthWeight: 0.7, align: 'right' },
+          { key: 'fix', header: 'Fixed', widthWeight: 0.7, align: 'right' },
+          { key: 'nmov', header: 'Non-Movable', widthWeight: 0.8, align: 'right' },
+          ...(report.canViewValue
+            ? [
+                { key: 'tot', header: 'Total Value', widthWeight: 1.1, align: 'right' as const },
+                { key: 'book', header: 'Book Value', widthWeight: 1.1, align: 'right' as const },
+              ]
+            : []),
+        ];
+        rows = report.projectValues.map((r) => {
+          const x = r as Record<string, unknown>;
+          return {
+            proj: r.projectName,
+            cnt: r.assetCount,
+            mov: r.movableCount,
+            fix: r.fixedCount,
+            nmov: r.nonMovableCount,
+            ...(report.canViewValue
+              ? {
+                  tot: Number(x.combinedTotalValue || 0).toFixed(2),
+                  book: Number(x.bookValue || 0).toFixed(2),
+                }
+              : {}),
+          };
+        });
+      }
+
+      const pdfBuffer = await renderGenericTableReportPdf({
+        company,
+        fileStorage: ctx.fileStorage,
+        title,
+        filtersSummary: `Tab: ${tab}`,
+        preparedBy: p.fullName,
+        paperSize: 'A4',
+        orientation,
+        columns,
+        rows,
+      });
+
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `inline; filename="asset-valuation-${tab}.pdf"`);
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.send(pdfBuffer);
+    }),
+  );
+
+  router.get(
     '/assets/documents',
     authMiddleware,
     requireModule('assets'),
@@ -3707,6 +4345,67 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
       res.setHeader('Content-Disposition', `attachment; filename="assets-system-log-${new Date().toISOString().slice(0, 10)}.csv"`);
       res.send(lines.join('\n'));
+    }),
+  );
+
+  router.get(
+    '/assets/system-log/pdf',
+    authMiddleware,
+    requireModule('assets'),
+    requirePermission('assets:read'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const store = resolveStore();
+      const canViewValue = hasPerm(p, 'assets:view_value');
+      const [company, activities, assets, employees] = await Promise.all([
+        store.getCompanyById(cid),
+        store.listAssetActivities(cid),
+        store.listAssets(cid),
+        store.listEmployees(cid, '', ''),
+      ]);
+      if (!company) {
+        res.status(404).json({ error: 'Company not found', code: 'NOT_FOUND' });
+        return;
+      }
+      const allowedProjects = getAllowedProjectIds(p, employees);
+      const assetMap = new Map(assets.map((a) => [a.id, a]));
+      const rows = activities
+        .filter((act) => {
+          const a = assetMap.get(act.assetId);
+          return !allowedProjects || !a || allowedProjects.has(a.projectId);
+        })
+        .slice(0, 200)
+        .map((act) => stripMonetaryFromActivity(act, canViewValue));
+
+      const pdfBuffer = await renderGenericTableReportPdf({
+        company,
+        fileStorage: ctx.fileStorage,
+        title: 'Assets Audit & Activity Log',
+        preparedBy: p.fullName,
+        paperSize: 'A4',
+        orientation: 'landscape',
+        columns: [
+          { key: 'ts', header: 'Timestamp UTC', widthWeight: 1.3 },
+          { key: 'tag', header: 'Asset Tag', widthWeight: 1.1 },
+          { key: 'act', header: 'Action', widthWeight: 1.4 },
+          { key: 'sum', header: 'Summary', widthWeight: 2.6 },
+          { key: 'actor', header: 'Actor', widthWeight: 1.2 },
+          { key: 'role', header: 'Role', widthWeight: 0.9 },
+        ],
+        rows: rows.map((r) => ({
+          ts: r.createdAtUtc.slice(0, 19).replace('T', ' '),
+          tag: r.assetTag,
+          act: r.action,
+          sum: r.summary,
+          actor: r.actorName,
+          role: r.actorRole,
+        })),
+      });
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `inline; filename="assets-system-log-${new Date().toISOString().slice(0, 10)}.pdf"`);
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.send(pdfBuffer);
     }),
   );
 

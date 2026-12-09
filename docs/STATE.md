@@ -1,7 +1,22 @@
 # Smart Attendance Platform State
 
-- **Current Code Version**: `1.5.0` (`/VERSION`)
-- **Current Schema Version**: `1.5.0` (`0006_document_vault_1_5_0` — additive per-company Document Vault provider configuration & stored document metadata on top of `0005_attendance_shifts_1_4_0`, `0004_roles_permissions_1_3_0`, `0003_bulk_attendance_1_2_0`, `0002_seed_menu_permissions_1_1_0`, and `0001_baseline_1_0_0`)
+- **Current Code Version**: `1.6.0` (`/VERSION`)
+- **Current Schema Version**: `1.6.0` (`0007_assets_module_1_6_0` — additive enterprise Assets & Custody Module tables/collections across Memory, MongoDB, and MySQL on top of `0006_document_vault_1_5_0`)
+
+## Release Notes — v1.6.0 Enterprise Assets & Custody Module (Tasks A1–A8)
+- **Version & Migration**: `1.6.0`, migration `0007_assets_module_1_6_0` (adds `asset_configs`, `asset_categories`, `project_locations`, `contractors`, `assets`, `asset_custodies`, `asset_status_history`, `asset_services`, `asset_documents`, `asset_audit_cycles`, `asset_audit_entries`, `asset_activities`, `asset_requests`; sets `employeeType: 'TDC'` default on existing employees; seeds new Assets roles).
+- **Menu & RBAC (`server/modules/rbac.ts`, `server/store.ts`)**:
+  - Added roles `AssetManager`, `StoreKeeper`, `ProjectITAdmin`, `DepartmentHead`, `Auditor`, `User` alongside existing system/HR roles, plus permission matrix actions (`assets:view_value`, `assets:view_documents`, `assets:view_custodian`, `assets:manage_qr`, `assets:manage_qr_visibility`, `assets:transfer`, `assets:approve_transfer`, `assets:audit`, `assets:export`, `assets:import`).
+  - Replaced Assets menu group with 9 entries: `Asset Dashboard`, `Asset Register`, `Deploy and Handover`, `Physical Audit`, `Asset Requests`, `Valuation Report`, `Document Vault`, `System Log`, `Configuration`.
+- **Implemented Features (`server/modules/assets.ts`, `server/routes/assets-router.ts`, `src/pages/assets/*`)**:
+  - **A1 Configuration (`/assets/configuration`)**: Tag/handover numbering patterns, straight-line depreciation & salvage %, warranty threshold alerts + 10 theme color tokens, employee project-move custody guard (`block` / `ask_reason`), custom classes/conditions/statuses/vendors, Category schemas with dynamic spec fields, Project Locations (camp/site), Contractors, Handover Form Template editor with live preview & version history, and 16-field QR Visibility matrix.
+  - **A2 Dashboard (`/assets/dashboard`)**: Scoped project/location filtering, KPI tiles (clicking filters register), financial value cards gated by `assets:view_value`, category breakdown tiles, project chart, and 30-day warranty expiry table.
+  - **A3 Register (`/assets/list`)**: Search & multi-filters, clickable Missing Bill & Missing Oracle counters, CSV Import preview/commit, CSV Export, A4 List Print, QR label printing (small/medium/A4), bulk status/dispose/delete, and history-protected delete vs. dispose.
+  - **A4 Detail (`/assets/detail/:id`)**: Sticky summary panel (Primary TDC + optional Secondary custodian, QR preview/print/regenerate/toggle) + 6 tabs (`Overview & Spec`, `Custodian`, `Status History`, `Repair & Service` + spare parts + receipt upload, `Documents` via Document Vault, `Activity`).
+  - **A5 Public QR (`/qr/asset/:token`)**: Rate-limited, `noindex`, tier-filtered landing page (`anyone` / `logged_in` / `managers` / `admins`) with strict PII safety and uniform unavailable response when disabled or retired.
+  - **A6 Deploy & Handover (`/assets/handover`)**: Multi-asset deployment (TDC primary custody enforced), incomplete-asset override workflow (`assets:approve_transfer`), Person & Project transfers, Return to Store, Signed Copy upload, A4 Portrait/Landscape Handover Form printing, and Employee Project-Move custody guard in `EmployeesPage`.
+  - **A7 Physical Audit (`/assets/audit`)**: USB barcode/QR scanner + browser Camera QR scanner, cycle progress bar, 4 audit tabs, cycle reset with archived history snapshots, and A4/CSV export.
+  - **A8 Valuation, Vault Hub, Log & Requests (`/assets/reports/valuation`, `/assets/document-vault`, `/assets/system-log`, `/assets/requests`)**: Project value breakdown, TDC employee custody report, separate Contractor Assets report, color-coded Warranty Expiry report, Missing Bill/Oracle report, centralized Asset Document Vault, read-only System Log, and Asset Request workflow.
 
 ## Completed Milestone Summary
 - **Go Modular Monolith (`/cmd/server`, `/cmd/backup`, `/internal/platform/*`, `/internal/modules/*`)**:

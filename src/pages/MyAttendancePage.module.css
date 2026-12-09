@@ -1,0 +1,214 @@
+.pageWrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+  width: 100%;
+}
+
+.heroCard {
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  padding: var(--space-5);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.greetingBlock {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.greetingTitle {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 700;
+  color: var(--color-text);
+}
+
+.greetingMeta {
+  font-size: 13px;
+  color: var(--color-text-secondary);
+}
+
+.clockBlock {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+}
+
+.clockDigits {
+  font-family: var(--font-mono);
+  font-size: 28px;
+  font-weight: 700;
+  color: var(--color-text);
+  letter-spacing: 0.02em;
+}
+
+.clockSub {
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+
+.gridTwo {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: var(--space-4);
+}
+
+.shiftInfoRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+  padding: var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-subtle);
+  margin-bottom: var(--space-4);
+}
+
+.shiftStat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.shiftStatLabel {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--color-text-muted);
+}
+
+.shiftStatValue {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.punchRow {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+}
+
+.checkInBtn {
+  min-height: 52px;
+  border: none;
+  border-radius: var(--radius-md);
+  background: var(--color-checkin-bg);
+  color: var(--color-checkin-text);
+  font-size: 16px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  padding: 0 var(--space-4);
+  transition: background-color 140ms ease, opacity 140ms ease;
+}
+
+.checkInBtn:hover:not(:disabled) {
+  background: var(--color-checkin-hover);
+}
+
+.checkInBtn:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+.checkOutBtn {
+  min-height: 52px;
+  border: none;
+  border-radius: var(--radius-md);
+  background: var(--color-checkout-bg);
+  color: var(--color-checkout-text);
+  font-size: 16px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  padding: 0 var(--space-4);
+  transition: background-color 140ms ease, opacity 140ms ease;
+}
+
+.checkOutBtn:hover:not(:disabled) {
+  background: var(--color-checkout-hover);
+}
+
+.checkOutBtn:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+.blockedNotice {
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-warning-border);
+  background: var(--color-warning-soft);
+  color: var(--color-warning);
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: var(--space-3);
+}
+
+.earlyBox {
+  margin-top: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--color-warning-border);
+  border-radius: var(--radius-md);
+  background: var(--color-warning-soft);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.earlyTitle {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--color-warning);
+}
+
+.qrCard {
+  margin-top: var(--space-4);
+  padding: var(--space-3);
+  border: 1px dashed var(--color-border-strong);
+  border-radius: var(--radius-md);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.appealHeader {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.appealFormGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+}
+
+.fileRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  margin-top: var(--space-2);
+  font-size: 13px;
+  color: var(--color-text-secondary);
+}

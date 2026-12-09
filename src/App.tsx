@@ -8,6 +8,7 @@ import { Button } from './components/ui/Button';
 import { Card } from './components/ui/Card';
 import { translations, type Lang } from './i18n/translations';
 import { SetupOrLoginPage } from './pages/SetupOrLoginPage';
+import { PublicAssetQrPage } from './pages/assets/PublicAssetQrPage';
 import { renderRegisteredPage, resolveClientLegacyRoute } from './routes/pageRegistry';
 import type {
   AttendanceRecord,
@@ -307,6 +308,23 @@ export default function App() {
 
   if (booting) {
     return <div style={{ padding: 32, color: 'var(--color-text-muted)' }}>Loading Workspace...</div>;
+  }
+
+  const browserPath = readBrowserPathname();
+  if (browserPath.startsWith('/qr/asset/')) {
+    const qrToken = decodeURIComponent(browserPath.slice('/qr/asset/'.length).split('/')[0] || '');
+    return (
+      <PublicAssetQrPage
+        token={qrToken}
+        lang={lang}
+        onToggleLang={() => setLang((l) => (l === 'en' ? 'ar' : 'en'))}
+        isAuthenticated={Boolean(user)}
+        onGoSignIn={() => {
+          window.history.pushState(null, '', '/');
+          setActivePath('/');
+        }}
+      />
+    );
   }
 
   if (!user) {

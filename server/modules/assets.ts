@@ -130,6 +130,7 @@ export interface Contractor {
 
 export interface HandoverTemplateSnapshot {
   version: number;
+  assetsPerPage?: 6 | 8;
   orientation: 'portrait' | 'landscape';
   showRemarksColumn: 'auto' | 'always' | 'never';
   showValueColumn: boolean;
@@ -175,6 +176,7 @@ export interface AssetConfig {
   qrShowPublicCompanyBrand: boolean;
   handoverTemplate: {
     version: number;
+    assetsPerPage?: 6 | 8;
     orientation: 'portrait' | 'landscape';
     showRemarksColumn: 'auto' | 'always' | 'never';
     showValueColumn: boolean;
@@ -264,6 +266,9 @@ export interface AssetCustodyRecord {
   assetId: string;
   assetTag: string;
   handoverNumber: string;
+  baseFormNumber?: string;
+  revisionNumber?: number;
+  generatedPdfDocId?: string;
   status: 'active' | 'transferred' | 'returned';
   primaryEmployeeId: string;
   primaryEmployeeName: string;
@@ -343,7 +348,14 @@ export interface AssetServiceRecord {
   createdAtUtc: string;
 }
 
-export type AssetDocumentType = 'invoice' | 'warranty' | 'handover_signed' | 'repair_receipt' | 'photo' | 'other';
+export type AssetDocumentType =
+  | 'invoice'
+  | 'warranty'
+  | 'handover_signed'
+  | 'handover_generated'
+  | 'repair_receipt'
+  | 'photo'
+  | 'other';
 
 export interface AssetDocumentRecord {
   id: string;
@@ -542,7 +554,7 @@ export function defaultAssetCategoriesSeed(companyId: string): AssetCategory[] {
     },
   ];
   return base.map((c) => ({
-    id: `cat-${companyId.slice(0, 6)}-${c.key}`,
+    id: `cat-${companyId}-${c.key}`,
     companyId,
     key: c.key,
     nameEn: c.nameEn,
@@ -586,12 +598,13 @@ export function defaultAssetConfig(companyId: string): AssetConfig {
     qrShowPublicCompanyBrand: true,
     handoverTemplate: {
       version: 1,
+      assetsPerPage: 8,
       orientation: 'portrait',
       showRemarksColumn: 'auto',
       showValueColumn: true,
       showSignatureSection: true,
-      headerTitleEn: 'ASSET HANDOVER & CUSTODY FORM',
-      headerTitleAr: 'نموذج تسليم واستلام عهدة أصول',
+      headerTitleEn: 'IT Asset Handover and Custodian Acknowledgement',
+      headerTitleAr: 'نموذج تسليم عهدة تقنية المعلومات وإقرار المستلم',
       termsEn: DEFAULT_HANDOVER_TERMS_EN,
       termsAr: DEFAULT_HANDOVER_TERMS_AR,
       footerNoteEn: 'Issued electronically via Enterprise Asset Control',
@@ -1027,6 +1040,10 @@ export function parseCsvMatrix(csvText: string): string[][] {
   let field = '';
   let inQuotes = false;
   const clean = csvText.replace(/^\uFEFF/, '');
+  const firstLine = clean.split(/\r?\n/, 1)[0] || '';
+  const tabCount = (firstLine.match(/\t/g) || []).length;
+  const commaCount = (firstLine.match(/,/g) || []).length;
+  const sep = tabCount > commaCount ? '\t' : ',';
 
   for (let i = 0; i < clean.length; i++) {
     const ch = clean[i];
@@ -1045,7 +1062,7 @@ export function parseCsvMatrix(csvText: string): string[][] {
     }
     if (ch === '"') {
       inQuotes = true;
-    } else if (ch === ',') {
+    } else if (ch === sep) {
       row.push(field.trim());
       field = '';
     } else if (ch === '\n' || ch === '\r') {

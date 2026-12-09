@@ -4,6 +4,7 @@ import { api } from '../api/client';
 import { MapView, type DraftZoneState } from '../components/MapView';
 import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
+import { Modal } from '../components/ui/Modal';
 import { SelectField, TextAreaField, TextField } from '../components/ui/Input';
 import { StatusText } from '../components/ui/StatusText';
 import { Table, type Column } from '../components/ui/Table';
@@ -16,8 +17,10 @@ import type {
   MapProviderConfig,
   OutsideZonePolicy,
   Principal,
+  PunchChannel,
   ShiftDefinitionDTO,
   WorkSite,
+  WorkSiteQrDTO,
 } from '../types/api';
 import pagesStyles from './Pages.module.css';
 import styles from './WorkSitesPage.module.css';
@@ -66,6 +69,8 @@ interface WorkSiteFormState {
   notes: string;
   webPunchPolicy: 'allow' | 'allow_network_only' | 'require_mobile_app';
   allowedNetworkCidrsText: string;
+  overridePunchSources: boolean;
+  allowedPunchSources: PunchChannel[];
   zones: EditableZoneDraft[];
 }
 
@@ -157,6 +162,8 @@ function defaultFormFromCompany(company?: Company): WorkSiteFormState {
     notes: '',
     webPunchPolicy: 'allow',
     allowedNetworkCidrsText: '',
+    overridePunchSources: false,
+    allowedPunchSources: company?.allowedPunchSources?.length ? [...company.allowedPunchSources] : ['web', 'mobile', 'qr'],
     zones: [
       {
         clientKey: makeZoneKey(),
@@ -227,6 +234,11 @@ function formFromWorkSite(site: WorkSite): WorkSiteFormState {
     notes: site.notes || '',
     webPunchPolicy: site.webPunchPolicy || 'allow',
     allowedNetworkCidrsText: (site.allowedNetworkCidrs || []).join(', '),
+    overridePunchSources: Boolean(site.allowedPunchSources && site.allowedPunchSources.length > 0),
+    allowedPunchSources:
+      site.allowedPunchSources && site.allowedPunchSources.length > 0
+        ? [...site.allowedPunchSources]
+        : ['web', 'mobile', 'qr'],
     zones: sourceZones,
   };
 }
@@ -274,6 +286,11 @@ export function WorkSitesPage({ lang, user, company, workSites, employees, loadi
   const [pageNotice, setPageNotice] = useState<string | null>(null);
   const [pageError, setPageError] = useState<string | null>(null);
   const [pendingDeleteSite, setPendingDeleteSite] = useState<WorkSite | null>(null);
+  const [qrModalSite, setQrModalSite] = useState<WorkSite | null>(null);
+  const [qrData, setQrData] = useState<WorkSiteQrDTO | null>(null);
+  const [qrLoading, setQrLoading] = useState(false);
+  const [qrError, setQrError] = useState<string | null>(null);
+  const [qrCopied, setQrCopied] = useState(false);
 
   useEffect(() => {
     api
@@ -643,6 +660,9 @@ export function WorkSitesPage({ lang, user, company, workSites, employees, loadi
         .split(/[\n,]+/)
         .map((s) => s.trim())
         .filter(Boolean),
+      ...(formState.overridePunchSources && formState.allowedPunchSources.length > 0
+        ? { allowedPunchSources: formState.allowedPunchSources }
+        : { allowedPunchSources: [] as PunchChannel[] }),
       zones: check.normalizedZones,
     };
 
@@ -688,6 +708,38 @@ export function WorkSitesPage({ lang, user, company, workSites, employees, loadi
       setPageError(err instanceof Error ? err.message : 'Failed to update work site status');
     } finally {
       setActionBusyId(null);
+    }
+  }
+
+  async function openProjectQrModal(site: WorkSite) {
+    setQrModalSite(site);
+    setQrData(null);
+    setQrError(null);
+    setQrCopied(false);
+    setQrLoading(true);
+    try {
+      const data = await api.getWorkSiteQr(site.id);
+      setQrData(data);
+    } catch (err) {
+      setQrError(err instanceof Error ? err.message : 'Unable to load project QR code');
+    } finally {
+      setQrLoading(false);
+    }
+  }
+
+  async function handleRotateProjectQr() {
+    if (!qrModalSite) return;
+    setQrLoading(true);
+    setQrError(null);
+    setQrCopied(false);
+    try {
+      const data = await api.rotateWorkSiteQr(qrModalSite.id);
+      setQrData(data);
+      onRefresh();
+    } catch (err) {
+      setQrError(err instanceof Error ? err.message : 'Failed to rotate project QR secret');
+    } finally {
+      setQrLoading(false);
     }
   }
 
@@ -774,6 +826,14 @@ export function WorkSitesPage({ lang, user, company, workSites, employees, loadi
               onClick={() => openEditDrawer(w)}
             >
               Edit
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={actionBusyId === w.id}
+              onClick={() => void openProjectQrModal(w)}
+            >
+              Project QR
             </Button>
             <Button
               size="sm"
@@ -1228,6 +1288,49 @@ export function WorkSitesPage({ lang, user, company, workSites, employees, loadi
                       />
                     </div>
                   )}
+
+                  <div className={styles.fullSpan}>
+                    <label className={pagesStyles.checkboxRow} style={{ marginBottom: 8 }}>
+                      <input
+                        type="checkbox"
+                        checked={formState.overridePunchSources}
+                        onChange={(e) =>
+                          setFormState({ ...formState, overridePunchSources: e.target.checked })
+                        }
+                      />
+                      <span>Override company allowed punch channels for this work site</span>
+                    </label>
+                    {formState.overridePunchSources && (
+                      <div className={pagesStyles.dayGrid}>
+                        {(
+                          [
+                            ['web', 'Web Portal'],
+                            ['mobile', 'Mobile App'],
+                            ['qr', 'Project QR Scan'],
+                          ] as const
+                        ).map(([channel, label]) => {
+                          const checked = formState.allowedPunchSources.includes(channel);
+                          return (
+                            <label key={channel} className={pagesStyles.dayChip}>
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() =>
+                                  setFormState((prev) => ({
+                                    ...prev,
+                                    allowedPunchSources: checked
+                                      ? prev.allowedPunchSources.filter((item) => item !== channel)
+                                      : [...prev.allowedPunchSources, channel],
+                                  }))
+                                }
+                              />
+                              <span>{label}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </section>
 
@@ -1501,6 +1604,85 @@ export function WorkSitesPage({ lang, user, company, workSites, employees, loadi
           </aside>
         </div>
       )}
+
+      <Modal
+        open={Boolean(qrModalSite)}
+        onClose={() => {
+          setQrModalSite(null);
+          setQrData(null);
+        }}
+        title={qrModalSite ? `Project Attendance QR — ${qrModalSite.name}` : 'Project Attendance QR'}
+        subtitle="Employees scan or paste this project QR token when checking in via QR channel."
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          {qrError && <div className={pagesStyles.errorBox}>{qrError}</div>}
+          {qrLoading && <div style={{ color: 'var(--color-text-secondary)', fontSize: 13 }}>Loading project QR code...</div>}
+          {qrData && !qrLoading && (
+            <>
+              <div
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  gap: 10,
+                  padding: 16,
+                  border: '1px solid var(--color-border)',
+                  borderRadius: 'var(--radius-md)',
+                  backgroundColor: 'var(--color-logo-bg)',
+                }}
+              >
+                <img
+                  src={qrData.qrPngDataUrl}
+                  alt={`QR code for ${qrData.workSiteName}`}
+                  style={{ width: 220, height: 220, objectFit: 'contain' }}
+                />
+                <div style={{ fontSize: 12, color: 'var(--color-text-muted)' }}>
+                  Allowed channels: {qrData.allowedPunchSources.join(', ')}
+                </div>
+              </div>
+              <TextField
+                id="ws-qr-token-display"
+                label="Site QR Token"
+                value={qrData.qrToken}
+                readOnly
+              />
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'space-between' }}>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(qrData.qrToken);
+                      setQrCopied(true);
+                    }}
+                  >
+                    {qrCopied ? 'Copied' : 'Copy Token'}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => {
+                      const a = document.createElement('a');
+                      a.href = qrData.qrPngDataUrl;
+                      a.download = `site-qr-${qrData.workSiteCode || qrData.workSiteId}.png`;
+                      a.click();
+                    }}
+                  >
+                    Download PNG
+                  </Button>
+                </div>
+                {canWrite && (
+                  <Button type="button" size="sm" variant="danger" onClick={() => void handleRotateProjectQr()}>
+                    Rotate QR Secret
+                  </Button>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      </Modal>
     </>
   );
 }

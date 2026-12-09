@@ -272,6 +272,43 @@ class _CalendarScreenState extends State<CalendarScreen> {
                 ),
               ),
             ],
+            if ((c.homeData?.recentAppeals ?? const <AttendanceAppealItem>[]).isNotEmpty) ...[
+              const SizedBox(height: 14),
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                        s.get('recentAppeals'),
+                        style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                      ),
+                      const SizedBox(height: 8),
+                      ...c.homeData!.recentAppeals.map(
+                        (a) => Padding(
+                          padding: const EdgeInsets.only(bottom: 6),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  '${a.workDateLocal} • ${a.requestedCheckInLocal}-${a.requestedCheckOutLocal} (${a.reasonCategory})',
+                                  style: const TextStyle(fontSize: 13),
+                                ),
+                              ),
+                              Text(
+                                a.status.toUpperCase(),
+                                style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
           ],
         ),
       ),

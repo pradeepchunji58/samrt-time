@@ -11,6 +11,7 @@ import {
   MOBILE_SESSION_IDLE_MS,
   type ServerSession,
 } from '../modules/identity.ts';
+import { isPendingOnboardingLogin } from '../modules/onboarding.ts';
 import {
   buildMobileCalendar,
   buildMobileProfileRequirements,
@@ -32,11 +33,24 @@ import {
 import { VaultProviderError } from '../modules/document-vault.ts';
 import {
   FIELD_ACTIVITY_CATEGORIES,
+  getLocalMinutesOfDay,
   StandardPunchSource,
   type ApprovalExceptionCode,
   type FieldActivityCategory,
+  type PunchSourceType,
   type PunchType,
 } from '../modules/attendance_engine.ts';
+import {
+  formatUtcTime12h,
+  getTimezoneOffsetLabel,
+  isCheckOutBeforeShiftEnd,
+  resolveEarlyCheckoutMode,
+  resolveEffectivePunchSources,
+  resolveGreetingPeriod,
+  verifyWorkSiteQrToken,
+} from '../modules/attendance-policies.ts';
+import { formatHHMM24To12Label } from '../modules/bulk_attendance.ts';
+import { createAttendanceAppealSubmission } from './attendance-appeals-router.ts';
 import { resolveEmployeeSchedule } from '../modules/scheduling.ts';
 import {
   DEMO_COMPANY_CODE,
@@ -534,6 +548,31 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
       });
 
       if (!authResult.ok || !authResult.user) {
+        if (!authResult.code || authResult.code === 'INVALID_CREDENTIALS') {
+          const pendingCheck = await isPendingOnboardingLogin({
+            invitations: ctx.invitations,
+            companyId: company.id,
+            identifier: rawIdentifier,
+          });
+          if (pendingCheck.blocked) {
+            await store
+              .appendAudit({
+                companyId: company.id,
+                actorUserId: 'anonymous',
+                actorRole: 'Anonymous',
+                action: 'mobile.onboarding_blocked',
+                targetType: 'mobile_session',
+                targetId: company.code || company.slug,
+                summary: `Blocked mobile login for pending onboarding candidate (${rawIdentifier})`,
+              })
+              .catch(() => undefined);
+            res.status(403).json({
+              error: pendingCheck.reason || 'Your onboarding is pending approval.',
+              code: 'ONBOARDING_PENDING_APPROVAL',
+            });
+            return;
+          }
+        }
         await store
           .appendAudit({
             companyId: company.id,
@@ -556,6 +595,23 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
           error: status === 401 ? GENERIC_LOGIN_ERROR : authResult.error || GENERIC_LOGIN_ERROR,
           code: status === 401 ? 'INVALID_CREDENTIALS' : authResult.code || 'INVALID_CREDENTIALS',
           retryAfterSeconds: authResult.retryAfterSeconds,
+        });
+        return;
+      }
+
+      const companyEmps = await store.listEmployees(company.id, '', '').catch(() => []);
+      const pendingUserCheck = await isPendingOnboardingLogin({
+        invitations: ctx.invitations,
+        companyId: company.id,
+        identifier: rawIdentifier,
+        userEmail: authResult.user.email,
+        userId: authResult.user.id,
+        employees: companyEmps,
+      });
+      if (pendingUserCheck.blocked) {
+        res.status(403).json({
+          error: pendingUserCheck.reason || 'Your onboarding is pending approval.',
+          code: 'ONBOARDING_PENDING_APPROVAL',
         });
         return;
       }
@@ -782,10 +838,12 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
     asyncHandler(async (req: MobileRequest, res) => {
       const p = req.principal!;
       const store = ctx.getStore();
-      const [company, resolved, legacyAttendance] = await Promise.all([
+      const [company, resolved, legacyAttendance, shifts, appeals] = await Promise.all([
         store.getCompanyById(p.activeCompanyId),
         resolveEmployeeAndSite(store, p.activeCompanyId, p.userId),
         store.listAttendance(p.activeCompanyId, p.userId),
+        store.listCompanyShifts(p.activeCompanyId),
+        store.listAttendanceAppeals(p.activeCompanyId),
       ]);
       if (!company) {
         res.status(404).json({ error: 'Company not found', code: 'NOT_FOUND' });
@@ -793,7 +851,9 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
       }
       const emp = resolved.employee ?? buildEmployeeStub(company, p, resolved.site);
       const tz = resolved.site?.timezone || company.defaultTimezone || 'Asia/Riyadh';
-      const todayLocal = localDateInTz(new Date(), tz);
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const todayLocal = localDateInTz(now, tz);
       const dayRecord = computeDayRecordResponse({
         company,
         employee: emp,
@@ -802,7 +862,45 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
         dateStr: todayLocal,
         legacyAttendance,
       });
-      res.json(dayRecord);
+      const matchedShift =
+        shifts.find((s) => s.id === emp.shiftId || s.id === resolved.site?.defaultShiftId) ?? null;
+      const allowedPunchSources = resolveEffectivePunchSources({
+        site: resolved.site,
+        shift: matchedShift,
+        company,
+      });
+      const earlyCheckoutReasonMode = resolveEarlyCheckoutMode(company);
+      const earlyCheckoutRequiredNow =
+        earlyCheckoutReasonMode === 'always' ||
+        (earlyCheckoutReasonMode === 'early_only' &&
+          isCheckOutBeforeShiftEnd({
+            checkOutTimeUtc: nowIso,
+            timeZone: tz,
+            shiftStartLocal: dayRecord.scheduledCheckIn,
+            shiftEndLocal: dayRecord.scheduledCheckOut,
+            crossMidnight: Boolean(matchedShift?.crossMidnight),
+          }));
+      const { minutes } = getLocalMinutesOfDay(nowIso, tz);
+
+      res.json({
+        ...dayRecord,
+        serverNowUtc: nowIso,
+        siteLocalTime12h: formatUtcTime12h(now, tz),
+        timezoneOffsetLabel: getTimezoneOffsetLabel(now, tz),
+        greetingPeriod: resolveGreetingPeriod(minutes),
+        scheduledCheckIn12h: formatHHMM24To12Label(dayRecord.scheduledCheckIn),
+        scheduledCheckOut12h: formatHHMM24To12Label(dayRecord.scheduledCheckOut),
+        allowedPunchSources,
+        earlyCheckoutReasonMode,
+        earlyCheckoutRequiredNow,
+        appealMaxDaysBack: company.appealMaxDaysBack ?? 7,
+        appealTwoStageApproval: Boolean(company.appealTwoStageApproval),
+        siteQrEnabled: Boolean(resolved.site?.qrSecret),
+        recentAppeals: appeals
+          .filter((a) => a.employeeUserId === p.userId)
+          .sort((a, b) => b.createdAtUtc.localeCompare(a.createdAtUtc))
+          .slice(0, 10),
+      });
     }),
   );
 
@@ -1016,7 +1114,7 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
       }
 
       const store = ctx.getStore();
-      const [company, resolved] = await Promise.all([
+      const [company, resolved, shifts] = await Promise.all([
         store.getCompanyById(cid),
         resolveEmployeeAndSite(
           store,
@@ -1024,6 +1122,7 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
           p.userId,
           typeof b.workSiteId === 'string' ? b.workSiteId : undefined,
         ),
+        store.listCompanyShifts(cid),
       ]);
       if (!company || !resolved.site) {
         res.status(404).json({ error: 'Assigned work site or company not found', code: 'WORKSITE_NOT_FOUND' });
@@ -1040,6 +1139,30 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
         return;
       }
 
+      const qrTokenRaw = typeof b.qrToken === 'string' ? b.qrToken.trim() : '';
+      let sourceType: PunchSourceType = 'mobile';
+      if (qrTokenRaw) {
+        if (!verifyWorkSiteQrToken(site, qrTokenRaw)) {
+          res.status(403).json({ error: 'Invalid or expired project QR code token', code: 'INVALID_QR_TOKEN' });
+          return;
+        }
+        sourceType = 'qr';
+      }
+      const matchedShift =
+        shifts.find((s) => s.id === emp.shiftId || s.id === site.defaultShiftId) ?? null;
+      const allowedChannels = resolveEffectivePunchSources({ site, shift: matchedShift, company });
+      if (!allowedChannels.includes(sourceType === 'qr' ? 'qr' : 'mobile')) {
+        res.status(403).json({
+          error:
+            sourceType === 'qr'
+              ? 'QR attendance punching is disabled for this project or shift'
+              : 'Mobile punching is disabled for this project or shift',
+          code: 'SOURCE_NOT_ALLOWED',
+          allowedPunchSources: allowedChannels,
+        });
+        return;
+      }
+
       const now = new Date();
       const serverTimeUtc = now.toISOString();
       const workDateLocal = localDateInTz(now, site.timezone);
@@ -1050,6 +1173,46 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
           code: 'MONTH_LOCKED',
         });
         return;
+      }
+
+      const earlyCheckoutMode = resolveEarlyCheckoutMode(company);
+      const earlyCheckoutReason =
+        typeof b.earlyCheckoutReason === 'string' && b.earlyCheckoutReason.trim()
+          ? b.earlyCheckoutReason.trim()
+          : typeof b.reason === 'string' && b.reason.trim()
+            ? b.reason.trim()
+            : '';
+      if (punchType === 'check_out') {
+        const sched = resolveEmployeeSchedule({
+          store: ctx.scheduling,
+          companyId: cid,
+          employeeId: p.userId,
+          dateStr: workDateLocal,
+          siteId: site.id,
+          companyWeekendDays: company.weekendDays,
+        });
+        const needsEarlyReason =
+          earlyCheckoutMode === 'always' ||
+          (earlyCheckoutMode === 'early_only' &&
+            isCheckOutBeforeShiftEnd({
+              checkOutTimeUtc: serverTimeUtc,
+              timeZone: site.timezone,
+              shiftStartLocal: sched.effectiveStartLocal,
+              shiftEndLocal: sched.effectiveEndLocal,
+              crossMidnight: Boolean(matchedShift?.crossMidnight),
+            }));
+        if (needsEarlyReason && earlyCheckoutReason.length < 3) {
+          res.status(422).json({
+            status: 'early-checkout-reason-required',
+            code: 'EARLY_CHECKOUT_REASON_REQUIRED',
+            earlyCheckoutReasonMode: earlyCheckoutMode,
+            error:
+              earlyCheckoutMode === 'always'
+                ? 'Please provide a check-out reason before clocking out.'
+                : 'Early check-out requires a reason before your shift end time.',
+          });
+          return;
+        }
       }
 
       const rawDeviceTime = typeof b.deviceTime === 'string'
@@ -1267,9 +1430,9 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
         return;
       }
 
-      const effectiveRemoteNote = fieldComment || reason;
+      const effectiveRemoteNote = fieldComment || earlyCheckoutReason || reason;
       const needsReview = !geoDecision.inside || geoDecision.riskFlags.length > 0;
-      const punchSource = new StandardPunchSource('mobile');
+      const punchSource = new StandardPunchSource(sourceType);
       const normalized = punchSource.normalize({
         companyId: cid,
         employeeId: p.userId,
@@ -1399,7 +1562,7 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
             checkedZoneSnapshot: geoDecision.matchedZone ?? null,
             remoteNote: effectiveRemoteNote,
             workedMinutes: 0,
-            source: 'mobile',
+            source: sourceType,
             checkInLatitude: point?.lat,
             checkInLongitude: point?.lng,
             checkInAccuracyMeters: accuracyMeters,
@@ -1424,6 +1587,9 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
           open.checkOutAccuracyMeters = accuracyMeters;
           open.checkOutDistanceMeters = geoDecision.distanceMeters;
           open.checkOutInsideZone = geoDecision.inside;
+          if (earlyCheckoutReason) {
+            open.earlyCheckoutReason = earlyCheckoutReason;
+          }
           if (fieldActivityRequest && !open.fieldActivityId) {
             open.fieldActivityId = fieldActivityRequest.id;
             open.fieldActivityCategory = fieldActivityRequest.category;
@@ -1546,7 +1712,7 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
 
       res.status(201).json({
         status: finalStatus,
-        source: 'mobile',
+        source: sourceType,
         message: msg,
         zoneName: geoDecision.matchedZoneName || site.name,
         distance: geoDecision.distanceMeters,
@@ -1559,6 +1725,49 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
         punchId: recorded.event.id,
         deduplicated: false,
       });
+    }),
+  );
+
+  // Mobile C6 Attendance Appeals
+  router.get(
+    '/appeals',
+    mobileAuth,
+    asyncHandler(async (req: MobileRequest, res) => {
+      const p = req.principal!;
+      const store = ctx.getStore();
+      const [company, allAppeals] = await Promise.all([
+        store.getCompanyById(p.activeCompanyId),
+        store.listAttendanceAppeals(p.activeCompanyId),
+      ]);
+      const items = allAppeals
+        .filter((a) => a.employeeUserId === p.userId)
+        .sort((a, b) => b.createdAtUtc.localeCompare(a.createdAtUtc));
+      res.json({
+        items,
+        maxDaysBack: company?.appealMaxDaysBack ?? 7,
+        twoStageApproval: Boolean(company?.appealTwoStageApproval),
+      });
+    }),
+  );
+
+  router.post(
+    '/appeals',
+    mobileAuth,
+    asyncHandler(async (req: MobileRequest, res) => {
+      const p = req.principal!;
+      const store = ctx.getStore();
+      const result = await createAttendanceAppealSubmission({
+        ctx,
+        store,
+        principal: p,
+        body: (req.body ?? {}) as Record<string, unknown>,
+        sourceChannel: 'mobile',
+      });
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error, code: result.code });
+        return;
+      }
+      res.status(201).json(result.appeal);
     }),
   );
 
@@ -1665,6 +1874,21 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
       const ps = company.photoSettings ?? defaultPhotoSettings();
       const resolvedPhoto = resolveMobilePhotoUrl(resolved.employee, profile.photoFileId);
 
+      const requiredOnly = schema.requiredFields.filter((f) => f.required);
+      const missingFields: string[] = [];
+      for (const field of requiredOnly) {
+        if (field.key.startsWith('customFields.')) {
+          const subKey = field.key.slice('customFields.'.length);
+          if (!profile.customFields?.[subKey]?.trim()) missingFields.push(field.key);
+        } else {
+          const val = (profile as unknown as Record<string, unknown>)[field.key];
+          if (typeof val !== 'string' || !val.trim()) missingFields.push(field.key);
+        }
+      }
+      const completenessPercent = requiredOnly.length === 0
+        ? 100
+        : Math.round(((requiredOnly.length - missingFields.length) / requiredOnly.length) * 100);
+
       res.json({
         profile: {
           ...profile,
@@ -1681,6 +1905,8 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
         },
         requiredFields: schema.requiredFields,
         requiredDocuments: schema.requiredDocuments,
+        completenessPercent,
+        missingFields,
         submissionStatus: profile.submissionStatus,
         hrComments: profile.hrComments,
         latestHrComment: profile.latestHrComment || null,
@@ -2075,6 +2301,88 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
     mobileAuth,
     asyncHandler(async (req: MobileRequest, res) => {
       await handleMobilePhotoUpload(req, res, true);
+    }),
+  );
+
+  router.get(
+    '/documents',
+    mobileAuth,
+    asyncHandler(async (req: MobileRequest, res) => {
+      const p = req.principal!;
+      const store = ctx.getStore();
+      const [company, resolved, storedDocs] = await Promise.all([
+        store.getCompanyById(p.activeCompanyId),
+        resolveEmployeeAndSite(store, p.activeCompanyId, p.userId),
+        store.listStoredDocuments(p.activeCompanyId, { employeeId: p.userId }),
+      ]);
+      if (!company) {
+        res.status(404).json({ error: 'Company not found', code: 'NOT_FOUND' });
+        return;
+      }
+      const emp = resolved.employee ?? buildEmployeeStub(company, p, resolved.site);
+      const profile = ctx.mobile.getOrCreateProfile(company.id, emp);
+      const schema = buildMobileProfileRequirements(company);
+      const excluded = new Set(['profile_photo', 'profile_photo_original', 'system_logo', 'asset_document']);
+      const seen = new Set<string>();
+      const docs: Array<{
+        id: string;
+        docType: string;
+        originalName: string;
+        mimeType: string;
+        sizeBytes: number;
+        uploadedAtUtc: string;
+        reviewStatus: string;
+        reviewComment?: string;
+        url: string;
+      }> = [];
+      for (const d of storedDocs) {
+        const cleanType = (d.docType || '').trim().toLowerCase();
+        if (!cleanType || excluded.has(cleanType) || cleanType.startsWith('system_')) continue;
+        seen.add(d.legacyFileId || d.id);
+        seen.add(d.id);
+        docs.push({
+          id: d.id,
+          docType: d.docType,
+          originalName: d.originalName,
+          mimeType: d.mimeType,
+          sizeBytes: d.sizeBytes,
+          uploadedAtUtc: d.uploadedAtUtc,
+          reviewStatus: d.reviewStatus || 'pending',
+          reviewComment: d.reviewComment,
+          url: `/api/v1/mobile/files/${encodeURIComponent(d.id)}`,
+        });
+      }
+      for (const md of profile.documents) {
+        const cleanType = (md.kind || '').trim().toLowerCase();
+        if (!cleanType || excluded.has(cleanType)) continue;
+        if (seen.has(md.fileId) || seen.has(md.id)) continue;
+        seen.add(md.fileId);
+        docs.push({
+          id: md.fileId,
+          docType: md.kind,
+          originalName: md.fileName,
+          mimeType: md.mimeType,
+          sizeBytes: md.sizeBytes,
+          uploadedAtUtc: md.uploadedAtUtc,
+          reviewStatus: 'pending',
+          url: `/api/v1/mobile/files/${encodeURIComponent(md.fileId)}`,
+        });
+      }
+      const uploadedKinds = new Set(docs.map((d) => d.docType.toLowerCase()));
+      const requiredDocuments = schema.requiredDocuments
+        .filter((rd) => rd.kind !== 'photo')
+        .map((rd) => ({
+          kind: rd.kind,
+          label: rd.label,
+          labelAr: rd.labelAr,
+          required: rd.required,
+          uploaded: uploadedKinds.has(rd.kind.toLowerCase()),
+        }));
+      res.json({
+        documents: docs.sort((a, b) => b.uploadedAtUtc.localeCompare(a.uploadedAtUtc)),
+        requiredDocuments,
+        missingMandatoryDocuments: requiredDocuments.filter((r) => r.required && !r.uploaded).map((r) => r.kind),
+      });
     }),
   );
 

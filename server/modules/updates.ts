@@ -19,6 +19,8 @@ import {
   type MigrationDryRunResult,
   type SerializedMigrationDef,
 } from './migrations.ts';
+import type { FileStorage } from './onboarding.ts';
+import { renderGenericTableReportPdf } from './pdf-engine.ts';
 
 export interface ReleaseManifest {
   releaseId: string;
@@ -243,17 +245,20 @@ export class UpdateManager {
   private readonly reauthTokens = new Map<string, { userId: string; sessionId: string; expiresAtMs: number }>();
   private runtimeVersionOverride: string | null = null;
   private readonly stagingDir: string;
+  private readonly fileStorage?: FileStorage;
 
   constructor(options: {
     getStore: () => DataStore;
     runner: MigrationRunner;
     backupManager: BackupManager;
+    fileStorage?: FileStorage;
     publicKeyPem?: string;
     stagingDir?: string;
   }) {
     this.getStore = options.getStore;
     this.runner = options.runner;
     this.backupManager = options.backupManager;
+    this.fileStorage = options.fileStorage;
     this.publicKeyOverride = options.publicKeyPem;
     this.stagingDir = path.resolve(options.stagingDir ?? path.join(process.cwd(), '.smart-attendance-releases'));
   }
@@ -814,48 +819,37 @@ export class UpdateManager {
 
   async exportHistoryPdf(): Promise<Buffer> {
     const store = this.getStore();
-    const rows = await store.listSystemUpdateHistory();
-    const sanitizeAscii = (s: string) => s.replace(/[^\x20-\x7E]/g, '?').replace(/[()\\]/g, '\\$&');
-    const textLines = [
-      'System Updates & Rollback History Report',
-      `Generated UTC: ${new Date().toISOString()}`,
-      `Current Code Version: ${this.getActiveCodeVersion()}`,
-      '------------------------------------------------------------------------',
-      ...(rows.length === 0
-        ? ['No update or rollback history records found yet.']
-        : rows.slice(0, 35).map(
-            (r) =>
-              `${r.startedAtUtc.slice(0, 19)} | ${r.type.toUpperCase()} | ${r.fromVersion} -> ${r.toVersion} | ${r.status} | by ${r.executedBy}`,
-          )),
-    ];
-
-    const streamOps = ['BT', '/F1 10 Tf', '40 760 Td', '14 TL'];
-    for (const ln of textLines) {
-      streamOps.push(`(${sanitizeAscii(ln)}) Tj T*`);
-    }
-    streamOps.push('ET');
-    const content = streamOps.join('\n');
-
-    const objs: string[] = [
-      '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
-      '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
-      '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n',
-      '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
-      `5 0 obj\n<< /Length ${Buffer.byteLength(content, 'utf8')} >>\nstream\n${content}\nendstream\nendobj\n`,
-    ];
-
-    let pdf = '%PDF-1.4\n';
-    const offsets: number[] = [0];
-    for (const obj of objs) {
-      offsets.push(Buffer.byteLength(pdf, 'utf8'));
-      pdf += obj;
-    }
-    const xrefPos = Buffer.byteLength(pdf, 'utf8');
-    pdf += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
-    for (let i = 1; i <= objs.length; i++) {
-      pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
-    }
-    pdf += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`;
-    return Buffer.from(pdf, 'utf8');
+    const [rows, companies] = await Promise.all([
+      store.listSystemUpdateHistory(),
+      store.listCompanies().catch(() => []),
+    ]);
+    const comp = companies[0] ?? { id: 'system', name: 'Platform Operations' };
+    return renderGenericTableReportPdf({
+      company: comp,
+      fileStorage: this.fileStorage,
+      title: 'System Updates & Rollback History Report',
+      subtitle: `Current Code Version: ${this.getActiveCodeVersion()}`,
+      paperSize: 'A4',
+      orientation: 'landscape',
+      columns: [
+        { key: 'started', header: 'Started UTC', widthWeight: 1.5 },
+        { key: 'type', header: 'Type', widthWeight: 0.9 },
+        { key: 'from', header: 'From', widthWeight: 0.9 },
+        { key: 'to', header: 'To', widthWeight: 0.9 },
+        { key: 'status', header: 'Status', widthWeight: 1.0 },
+        { key: 'actor', header: 'Executed By', widthWeight: 1.4 },
+        { key: 'notes', header: 'Notes', widthWeight: 2.8 },
+      ],
+      rows: rows.slice(0, 100).map((r) => ({
+        started: r.startedAtUtc.slice(0, 19).replace('T', ' '),
+        type: r.type.toUpperCase(),
+        from: r.fromVersion,
+        to: r.toVersion,
+        status: r.status,
+        actor: r.executedBy,
+        notes: r.notes || '—',
+      })),
+      footerNote: 'Black & White System Audit Export',
+    });
   }
 }

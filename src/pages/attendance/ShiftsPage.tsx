@@ -6,7 +6,7 @@ import { Modal } from '../../components/ui/Modal';
 import { TextField, SelectField } from '../../components/ui/Input';
 import { Table, type Column } from '../../components/ui/Table';
 import { translations, type Lang } from '../../i18n/translations';
-import type { Company, Principal, WorkSite } from '../../types/api';
+import type { Company, Principal, PunchChannel, WorkSite } from '../../types/api';
 import pagesStyles from '../Pages.module.css';
 
 interface ShiftsPageProps {
@@ -30,6 +30,7 @@ export interface ShiftDefinitionDTO {
   effectiveFrom: string;
   effectiveTo?: string;
   workSiteId?: string;
+  allowedPunchSources?: PunchChannel[];
   active: boolean;
   staffCount?: number;
 }
@@ -53,6 +54,7 @@ export function ShiftsPage({ lang, user: _user, company: _company, workSites }: 
   const [formGrace, setFormGrace] = useState('10');
   const [formOvertime, setFormOvertime] = useState(true);
   const [formSiteId, setFormSiteId] = useState('');
+  const [formAllowedSources, setFormAllowedSources] = useState<PunchChannel[]>([]);
 
   const loadShifts = async () => {
     setLoading(true);
@@ -85,6 +87,7 @@ export function ShiftsPage({ lang, user: _user, company: _company, workSites }: 
         graceMinutes: Number(formGrace) || 10,
         overtimeAllowed: formOvertime,
         workSiteId: formSiteId || undefined,
+        allowedPunchSources: formAllowedSources,
         effectiveFrom: new Date().toISOString().slice(0, 10),
       };
       if (editShift) {
@@ -142,6 +145,7 @@ export function ShiftsPage({ lang, user: _user, company: _company, workSites }: 
               setFormGrace(String(s.graceMinutes));
               setFormOvertime(s.overtimeAllowed);
               setFormSiteId(s.workSiteId || '');
+              setFormAllowedSources(s.allowedPunchSources ? [...s.allowedPunchSources] : []);
               setModalOpen(true);
             }}
           >
@@ -171,6 +175,7 @@ export function ShiftsPage({ lang, user: _user, company: _company, workSites }: 
                 setFormCode('');
                 setFormNameEn('');
                 setFormNameAr('');
+                setFormAllowedSources([]);
                 setModalOpen(true);
               }}
             >
@@ -274,6 +279,36 @@ export function ShiftsPage({ lang, user: _user, company: _company, workSites }: 
             />
             Allow Overtime calculation for this shift
           </label>
+          <div>
+            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6, color: 'var(--color-text-secondary)' }}>
+              Allowed Punch Channels (leave all unchecked to inherit site/company default)
+            </div>
+            <div className={pagesStyles.dayGrid}>
+              {(
+                [
+                  ['web', 'Web Portal'],
+                  ['mobile', 'Mobile App'],
+                  ['qr', 'Project QR Scan'],
+                ] as const
+              ).map(([channel, label]) => {
+                const checked = formAllowedSources.includes(channel);
+                return (
+                  <label key={channel} className={pagesStyles.dayChip}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() =>
+                        setFormAllowedSources((prev) =>
+                          checked ? prev.filter((item) => item !== channel) : [...prev, channel],
+                        )
+                      }
+                    />
+                    <span>{label}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 12 }}>
             <Button type="button" variant="secondary" onClick={() => setModalOpen(false)}>
               Cancel

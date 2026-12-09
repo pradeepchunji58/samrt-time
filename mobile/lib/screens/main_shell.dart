@@ -4,6 +4,7 @@ import '../state/app_controller.dart';
 import '../theme/app_theme.dart';
 import 'calendar_screen.dart';
 import 'home_screen.dart';
+import 'my_documents_screen.dart';
 import 'profile_screen.dart';
 import 'zones_screen.dart';
 
@@ -26,6 +27,7 @@ class _MainShellState extends State<MainShell> {
       HomeScreen(controller: widget.controller),
       ZonesScreen(controller: widget.controller),
       CalendarScreen(controller: widget.controller),
+      MyDocumentsScreen(controller: widget.controller),
       ProfileScreen(controller: widget.controller),
     ];
 
@@ -50,9 +52,14 @@ class _MainShellState extends State<MainShell> {
               label: s.get('navZones'),
             ),
             NavigationDestination(
-              icon: const Icon(Icons.calendar_month_outlined),
+              icon: const Icon(Icons.history_rounded),
               selectedIcon: const Icon(Icons.calendar_month_rounded, color: AppColors.checkInBlue),
-              label: s.get('navCalendar'),
+              label: s.get('navHistory'),
+            ),
+            NavigationDestination(
+              icon: const Icon(Icons.folder_outlined),
+              selectedIcon: const Icon(Icons.folder_rounded, color: AppColors.checkInBlue),
+              label: s.get('navDocuments'),
             ),
             NavigationDestination(
               icon: const Icon(Icons.person_outline_rounded),

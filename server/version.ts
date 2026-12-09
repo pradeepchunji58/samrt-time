@@ -146,6 +146,30 @@ export const DEFAULT_FEATURE_FLAGS_CATALOG: FeatureFlagDescriptor[] = [
     defaultEnabled: true,
     introducedIn: '1.6.0',
   },
+  {
+    key: 'my_space',
+    labelEn: 'Employee My Space Portal (v1.7.0)',
+    labelAr: 'بوابة مساحتي للموظف',
+    description: 'Groups My Attendance, My Attendance History, My Documents, and Profile Update into the top My Space sidebar section',
+    defaultEnabled: true,
+    introducedIn: '1.7.0',
+  },
+  {
+    key: 'attendance_appeals',
+    labelEn: 'Attendance Appeals Workflow (v1.7.0)',
+    labelAr: 'تظلمات الحضور والمراجعات',
+    description: 'Allows employees to submit past-date attendance appeals and HR/managers to approve or reject them',
+    defaultEnabled: true,
+    introducedIn: '1.7.0',
+  },
+  {
+    key: 'attendance_report',
+    labelEn: 'Multi-Month Attendance Report (v1.7.0)',
+    labelAr: 'تقرير الحضور الشهري الشامل',
+    description: 'Enables A3 B&W PDF and Excel-formula Attendance Report grouped by project or department',
+    defaultEnabled: true,
+    introducedIn: '1.7.0',
+  },
 ];
 
 export function defaultFeatureFlagsMap(overrides?: Record<string, boolean>): Record<string, boolean> {

@@ -18,6 +18,7 @@ import {
   CreditCard,
   FileCheck2,
   FileSignature,
+  FileSpreadsheet,
   FileText,
   Fingerprint,
   FolderKanban,
@@ -25,6 +26,7 @@ import {
   Layers,
   LayoutDashboard,
   ListChecks,
+  Lock,
   LogOut,
   Mail,
   MapPin,
@@ -32,6 +34,7 @@ import {
   Package,
   Receipt,
   RefreshCw,
+  RotateCcw,
   Scale,
   Search,
   Settings,
@@ -40,6 +43,7 @@ import {
   SlidersHorizontal,
   Table2,
   UserCheck,
+  UserCog,
   UserMinus,
   UserPlus,
   Users,
@@ -157,6 +161,14 @@ function renderIcon(iconName: string | undefined, size = 15) {
       return <ShieldCheck size={size} aria-hidden="true" />;
     case 'refreshCw':
       return <RefreshCw size={size} aria-hidden="true" />;
+    case 'rotateCcw':
+      return <RotateCcw size={size} aria-hidden="true" />;
+    case 'fileSpreadsheet':
+      return <FileSpreadsheet size={size} aria-hidden="true" />;
+    case 'userCog':
+      return <UserCog size={size} aria-hidden="true" />;
+    case 'lock':
+      return <Lock size={size} aria-hidden="true" />;
     default:
       return <FileCheck2 size={size} aria-hidden="true" />;
   }

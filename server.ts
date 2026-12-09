@@ -15,6 +15,7 @@ import {
 } from './server/crypto.ts';
 import { createAppContext, seedModuleSampleData, type AppContext } from './server/app-context.ts';
 import { GENERIC_LOGIN_ERROR, getAllowedProjectIds, getVisibleTeamUserIds } from './server/modules/identity.ts';
+import { isPendingOnboardingLogin } from './server/modules/onboarding.ts';
 import { PHOTO_CONSENT_LINE } from './server/modules/photo-pipeline.ts';
 import {
   createModulesRouter,
@@ -1078,53 +1079,78 @@ async function createDataStore(): Promise<DataStore> {
 }
 
 async function startServer() {
-  const storeRef: StoreRef = { current: await createDataStore() };
-  await seedBootstrapFromEnv(storeRef.current, cipher);
-  if (!SETUP_WIZARD_ENABLED) {
-    await ensureDefaultAdminSeed(storeRef.current, cipher);
-  }
-
+  const storeRef: StoreRef = { current: new MemoryStore() };
   const ctx = createAppContext(() => storeRef.current, cipher);
   const tenantResolver = new StaticTenantResolver(() => storeRef.current, cipher);
-  await seedModuleSampleData(ctx);
 
-  // U1 Startup Gate: verify code version vs DB schema version (never silently run non-baseline schema migrations in prod)
-  const codeVersion = getCodeVersion();
-  const startupGate = await evaluateStartupGate({
-    store: storeRef.current,
-    runner: ctx.migrations,
-    codeVersion,
-    isProduction: IS_PROD,
-    strictGate: process.env.STRICT_SCHEMA_GATE === 'true',
-    autoBaselineInNonProd: !IS_PROD && process.env.STRICT_SCHEMA_GATE !== 'true',
+  const strictSchemaGate = process.env.STRICT_SCHEMA_GATE === 'true';
+  type GateResult = Awaited<ReturnType<typeof evaluateStartupGate>>;
+  let cachedGate: { expiresAt: number; result: GateResult } | null = null;
+  const invalidateGateCache = () => {
+    cachedGate = null;
+  };
+  let initDone = false;
+  let initError: Error | null = null;
+
+  const initReady = (async () => {
+    const realStore = await createDataStore();
+    storeRef.current = realStore;
+    await seedBootstrapFromEnv(storeRef.current, cipher);
+    if (!SETUP_WIZARD_ENABLED) {
+      await ensureDefaultAdminSeed(storeRef.current, cipher);
+    }
+    await seedModuleSampleData(ctx);
+
+    // U1 Startup Gate: verify code version vs DB schema version (never silently run non-baseline schema migrations in prod)
+    const codeVersion = getCodeVersion();
+    if (storeRef.current.adapterName === 'memory' && !strictSchemaGate) {
+      await ctx.migrations.runUp({
+        executedBy: 'system:ephemeral-init',
+        targetVersion: codeVersion,
+      });
+    }
+    const startupGate = await evaluateStartupGate({
+      store: storeRef.current,
+      runner: ctx.migrations,
+      codeVersion,
+      isProduction: IS_PROD,
+      strictGate: strictSchemaGate,
+      autoBaselineInNonProd: !IS_PROD && !strictSchemaGate,
+    });
+    if (startupGate.status === 'refuse_start') {
+      console.error(`[STARTUP GATE REFUSED] ${startupGate.message}`);
+      process.exit(1);
+    }
+    if (startupGate.status === 'maintenance') {
+      console.warn(`[STARTUP GATE MAINTENANCE] ${startupGate.message}`);
+    }
+    cachedGate = { expiresAt: Date.now() + 5_000, result: startupGate };
+
+    const initialUserCount = await storeRef.current.countUsers();
+    if (SETUP_WIZARD_ENABLED && initialUserCount === 0 && !serverCfg.isLocked()) {
+      console.log('');
+      console.log('=== SMART ATTENDANCE ONE-TIME SETUP TOKEN ===');
+      console.log(setupTokenMgr.getToken());
+      console.log('============================================');
+      console.log('');
+    } else {
+      setupTokenMgr.markLocked();
+    }
+    initDone = true;
+  })().catch((err) => {
+    initError = err instanceof Error ? err : new Error(String(err));
+    console.error('Background store initialization failed:', err);
   });
-  if (startupGate.status === 'refuse_start') {
-    console.error(`[STARTUP GATE REFUSED] ${startupGate.message}`);
-    process.exit(1);
-  }
-  if (startupGate.status === 'maintenance') {
-    console.warn(`[STARTUP GATE MAINTENANCE] ${startupGate.message}`);
-  }
 
   let lastResetUtcDay = new Date().toISOString().slice(0, 10);
   setInterval(() => {
+    if (!initDone) return;
     const todayUtc = new Date().toISOString().slice(0, 10);
     if (todayUtc !== lastResetUtcDay) {
       lastResetUtcDay = todayUtc;
       resetDemoCompany(storeRef.current, cipher).catch(() => undefined);
     }
   }, 60_000).unref();
-
-  const initialUserCount = await storeRef.current.countUsers();
-  if (SETUP_WIZARD_ENABLED && initialUserCount === 0 && !serverCfg.isLocked()) {
-    console.log('');
-    console.log('=== SMART ATTENDANCE ONE-TIME SETUP TOKEN ===');
-    console.log(setupTokenMgr.getToken());
-    console.log('============================================');
-    console.log('');
-  } else {
-    setupTokenMgr.markLocked();
-  }
 
   const authMiddleware = createSessionMiddleware(storeRef, ctx, 'workspace');
   const onboardingMiddleware = createSessionMiddleware(storeRef, ctx, 'onboarding');
@@ -1138,29 +1164,77 @@ async function startServer() {
     next();
   });
 
+  app.get('/api/v1/health', (_req, res) => {
+    res.json({
+      status: 'ok',
+      initializing: !initDone,
+      version: ctx.updates.getActiveCodeVersion(),
+      adapter: storeRef.current.adapterName,
+      requestId: res.getHeader('X-Request-ID'),
+    });
+  });
+
+  // Ensure API requests wait cleanly if initial DB connection & gate check are still finishing
+  app.use(
+    '/api',
+    asyncHandler(async (_req, res, next) => {
+      if (!initDone) {
+        await initReady;
+      }
+      if (initError) {
+        res.status(503).json({
+          error: initError.message || 'Server initialization failed',
+          code: 'INIT_FAILED',
+          requestId: res.getHeader('X-Request-ID'),
+        });
+        return;
+      }
+      next();
+    }),
+  );
+
   // Dynamic maintenance mode middleware (when schema older than code or update active)
   app.use(
     asyncHandler(async (req, res, next) => {
-      const gate = await evaluateStartupGate({
-        store: storeRef.current,
-        runner: ctx.migrations,
-        codeVersion: ctx.updates.getActiveCodeVersion(),
-        isProduction: IS_PROD,
-        strictGate: process.env.STRICT_SCHEMA_GATE === 'true',
-        autoBaselineInNonProd: false,
-      });
-      if (gate.status !== 'maintenance') {
+      if (!initDone) {
         next();
         return;
       }
       const p = req.path;
+      const isControlRoute = p.startsWith('/api/v1/system') || p.startsWith('/api/v1/setup');
+      if (isControlRoute && req.method !== 'GET' && req.method !== 'HEAD') {
+        res.on('finish', invalidateGateCache);
+      }
+      const now = Date.now();
+      let gate: GateResult;
+      if (cachedGate && now < cachedGate.expiresAt && !isControlRoute) {
+        gate = cachedGate.result;
+      } else {
+        gate = await evaluateStartupGate({
+          store: storeRef.current,
+          runner: ctx.migrations,
+          codeVersion: ctx.updates.getActiveCodeVersion(),
+          isProduction: IS_PROD,
+          strictGate: strictSchemaGate,
+          autoBaselineInNonProd: false,
+        });
+        cachedGate = { expiresAt: now + 5_000, result: gate };
+      }
+      if (gate.status !== 'maintenance') {
+        next();
+        return;
+      }
       const alwaysAllowed =
         p === '/api/v1/health' ||
         p.startsWith('/api/v1/system') ||
         p.startsWith('/api/v1/auth/') ||
+        p.startsWith('/api/v1/setup/') ||
+        p === '/api/v1/companies/public' ||
+        p === '/api/v1/modules' ||
         p.startsWith('/assets/') ||
         p.startsWith('/@vite') ||
         p.startsWith('/src/') ||
+        p === '/favicon.ico' ||
         p === '/system/updates';
       if (alwaysAllowed) {
         next();
@@ -1186,15 +1260,6 @@ async function startServer() {
 
   app.use('/api/v1', rateLimit, verifyCsrf);
   app.use('/api/companies/:companyId/document-vault', rateLimit, verifyCsrf);
-
-  app.get('/api/v1/health', (_req, res) => {
-    res.json({
-      status: 'ok',
-      version: ctx.updates.getActiveCodeVersion(),
-      adapter: storeRef.current.adapterName,
-      requestId: res.getHeader('X-Request-ID'),
-    });
-  });
 
   app.get(
     '/api/v1/ready',
@@ -1713,6 +1778,31 @@ async function startServer() {
         password: typeof password === 'string' ? password : '',
       });
       if (!result.ok || !result.user) {
+        if (resolvedCompany && (!result.code || result.code === 'INVALID_CREDENTIALS')) {
+          const pendingCheck = await isPendingOnboardingLogin({
+            invitations: ctx.invitations,
+            companyId: resolvedCompany.id,
+            identifier: loginKey,
+          });
+          if (pendingCheck.blocked) {
+            await storeRef.current
+              .appendAudit({
+                companyId: resolvedCompany.id,
+                actorUserId: 'anonymous',
+                actorRole: 'Anonymous',
+                action: 'auth.onboarding_blocked',
+                targetType: 'session',
+                targetId: normalizeCompanyCode(rawCompanyCode) || 'unknown',
+                summary: `Blocked login for pending onboarding candidate (${loginKey})`,
+              })
+              .catch(() => undefined);
+            res.status(403).json({
+              error: pendingCheck.reason || 'Your onboarding is pending approval.',
+              code: 'ONBOARDING_PENDING_APPROVAL',
+            });
+            return;
+          }
+        }
         const auditCompanyId = resolvedCompany?.id ?? 'unknown';
         await storeRef.current
           .appendAudit({
@@ -1739,6 +1829,23 @@ async function startServer() {
               : result.error || GENERIC_LOGIN_ERROR,
           code: status === 401 ? 'INVALID_CREDENTIALS' : result.code || 'INVALID_CREDENTIALS',
           retryAfterSeconds: result.retryAfterSeconds,
+        });
+        return;
+      }
+
+      const companyEmps = await storeRef.current.listEmployees(result.user.companyId, '', '').catch(() => []);
+      const pendingUserCheck = await isPendingOnboardingLogin({
+        invitations: ctx.invitations,
+        companyId: result.user.companyId,
+        identifier: loginKey,
+        userEmail: result.user.email,
+        userId: result.user.id,
+        employees: companyEmps,
+      });
+      if (pendingUserCheck.blocked) {
+        res.status(403).json({
+          error: pendingUserCheck.reason || 'Your onboarding is pending approval.',
+          code: 'ONBOARDING_PENDING_APPROVAL',
         });
         return;
       }
@@ -2043,6 +2150,25 @@ async function startServer() {
         await ensureDefaultAdminSeed(storeRef.current, cipher);
       }
       await seedModuleSampleData(ctx);
+      const targetCodeVersion = ctx.updates.getActiveCodeVersion();
+      if (storeRef.current.adapterName === 'memory' && !strictSchemaGate) {
+        await ctx.migrations.runUp({
+          executedBy: 'system:ephemeral-init',
+          targetVersion: targetCodeVersion,
+        });
+      }
+      const postSwitchGate = await evaluateStartupGate({
+        store: storeRef.current,
+        runner: ctx.migrations,
+        codeVersion: targetCodeVersion,
+        isProduction: IS_PROD,
+        strictGate: strictSchemaGate,
+        autoBaselineInNonProd: !IS_PROD && !strictSchemaGate,
+      });
+      if (postSwitchGate.status === 'refuse_start') {
+        console.warn(`[DB SWITCH GATE WARNING] ${postSwitchGate.message}`);
+      }
+      invalidateGateCache();
 
       const companies = await storeRef.current.listCompanies();
       const matchedCompany =
@@ -2961,7 +3087,9 @@ async function startServer() {
         process.exit(0);
       }
     });
-    setTimeout(() => process.exit(0), 2000).unref();
+    httpServer.closeIdleConnections?.();
+    httpServer.closeAllConnections?.();
+    setTimeout(() => process.exit(0), 1500).unref();
   };
   process.once('SIGTERM', () => shutdown('SIGTERM'));
   process.once('SIGINT', () => shutdown('SIGINT'));

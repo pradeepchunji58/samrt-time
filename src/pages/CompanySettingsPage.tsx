@@ -7,7 +7,7 @@ import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
 import { SelectField, TextField } from '../components/ui/Input';
 import { translations, type Lang } from '../i18n/translations';
-import type { Company, CompanyTemplate, DatabaseConfigState, DbAdapterKind, ModuleDescriptor, Principal, TestResult } from '../types/api';
+import type { Company, CompanyTemplate, DatabaseConfigState, DbAdapterKind, EarlyCheckoutReasonMode, ModuleDescriptor, Principal, PunchChannel, TestResult } from '../types/api';
 import styles from './Pages.module.css';
 
 interface Props {
@@ -20,7 +20,7 @@ interface Props {
 }
 
 const ALL_WEEKDAYS = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
-const ALLOWED_LOGO_TYPES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp']);
+const ALLOWED_LOGO_TYPES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/svg+xml']);
 const MAX_LOGO_BYTES = 2 * 1024 * 1024;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PHONE_RE = /^[+\d\s()-]{5,32}$/;
@@ -76,6 +76,18 @@ export function CompanySettingsPage({ lang, user, company, modules, section = 'p
   );
   const [fieldActivityApprover, setFieldActivityApprover] = useState<'ProjectManager' | 'ProjectAdmin' | 'HR'>(
     company.attendanceWorkflow?.fieldActivityApprover || 'ProjectManager',
+  );
+  const [earlyCheckoutReasonMode, setEarlyCheckoutReasonMode] = useState<EarlyCheckoutReasonMode>(
+    company.earlyCheckoutReasonMode || 'never',
+  );
+  const [appealMaxDaysBack, setAppealMaxDaysBack] = useState<string>(
+    String(company.appealMaxDaysBack ?? 7),
+  );
+  const [appealTwoStageApproval, setAppealTwoStageApproval] = useState<boolean>(
+    company.appealTwoStageApproval !== false,
+  );
+  const [allowedPunchSources, setAllowedPunchSources] = useState<PunchChannel[]>(
+    company.allowedPunchSources?.length ? company.allowedPunchSources : ['web', 'mobile', 'qr'],
   );
   const [allowFutureBulkAttendance, setAllowFutureBulkAttendance] = useState<boolean>(
     Boolean(company.allowFutureBulkAttendance),
@@ -146,6 +158,10 @@ export function CompanySettingsPage({ lang, user, company, modules, section = 'p
     setRequireHrApproval(Boolean(c.photoSettings?.requireHrApproval));
     setApprovalStages(c.attendanceWorkflow?.approvalStages === 1 ? '1' : '2');
     setFieldActivityApprover(c.attendanceWorkflow?.fieldActivityApprover || 'ProjectManager');
+    setEarlyCheckoutReasonMode(c.earlyCheckoutReasonMode || 'never');
+    setAppealMaxDaysBack(String(c.appealMaxDaysBack ?? 7));
+    setAppealTwoStageApproval(c.appealTwoStageApproval !== false);
+    setAllowedPunchSources(c.allowedPunchSources?.length ? c.allowedPunchSources : ['web', 'mobile', 'qr']);
     setAllowFutureBulkAttendance(Boolean(c.allowFutureBulkAttendance));
     setEmailEnabled(Boolean(c.emailSettings?.enabled));
     setEmailHost(c.emailSettings?.host || '');
@@ -251,8 +267,8 @@ export function CompanySettingsPage({ lang, user, company, modules, section = 'p
     setError(null);
     setNotice(null);
 
-    if (file.type && !ALLOWED_LOGO_TYPES.has(file.type.toLowerCase())) {
-      setError('Unsupported file type. Allowed formats: PNG, JPG, or WebP.');
+    if (file.type && !ALLOWED_LOGO_TYPES.has(file.type.toLowerCase()) && !file.name.toLowerCase().endsWith('.svg')) {
+      setError('Unsupported file type. Allowed formats: PNG, JPG, WebP, or SVG.');
       return;
     }
     if (file.size === 0 || file.size > MAX_LOGO_BYTES) {
@@ -360,6 +376,10 @@ export function CompanySettingsPage({ lang, user, company, modules, section = 'p
           approvalStages: approvalStages === '1' ? 1 : 2,
           fieldActivityApprover,
         },
+        earlyCheckoutReasonMode,
+        appealMaxDaysBack: Math.min(90, Math.max(1, Number(appealMaxDaysBack) || 7)),
+        appealTwoStageApproval,
+        allowedPunchSources: allowedPunchSources.length > 0 ? allowedPunchSources : ['mobile'],
         allowFutureBulkAttendance,
         emailSettings: {
           enabled: emailEnabled,
@@ -648,7 +668,7 @@ export function CompanySettingsPage({ lang, user, company, modules, section = 'p
                 ref={logoInputRef}
                 id="comp-logo-input"
                 type="file"
-                accept="image/png,image/jpeg,image/webp"
+                accept="image/png,image/jpeg,image/webp,image/svg+xml,.svg"
                 className={styles.hiddenInput}
                 onChange={handleLogoSelected}
               />
@@ -987,6 +1007,81 @@ export function CompanySettingsPage({ lang, user, company, modules, section = 'p
               <option value="HR">HR</option>
             </SelectField>
           </div>
+          <div className={styles.twoCol} style={{ marginTop: 12 }}>
+            <SelectField
+              id="comp-early-checkout-mode"
+              label={lang === 'ar' ? 'سبب الانصراف المبكر' : 'Early Check-Out Reason Policy'}
+              value={earlyCheckoutReasonMode}
+              onChange={(e) => {
+                const v = e.target.value;
+                setEarlyCheckoutReasonMode(v === 'always' || v === 'never' ? v : 'early_only');
+              }}
+            >
+              <option value="early_only">
+                {lang === 'ar' ? 'مطلوب فقط قبل نهاية الوردية' : 'Required only when checking out early'}
+              </option>
+              <option value="always">
+                {lang === 'ar' ? 'مطلوب دائماً عند الانصراف' : 'Always require reason at check-out'}
+              </option>
+              <option value="never">
+                {lang === 'ar' ? 'غير مطلوب' : 'Never require reason'}
+              </option>
+            </SelectField>
+            <TextField
+              id="comp-appeal-max-days"
+              type="number"
+              min={1}
+              max={90}
+              label={lang === 'ar' ? 'أقصى أيام لاستئناف الحضور' : 'Attendance Appeal Window (Days Back)'}
+              value={appealMaxDaysBack}
+              onChange={(e) => setAppealMaxDaysBack(e.target.value)}
+            />
+          </div>
+          <div style={{ marginTop: 10 }}>
+            <p className={styles.sectionHeading} style={{ marginBottom: 6 }}>
+              {lang === 'ar' ? 'قنوات تسجيل الحضور الافتراضية' : 'Default Allowed Punch Channels'}
+            </p>
+            <div className={styles.dayGrid}>
+              {(
+                [
+                  ['web', lang === 'ar' ? 'البوابة الإلكترونية' : 'Web Portal'],
+                  ['mobile', lang === 'ar' ? 'تطبيق الجوال' : 'Mobile App'],
+                  ['qr', lang === 'ar' ? 'رمز QR للموقع' : 'Project QR Scan'],
+                ] as const
+              ).map(([channel, label]) => {
+                const checked = allowedPunchSources.includes(channel);
+                return (
+                  <label key={channel} className={styles.dayChip}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={!canEditSettings}
+                      onChange={() =>
+                        setAllowedPunchSources((prev) =>
+                          checked ? prev.filter((item) => item !== channel) : [...prev, channel],
+                        )
+                      }
+                    />
+                    <span>{label}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+          <label className={styles.checkboxRow} style={{ marginTop: 10 }}>
+            <input
+              id="comp-appeal-two-stage"
+              type="checkbox"
+              checked={appealTwoStageApproval}
+              disabled={!canEditSettings}
+              onChange={(e) => setAppealTwoStageApproval(e.target.checked)}
+            />
+            <span>
+              {lang === 'ar'
+                ? 'اعتماد استئنافات الحضور على مرحلتين (مدير المشروع ← الموارد البشرية)'
+                : 'Require 2-stage approval for Attendance Appeals (Project Manager → HR)'}
+            </span>
+          </label>
           <label className={styles.checkboxRow} style={{ marginTop: 10 }}>
             <input
               id="comp-allow-future-bulk"

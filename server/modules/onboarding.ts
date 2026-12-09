@@ -400,3 +400,81 @@ export class OnboardingStore {
     return formatEmployeeCode(template, next);
   }
 }
+
+export interface CandidateCompletenessResult {
+  completenessPercent: number;
+  missingItems: string[];
+  missingDoc: boolean;
+  missingPhoto: boolean;
+  missingFields: boolean;
+}
+
+export function evaluateCandidateCompleteness(
+  inv: InvitationRecord | { fullName?: string; department?: string; status?: string } | null | undefined,
+  sub: OnboardingSubmission | null | undefined,
+): CandidateCompletenessResult {
+  const checks: Array<{ key: string; ok: boolean; kind: 'doc' | 'photo' | 'field' }> = [
+    { key: 'fullNameEn', ok: Boolean((sub?.fullNameEn || inv?.fullName || '').trim()), kind: 'field' },
+    { key: 'department', ok: Boolean((sub?.department || inv?.department || '').trim()), kind: 'field' },
+    { key: 'emergencyContactName', ok: Boolean((sub?.emergencyContactName || '').trim()), kind: 'field' },
+    { key: 'emergencyContactPhone', ok: Boolean((sub?.emergencyContactPhone || '').trim()), kind: 'field' },
+    { key: 'consentAccepted', ok: Boolean(sub?.consentAccepted), kind: 'field' },
+    { key: 'photoFileId', ok: Boolean(sub?.photoFileId), kind: 'photo' },
+    { key: 'idDocumentFileId', ok: Boolean(sub?.idDocumentFileId), kind: 'doc' },
+  ];
+  const passed = checks.filter((c) => c.ok).length;
+  const missingItems = checks.filter((c) => !c.ok).map((c) => c.key);
+  const missingDoc = checks.some((c) => c.kind === 'doc' && !c.ok);
+  const missingPhoto = checks.some((c) => c.kind === 'photo' && !c.ok);
+  const missingFields = checks.some((c) => c.kind === 'field' && !c.ok);
+  return {
+    completenessPercent: inv?.status === 'Approved' || sub?.status === 'Approved'
+      ? 100
+      : Math.round((passed / checks.length) * 100),
+    missingItems: inv?.status === 'Approved' || sub?.status === 'Approved' ? [] : missingItems,
+    missingDoc: inv?.status === 'Approved' || sub?.status === 'Approved' ? false : missingDoc,
+    missingPhoto: inv?.status === 'Approved' || sub?.status === 'Approved' ? false : missingPhoto,
+    missingFields: inv?.status === 'Approved' || sub?.status === 'Approved' ? false : missingFields,
+  };
+}
+
+const PENDING_ONBOARDING_STATUSES = new Set(['Invited', 'Verified', 'Submitted', 'ChangesRequested']);
+
+export async function isPendingOnboardingLogin(params: {
+  invitations: InvitationStore;
+  companyId: string;
+  identifier: string;
+  userEmail?: string;
+  userId?: string;
+  employees?: Array<{ userId: string; status?: string; active?: boolean }>;
+}): Promise<{ blocked: boolean; reason?: string }> {
+  const { invitations, companyId, identifier, userEmail, userId, employees } = params;
+  const matchedInv =
+    invitations.findByLoginIdentifier(companyId, identifier) ??
+    (userEmail ? invitations.findByLoginIdentifier(companyId, userEmail) : null);
+
+  if (matchedInv && PENDING_ONBOARDING_STATUSES.has(matchedInv.status)) {
+    const activeEmp = userId && employees
+      ? employees.find((e) => e.userId === userId && e.active !== false && (!e.status || e.status === 'Active'))
+      : undefined;
+    if (!activeEmp) {
+      return {
+        blocked: true,
+        reason: 'Your onboarding is pending approval. You can sign in once HR approves your application.',
+      };
+    }
+  }
+
+  if (userId && employees) {
+    const emp = employees.find((e) => e.userId === userId);
+    if (emp && emp.status && ['Pending', 'Onboarding', 'PendingApproval'].includes(emp.status)) {
+      return {
+        blocked: true,
+        reason: 'Your onboarding is pending approval. You can sign in once HR approves your application.',
+      };
+    }
+  }
+
+  return { blocked: false };
+}
+

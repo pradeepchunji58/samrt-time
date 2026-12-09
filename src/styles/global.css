@@ -43,3 +43,32 @@ textarea {
   outline: 2px solid var(--color-primary);
   outline-offset: 2px;
 }
+
+@media print {
+  html,
+  body {
+    background-color: var(--color-logo-bg) !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  body[data-asset-printing='1'] #root {
+    display: none !important;
+  }
+
+  thead {
+    display: table-header-group;
+  }
+
+  tfoot {
+    display: table-footer-group;
+  }
+
+  tr,
+  .print-avoid-break {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}

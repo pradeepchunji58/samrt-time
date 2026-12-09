@@ -12,6 +12,7 @@ import type {
   DatabaseConfigState,
   EmailSettings,
   EmployeeDTO,
+  EmployeeDocumentOverviewItemDTO,
   FieldActivityRequestDTO,
   GeocodeResponseDTO,
   GeofenceDecisionDTO,
@@ -47,6 +48,7 @@ import type {
   ShiftSwapRequestDTO,
   ShiftType,
   SignInPolicy,
+  TableColumnPreferenceDTO,
   TestResult,
   ThemeMode,
   WizardDraftPayload,
@@ -69,6 +71,25 @@ import type {
   VaultMigrationJobDTO,
   VaultProvider,
   VaultProviderSummaryDTO,
+  AssetActivityDTO,
+  AssetAuditCycleDTO,
+  AssetAuditEntryDTO,
+  AssetCategoryDTO,
+  AssetConfigDTO,
+  AssetCustodyDTO,
+  AssetDetailResponseDTO,
+  AssetDocumentDTO,
+  AssetDocumentType,
+  AssetDTO,
+  AssetRequestDTO,
+  AssetsDashboardDTO,
+  AssetServiceDTO,
+  AssetsListResponseDTO,
+  AssetSparePartDTO,
+  AssetValuationReportDTO,
+  ContractorDTO,
+  ProjectLocationDTO,
+  PublicAssetQrDTO,
 } from '../types/api';
 
 let csrfToken: string | null = null;
@@ -104,6 +125,14 @@ export interface ApiError extends Error {
   appLink?: string;
   policy?: string;
   status?: number;
+  outstandingAssets?: Array<{
+    id: string;
+    assetTag: string;
+    description: string;
+    custodyNumber: string;
+    role: string;
+  }>;
+  incompleteAssets?: Array<{ id: string; tag: string; missingFields: string[] }>;
 }
 
 async function request<T>(path: string, init: RequestInit = {}, allowCompanyRetry = true): Promise<T> {
@@ -147,7 +176,14 @@ async function request<T>(path: string, init: RequestInit = {}, allowCompanyRetr
 
   const payload = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const pObj = payload as { error?: string; code?: string; appLink?: string; policy?: string };
+    const pObj = payload as {
+      error?: string;
+      code?: string;
+      appLink?: string;
+      policy?: string;
+      outstandingAssets?: ApiError['outstandingAssets'];
+      incompleteAssets?: ApiError['incompleteAssets'];
+    };
     const code = pObj.code;
     if (allowCompanyRetry && res.status === 404 && code === 'COMPANY_NOT_FOUND' && sentCompanyHeader) {
       activeCompanyHeader = null;
@@ -160,9 +196,22 @@ async function request<T>(path: string, init: RequestInit = {}, allowCompanyRetr
     err.appLink = pObj.appLink;
     err.policy = pObj.policy;
     err.status = res.status;
+    err.outstandingAssets = pObj.outstandingAssets;
+    err.incompleteAssets = pObj.incompleteAssets;
     throw err;
   }
   return payload as T;
+}
+
+export async function fileToBase64(file: File): Promise<string> {
+  const buffer = await file.arrayBuffer();
+  let binary = '';
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
 }
 
 export async function tryRestoreSession(): Promise<boolean> {
@@ -364,6 +413,10 @@ export const api = {
       onboardingConfig?: OnboardingConfig;
       photoSettings?: PhotoSettings;
       attendanceWorkflow?: AttendanceWorkflowConfig;
+      earlyCheckoutReasonMode?: 'early_only' | 'always' | 'never';
+      appealMaxDaysBack?: number;
+      appealTwoStageApproval?: boolean;
+      allowedPunchSources?: Array<'web' | 'mobile' | 'qr'>;
       allowFutureBulkAttendance?: boolean;
       hideSoonBadges?: boolean;
       reason?: string;
@@ -421,6 +474,7 @@ export const api = {
     active?: boolean;
     webPunchPolicy?: 'allow' | 'allow_network_only' | 'require_mobile_app';
     allowedNetworkCidrs?: string[];
+    allowedPunchSources?: Array<'web' | 'mobile' | 'qr'>;
     zones?: Array<{
       id?: string;
       name: string;
@@ -459,6 +513,7 @@ export const api = {
       active?: boolean;
       webPunchPolicy?: 'allow' | 'allow_network_only' | 'require_mobile_app';
       allowedNetworkCidrs?: string[];
+      allowedPunchSources?: Array<'web' | 'mobile' | 'qr'>;
       zones?: Array<{
         id?: string;
         name: string;
@@ -473,13 +528,34 @@ export const api = {
       }>;
     },
   ) => request<WorkSite>(`/worksites/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  getWorkSiteQr: (id: string) =>
+    request<import('../types/api').WorkSiteQrDTO>(`/worksites/${encodeURIComponent(id)}/qr`),
+  rotateWorkSiteQr: (id: string) =>
+    request<import('../types/api').WorkSiteQrDTO>(`/worksites/${encodeURIComponent(id)}/qr/rotate`, {
+      method: 'POST',
+      body: '{}',
+    }),
   deactivateWorkSite: (id: string) =>
     request<WorkSite>(`/worksites/${encodeURIComponent(id)}/deactivate`, { method: 'POST', body: '{}' }),
   activateWorkSite: (id: string) =>
     request<WorkSite>(`/worksites/${encodeURIComponent(id)}/activate`, { method: 'POST', body: '{}' }),
   deleteWorkSite: (id: string) =>
     request<void>(`/worksites/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  employees: (q = '') => request<{ items: EmployeeDTO[] }>(`/employees${q ? `?q=${encodeURIComponent(q)}` : ''}`),
+  employees: (params?: string | { q?: string; workSiteIds?: string[]; departments?: string[]; sortBy?: string; sortDir?: 'asc' | 'desc' }) => {
+    const qs = new URLSearchParams();
+    if (typeof params === 'string') {
+      if (params) qs.set('q', params);
+    } else if (params) {
+      if (params.q) qs.set('q', params.q);
+      if (params.workSiteIds?.length) qs.set('workSiteIds', params.workSiteIds.join(','));
+      if (params.departments?.length) qs.set('departments', params.departments.join(','));
+      if (params.sortBy) qs.set('sortBy', params.sortBy);
+      if (params.sortDir) qs.set('sortDir', params.sortDir);
+    }
+    return request<{ items: EmployeeDTO[]; canViewSensitive?: boolean; canUnmaskPhone?: boolean }>(
+      `/employees${qs.toString() ? `?${qs.toString()}` : ''}`,
+    );
+  },
   createEmployee: (body: {
     fullName: string;
     email: string;
@@ -488,6 +564,8 @@ export const api = {
     department: string;
     workSiteId: string;
     assignedProjectIds?: string[];
+    employeeType?: 'TDC' | 'Contractor';
+    contractorId?: string;
     nationalId: string;
     mobile: string;
     consentAccepted: boolean;
@@ -504,19 +582,106 @@ export const api = {
       workSiteId?: string;
       role?: string;
       assignedProjectIds?: string[];
+      employeeType?: 'TDC' | 'Contractor';
+      contractorId?: string | null;
+      projectMoveReason?: string;
     },
   ) =>
     request<EmployeeDTO>(`/employees/${encodeURIComponent(employeeId)}`, {
       method: 'PATCH',
       body: JSON.stringify(body),
     }),
-  exportEmployeesCsv: async (q = '') => {
-    const res = await fetch(`/api/v1/employees/export${q ? `?q=${encodeURIComponent(q)}` : ''}`, {
+  exportEmployeesCsv: async (
+    params?: string | { q?: string; workSiteIds?: string[]; departments?: string[]; sortBy?: string; sortDir?: 'asc' | 'desc'; columns?: string[] },
+  ) => {
+    const qs = new URLSearchParams();
+    if (typeof params === 'string') {
+      if (params) qs.set('q', params);
+    } else if (params) {
+      if (params.q) qs.set('q', params.q);
+      if (params.workSiteIds?.length) qs.set('workSiteIds', params.workSiteIds.join(','));
+      if (params.departments?.length) qs.set('departments', params.departments.join(','));
+      if (params.sortBy) qs.set('sortBy', params.sortBy);
+      if (params.sortDir) qs.set('sortDir', params.sortDir);
+      if (params.columns?.length) qs.set('columns', params.columns.join(','));
+    }
+    const res = await fetch(`/api/v1/employees/export${qs.toString() ? `?${qs.toString()}` : ''}`, {
       credentials: 'include',
       headers: activeCompanyHeader ? { 'X-Company-ID': activeCompanyHeader } : undefined,
     });
     if (!res.ok) throw new Error(`Export failed (${res.status})`);
     return res.text();
+  },
+  employeesPdfPath: (params?: {
+    q?: string;
+    workSiteIds?: string[];
+    departments?: string[];
+    sortBy?: string;
+    sortDir?: 'asc' | 'desc';
+    columns?: string[];
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.q) qs.set('q', params.q);
+    if (params?.workSiteIds?.length) qs.set('workSiteIds', params.workSiteIds.join(','));
+    if (params?.departments?.length) qs.set('departments', params.departments.join(','));
+    if (params?.sortBy) qs.set('sortBy', params.sortBy);
+    if (params?.sortDir) qs.set('sortDir', params.sortDir);
+    if (params?.columns?.length) qs.set('columns', params.columns.join(','));
+    return `/employees/pdf${qs.toString() ? `?${qs.toString()}` : ''}`;
+  },
+  getTableColumnPreference: (tableKey: string) =>
+    request<TableColumnPreferenceDTO>(`/preferences/table-columns/${encodeURIComponent(tableKey)}`),
+  saveTableColumnPreference: (tableKey: string, visibleColumns: string[], columnOrder: string[]) =>
+    request<TableColumnPreferenceDTO>(`/preferences/table-columns/${encodeURIComponent(tableKey)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ visibleColumns, columnOrder }),
+    }),
+  resetTableColumnPreference: (tableKey: string) =>
+    request<{ ok: boolean }>(`/preferences/table-columns/${encodeURIComponent(tableKey)}`, {
+      method: 'DELETE',
+    }),
+  employeeDocumentsOverview: (params?: {
+    workSiteIds?: string[];
+    employeeId?: string;
+    docType?: string;
+    reviewStatus?: string;
+    q?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.workSiteIds?.length) qs.set('workSiteIds', params.workSiteIds.join(','));
+    if (params?.employeeId) qs.set('employeeId', params.employeeId);
+    if (params?.docType) qs.set('docType', params.docType);
+    if (params?.reviewStatus) qs.set('reviewStatus', params.reviewStatus);
+    if (params?.q) qs.set('q', params.q);
+    return request<{ items: EmployeeDocumentOverviewItemDTO[] }>(
+      `/employees/documents-overview${qs.toString() ? `?${qs.toString()}` : ''}`,
+    );
+  },
+  reviewEmployeeDocument: (
+    employeeId: string,
+    docId: string,
+    decision: 'approve' | 'reject',
+    comment?: string,
+  ) =>
+    request<{
+      id: string;
+      employeeId: string;
+      reviewStatus: 'approved' | 'rejected';
+      reviewComment?: string;
+      reviewedByName?: string;
+      reviewedAtUtc?: string;
+    }>(`/employees/${encodeURIComponent(employeeId)}/documents/${encodeURIComponent(docId)}/review`, {
+      method: 'POST',
+      body: JSON.stringify({ decision, comment }),
+    }),
+  fetchProtectedBlob: async (urlPath: string): Promise<Blob> => {
+    const url = urlPath.startsWith('/api/') ? urlPath : `/api/v1${urlPath.startsWith('/') ? urlPath : `/${urlPath}`}`;
+    const res = await fetch(url, {
+      credentials: 'include',
+      headers: activeCompanyHeader ? { 'X-Company-ID': activeCompanyHeader } : undefined,
+    });
+    if (!res.ok) throw new Error(`Failed to fetch file (${res.status})`);
+    return res.blob();
   },
   photoConfig: () =>
     request<{
@@ -761,10 +926,13 @@ export const api = {
   checkOut: () => request<AttendanceRecord>('/attendance/check-out', { method: 'POST', body: '{}' }),
   reviewAttendance: (recordId: string, approve: boolean) =>
     request<AttendanceRecord>(`/attendance/${recordId}/review`, { method: 'POST', body: JSON.stringify({ approve }) }),
+  attendanceMyStatus: () => request<import('../types/api').AttendanceMyStatusDTO>('/attendance/my-status'),
   punch: (body: {
     workSiteId: string;
     punchType: 'check_in' | 'check_out' | 'break_start' | 'break_end';
     source?: 'web' | 'mobile' | 'manual' | 'biometric' | 'kiosk' | 'qr';
+    qrToken?: string;
+    earlyCheckoutReason?: string;
     deviceId?: string;
     deviceTimeUtc?: string;
     idempotencyKey: string;
@@ -779,6 +947,45 @@ export const api = {
       geofence: GeofenceDecisionDTO;
       summary: DailySummaryDTO | null;
     }>('/attendance/punch', { method: 'POST', body: JSON.stringify(body) }),
+  listAttendanceAppeals: (params?: {
+    scope?: 'my' | 'team' | 'all';
+    status?: string;
+    workSiteId?: string;
+    yearMonth?: string;
+    q?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.scope) qs.set('scope', params.scope);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.workSiteId) qs.set('workSiteId', params.workSiteId);
+    if (params?.yearMonth) qs.set('yearMonth', params.yearMonth);
+    if (params?.q) qs.set('q', params.q);
+    return request<{ items: import('../types/api').AttendanceAppealDTO[]; twoStageApproval: boolean; maxDaysBack: number }>(
+      `/attendance/appeals${qs.toString() ? `?${qs.toString()}` : ''}`,
+    );
+  },
+  submitAttendanceAppeal: (body: {
+    workDateLocal: string;
+    requestedCheckInLocal: string;
+    requestedCheckOutLocal: string;
+    reasonCategory: string;
+    reasonNote?: string;
+    proofFile?: { originalName: string; mimeType: string; dataBase64: string };
+  }) =>
+    request<{ appeal: import('../types/api').AttendanceAppealDTO }>('/attendance/appeals', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  decideAttendanceAppeal: (id: string, body: { decision: 'approve' | 'reject' | 'return'; comment?: string }) =>
+    request<{ appeal: import('../types/api').AttendanceAppealDTO }>(`/attendance/appeals/${encodeURIComponent(id)}/decision`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  batchDecideAttendanceAppeals: (body: { ids: string[]; decision: 'approve' | 'reject' | 'return'; comment?: string }) =>
+    request<{ updatedCount: number; updated: import('../types/api').AttendanceAppealDTO[] }>('/attendance/appeals/batch-decision', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   dailyApprovals: (params?: {
     workSiteId?: string;
     dateFrom?: string;
@@ -1183,5 +1390,485 @@ export const api = {
     request<VaultMigrationJobDTO>(
       `/companies/${encodeURIComponent(companyId)}/document-vault/migration/start`,
       { method: 'POST', body: '{}' },
+    ),
+
+  // Assets & Custody Module (Tasks A1–A8)
+  publicAssetQr: async (token: string): Promise<PublicAssetQrDTO> => {
+    const res = await fetch(`/api/v1/public/assets/qr/${encodeURIComponent(token)}`, { credentials: 'include' });
+    const data = (await res.json().catch(() => ({}))) as PublicAssetQrDTO & { error?: string };
+    if (!res.ok) {
+      const err = new Error(data.error || 'Asset QR code unavailable') as ApiError;
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  },
+  getAssetsConfig: () =>
+    request<{
+      config: AssetConfigDTO;
+      categories: AssetCategoryDTO[];
+      locations: ProjectLocationDTO[];
+      contractors: ContractorDTO[];
+      canManageQrVisibility: boolean;
+    }>('/assets/config'),
+  updateAssetsConfig: (body: Partial<AssetConfigDTO>) =>
+    request<{ config: AssetConfigDTO }>('/assets/config', { method: 'PUT', body: JSON.stringify(body) }),
+  listAssetCategories: () => request<{ items: AssetCategoryDTO[] }>('/assets/categories'),
+  createAssetCategory: (body: Partial<AssetCategoryDTO>) =>
+    request<AssetCategoryDTO>('/assets/categories', { method: 'POST', body: JSON.stringify(body) }),
+  updateAssetCategory: (id: string, body: Partial<AssetCategoryDTO>) =>
+    request<AssetCategoryDTO>(`/assets/categories/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(body) }),
+  deleteAssetCategory: (id: string) =>
+    request<void>(`/assets/categories/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listProjectLocations: (projectId?: string) =>
+    request<{ items: ProjectLocationDTO[] }>(`/assets/locations${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ''}`),
+  createProjectLocation: (body: Partial<ProjectLocationDTO>) =>
+    request<ProjectLocationDTO>('/assets/locations', { method: 'POST', body: JSON.stringify(body) }),
+  updateProjectLocation: (id: string, body: Partial<ProjectLocationDTO>) =>
+    request<ProjectLocationDTO>(`/assets/locations/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(body) }),
+  deleteProjectLocation: (id: string) =>
+    request<void>(`/assets/locations/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listContractors: () => request<{ items: ContractorDTO[] }>('/assets/contractors'),
+  createContractor: (body: Partial<ContractorDTO>) =>
+    request<ContractorDTO>('/assets/contractors', { method: 'POST', body: JSON.stringify(body) }),
+  updateContractor: (id: string, body: Partial<ContractorDTO>) =>
+    request<ContractorDTO>(`/assets/contractors/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(body) }),
+  deleteContractor: (id: string) =>
+    request<void>(`/assets/contractors/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  assetsDashboard: (params?: { projectId?: string; locationId?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.projectId) qs.set('projectId', params.projectId);
+    if (params?.locationId) qs.set('locationId', params.locationId);
+    return request<AssetsDashboardDTO>(`/assets/dashboard${qs.toString() ? `?${qs.toString()}` : ''}`);
+  },
+  listAssets: (params?: {
+    q?: string;
+    status?: string;
+    categoryKey?: string;
+    assetClass?: string;
+    projectId?: string;
+    locationId?: string;
+    warrantyTier?: string;
+    missingBill?: boolean;
+    missingOracle?: boolean;
+    missingMandatory?: boolean;
+    sortBy?: string;
+    sortDir?: 'asc' | 'desc';
+    page?: number;
+    pageSize?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined && v !== '' && v !== false) qs.set(k, String(v));
+      }
+    }
+    return request<AssetsListResponseDTO>(`/assets${qs.toString() ? `?${qs.toString()}` : ''}`);
+  },
+  downloadAssetsCsv: async (params?: Record<string, string | boolean | undefined>) => {
+    const qs = new URLSearchParams();
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined && v !== '' && v !== false) qs.set(k, String(v));
+      }
+    }
+    const res = await fetch(`/api/v1/assets/export/csv${qs.toString() ? `?${qs.toString()}` : ''}`, {
+      credentials: 'include',
+      headers: activeCompanyHeader ? { 'X-Company-ID': activeCompanyHeader } : undefined,
+    });
+    if (!res.ok) throw new Error(`Export failed (${res.status})`);
+    return res.text();
+  },
+  assetImportTemplateUrl: () => '/api/v1/assets/import/template',
+  previewAssetImport: (csvText: string) =>
+    request<{
+      headers: string[];
+      previewRows: Array<Record<string, unknown> & { rowNumber: number; errors: string[] }>;
+      validCount: number;
+      errorCount: number;
+      globalError?: string;
+    }>('/assets/import/preview', { method: 'POST', body: JSON.stringify({ csvText }) }),
+  commitAssetImport: (csvText: string) =>
+    request<{ importedCount: number; skippedCount: number; previewRows: unknown[] }>('/assets/import/commit', {
+      method: 'POST',
+      body: JSON.stringify({ csvText }),
+    }),
+  createAsset: (body: Record<string, unknown>) =>
+    request<AssetDTO>('/assets', { method: 'POST', body: JSON.stringify(body) }),
+  updateAsset: (id: string, body: Record<string, unknown>) =>
+    request<AssetDTO>(`/assets/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  disposeAsset: (id: string, reason: string) =>
+    request<{ asset: AssetDTO }>(`/assets/${encodeURIComponent(id)}/dispose`, { method: 'POST', body: JSON.stringify({ reason }) }),
+  deleteAsset: (id: string) =>
+    request<void>(`/assets/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  bulkAssetsAction: (body: { action: 'status' | 'dispose' | 'delete'; assetIds: string[]; status?: string; condition?: string; reason?: string }) =>
+    request<{ updatedIds: string[]; blocked: Array<{ id: string; tag: string; reason: string }> }>('/assets/bulk', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  getAssetDetail: (id: string) => request<AssetDetailResponseDTO>(`/assets/${encodeURIComponent(id)}`),
+  regenerateAssetQr: (id: string) =>
+    request<{ qrToken: string }>(`/assets/${encodeURIComponent(id)}/qr/regenerate`, { method: 'POST', body: '{}' }),
+  toggleAssetQr: (id: string, qrDisabled: boolean) =>
+    request<{ qrDisabled: boolean }>(`/assets/${encodeURIComponent(id)}/qr/toggle`, {
+      method: 'PATCH',
+      body: JSON.stringify({ qrDisabled }),
+    }),
+  addAssetService: (
+    assetId: string,
+    body: {
+      serviceDate: string;
+      serviceType: AssetServiceDTO['serviceType'];
+      vendor?: string;
+      invoiceNumber?: string;
+      summary: string;
+      notes?: string;
+      laborCost: number;
+      spareParts: AssetSparePartDTO[];
+      attachmentDataBase64?: string;
+      attachmentOriginalName?: string;
+      attachmentMimeType?: string;
+    },
+  ) =>
+    request<{ service: AssetServiceDTO; additionalCost: number; currentBookValue: number }>(
+      `/assets/${encodeURIComponent(assetId)}/services`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  deleteAssetService: (assetId: string, serviceId: string) =>
+    request<{ ok: boolean; additionalCost: number; currentBookValue: number }>(
+      `/assets/${encodeURIComponent(assetId)}/services/${encodeURIComponent(serviceId)}`,
+      { method: 'DELETE' },
+    ),
+  uploadAssetDocument: (
+    assetId: string,
+    body: { docType: AssetDocumentType; title?: string; originalName: string; mimeType: string; dataBase64: string },
+  ) =>
+    request<{ document: AssetDocumentDTO }>(`/assets/${encodeURIComponent(assetId)}/documents`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  listAssetDocuments: (params?: { assetId?: string; docType?: string; projectId?: string; q?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.assetId) qs.set('assetId', params.assetId);
+    if (params?.docType) qs.set('docType', params.docType);
+    if (params?.projectId) qs.set('projectId', params.projectId);
+    if (params?.q) qs.set('q', params.q);
+    return request<{ items: AssetDocumentDTO[] }>(`/assets/documents${qs.toString() ? `?${qs.toString()}` : ''}`);
+  },
+  deleteAssetDocument: (docId: string) =>
+    request<void>(`/assets/documents/${encodeURIComponent(docId)}`, { method: 'DELETE' }),
+  listHandoverCustodies: (params?: { tab?: 'active' | 'history'; projectId?: string; locationId?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.tab) qs.set('tab', params.tab);
+    if (params?.projectId) qs.set('projectId', params.projectId);
+    if (params?.locationId) qs.set('locationId', params.locationId);
+    return request<{
+      items: AssetCustodyDTO[];
+      employeeForms: import('../types/api').EmployeeHandoverFormDTO[];
+      storeAssets: AssetDTO[];
+      handoverTemplate: AssetConfigDTO['handoverTemplate'];
+      canViewValue: boolean;
+    }>(`/assets/handover${qs.toString() ? `?${qs.toString()}` : ''}`);
+  },
+  deployAssetsHandover: (body: {
+    assetIds: string[];
+    primaryEmployeeId: string;
+    secondaryEmployeeId?: string;
+    secondaryContractorId?: string;
+    projectId: string;
+    locationId?: string;
+    deployDate?: string;
+    accessories?: string;
+    note?: string;
+    remarks?: string;
+    overrideIncomplete?: boolean;
+    overrideReason?: string;
+  }) => request<{ handoverNumber: string; custodies: AssetCustodyDTO[] }>('/assets/handover/deploy', { method: 'POST', body: JSON.stringify(body) }),
+  transferCustodyPerson: (
+    custodyId: string,
+    body: {
+      primaryEmployeeId: string;
+      secondaryEmployeeId?: string;
+      secondaryContractorId?: string;
+      deployDate?: string;
+      accessories?: string;
+      note?: string;
+      remarks?: string;
+      reason?: string;
+    },
+  ) =>
+    request<{ handoverNumber: string; custody: AssetCustodyDTO }>(
+      `/assets/handover/${encodeURIComponent(custodyId)}/transfer-person`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  transferCustodyProject: (
+    custodyId: string,
+    body: { projectId: string; locationId?: string; primaryEmployeeId?: string; deployDate?: string; note?: string; reason?: string },
+  ) =>
+    request<{ handoverNumber: string; custody: AssetCustodyDTO }>(
+      `/assets/handover/${encodeURIComponent(custodyId)}/transfer-project`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  returnCustodyAsset: (
+    custodyId: string,
+    body: { targetStatus?: string; returnCondition?: string; returnNote?: string },
+  ) =>
+    request<{ custody: AssetCustodyDTO }>(`/assets/handover/${encodeURIComponent(custodyId)}/return`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  uploadHandoverSignedCopy: (
+    custodyId: string,
+    body: { originalName: string; mimeType: string; dataBase64: string },
+  ) =>
+    request<{ document: AssetDocumentDTO; custody: AssetCustodyDTO }>(
+      `/assets/handover/${encodeURIComponent(custodyId)}/signed-copy`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  listAuditCycles: () => request<{ items: AssetAuditCycleDTO[] }>('/assets/audit/cycles'),
+  resetAuditCycle: (body: { name?: string; cadence: '1_month' | '3_months' | 'custom'; startDate?: string; endDate?: string }) =>
+    request<{ archivedCycle: AssetAuditCycleDTO; activeCycle: AssetAuditCycleDTO }>('/assets/audit/cycles/reset', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  listAuditEntries: (params?: { cycleId?: string; tab?: string; projectId?: string; locationId?: string; q?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.cycleId) qs.set('cycleId', params.cycleId);
+    if (params?.tab) qs.set('tab', params.tab);
+    if (params?.projectId) qs.set('projectId', params.projectId);
+    if (params?.locationId) qs.set('locationId', params.locationId);
+    if (params?.q) qs.set('q', params.q);
+    return request<{
+      cycle: AssetAuditCycleDTO;
+      cycles: AssetAuditCycleDTO[];
+      stats: { total: number; verified: number; notFound: number; pending: number; missingBills: number; progressPct: number };
+      items: AssetAuditEntryDTO[];
+    }>(`/assets/audit/entries${qs.toString() ? `?${qs.toString()}` : ''}`);
+  },
+  scanAuditCode: (code: string) =>
+    request<{ asset: Partial<AssetDTO> & { id: string; tag: string }; cycleId: string; entry?: AssetAuditEntryDTO }>(
+      `/assets/audit/scan/${encodeURIComponent(code)}`,
+    ),
+  markAuditEntry: (
+    assetId: string,
+    body: { status: 'verified' | 'not_found' | 'pending'; scanMethod?: 'usb_scanner' | 'camera_qr' | 'manual'; verifiedCondition?: string; note?: string },
+  ) =>
+    request<{ entry: AssetAuditEntryDTO }>(`/assets/audit/entries/${encodeURIComponent(assetId)}/mark`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  downloadAuditCsv: async (cycleId?: string) => {
+    const res = await fetch(`/api/v1/assets/audit/export${cycleId ? `?cycleId=${encodeURIComponent(cycleId)}` : ''}`, {
+      credentials: 'include',
+      headers: activeCompanyHeader ? { 'X-Company-ID': activeCompanyHeader } : undefined,
+    });
+    if (!res.ok) throw new Error(`Export failed (${res.status})`);
+    return res.text();
+  },
+  getValuationReport: (params?: { projectId?: string; locationId?: string; warrantyDays?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.projectId) qs.set('projectId', params.projectId);
+    if (params?.locationId) qs.set('locationId', params.locationId);
+    if (params?.warrantyDays) qs.set('warrantyDays', String(params.warrantyDays));
+    return request<AssetValuationReportDTO>(`/assets/reports/valuation${qs.toString() ? `?${qs.toString()}` : ''}`);
+  },
+  downloadValuationCsv: async (params: { tab: string; projectId?: string; locationId?: string; warrantyDays?: number }) => {
+    const qs = new URLSearchParams({ tab: params.tab });
+    if (params.projectId) qs.set('projectId', params.projectId);
+    if (params.locationId) qs.set('locationId', params.locationId);
+    if (params.warrantyDays) qs.set('warrantyDays', String(params.warrantyDays));
+    const res = await fetch(`/api/v1/assets/reports/valuation/export?${qs.toString()}`, {
+      credentials: 'include',
+      headers: activeCompanyHeader ? { 'X-Company-ID': activeCompanyHeader } : undefined,
+    });
+    if (!res.ok) throw new Error(`Export failed (${res.status})`);
+    return res.text();
+  },
+  listAssetSystemLog: (params?: { action?: string; assetId?: string; q?: string; page?: number; pageSize?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.action) qs.set('action', params.action);
+    if (params?.assetId) qs.set('assetId', params.assetId);
+    if (params?.q) qs.set('q', params.q);
+    if (params?.page) qs.set('page', String(params.page));
+    if (params?.pageSize) qs.set('pageSize', String(params.pageSize));
+    return request<{ items: AssetActivityDTO[]; total: number; page: number; pageSize: number }>(
+      `/assets/system-log${qs.toString() ? `?${qs.toString()}` : ''}`,
+    );
+  },
+  downloadSystemLogCsv: async () => {
+    const res = await fetch('/api/v1/assets/system-log/export', {
+      credentials: 'include',
+      headers: activeCompanyHeader ? { 'X-Company-ID': activeCompanyHeader } : undefined,
+    });
+    if (!res.ok) throw new Error(`Export failed (${res.status})`);
+    return res.text();
+  },
+  listAssetRequests: () => request<{ items: AssetRequestDTO[] }>('/assets/requests'),
+  createAssetRequest: (body: { categoryKey: string; description: string; justification?: string; projectId?: string }) =>
+    request<AssetRequestDTO>('/assets/requests', { method: 'POST', body: JSON.stringify(body) }),
+  reviewAssetRequest: (id: string, body: { status: AssetRequestDTO['status']; reviewNote?: string; assignedAssetId?: string; assignedAssetTag?: string }) =>
+    request<AssetRequestDTO>(`/assets/requests/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),
+
+  // Shared PDF fetch helper (Task C1)
+  fetchPdfBlob: async (path: string): Promise<Blob> => {
+    const url = path.startsWith('/api/') ? path : `/api/v1${path.startsWith('/') ? path : `/${path}`}`;
+    const res = await fetch(url, {
+      credentials: 'include',
+      headers: activeCompanyHeader ? { 'X-Company-ID': activeCompanyHeader } : undefined,
+    });
+    if (!res.ok) {
+      let msg = `Failed to load PDF (${res.status})`;
+      try {
+        const d = (await res.json()) as { error?: string };
+        if (d.error) msg = d.error;
+      } catch {
+        // ignore non-json error body
+      }
+      throw new Error(msg);
+    }
+    return res.blob();
+  },
+  employeeHandoverPdfPath: (params: {
+    employeeId?: string;
+    handoverNumber?: string;
+    orientation?: 'portrait' | 'landscape';
+    save?: boolean;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.employeeId) qs.set('employeeId', params.employeeId);
+    if (params.handoverNumber) qs.set('handoverNumber', params.handoverNumber);
+    if (params.orientation) qs.set('orientation', params.orientation);
+    if (params.save) qs.set('save', '1');
+    return `/assets/handover/pdf?${qs.toString()}`;
+  },
+  valuationReportPdfPath: (params: {
+    tab: string;
+    projectId?: string;
+    locationId?: string;
+    warrantyDays?: number;
+    orientation?: 'portrait' | 'landscape';
+  }) => {
+    const qs = new URLSearchParams({ tab: params.tab });
+    if (params.projectId) qs.set('projectId', params.projectId);
+    if (params.locationId) qs.set('locationId', params.locationId);
+    if (params.warrantyDays) qs.set('warrantyDays', String(params.warrantyDays));
+    if (params.orientation) qs.set('orientation', params.orientation);
+    return `/assets/reports/valuation/pdf?${qs.toString()}`;
+  },
+  auditReportPdfPath: (params?: { cycleId?: string; orientation?: 'portrait' | 'landscape' }) => {
+    const qs = new URLSearchParams();
+    if (params?.cycleId) qs.set('cycleId', params.cycleId);
+    if (params?.orientation) qs.set('orientation', params.orientation);
+    return `/assets/audit/pdf${qs.toString() ? `?${qs.toString()}` : ''}`;
+  },
+  assetSystemLogPdfPath: () => '/assets/system-log/pdf',
+
+  // My Space (Task C5)
+  myAttendanceHistory: (yearMonth?: string) =>
+    request<import('../types/api').MyAttendanceHistoryDTO>(
+      `/my/attendance-history${yearMonth ? `?yearMonth=${encodeURIComponent(yearMonth)}` : ''}`,
+    ),
+  myAttendanceHistoryPdfPath: (yearMonth?: string) =>
+    `/my/attendance-history/pdf${yearMonth ? `?yearMonth=${encodeURIComponent(yearMonth)}` : ''}`,
+  myDocuments: () => request<import('../types/api').MyDocumentsOverviewDTO>('/my/documents'),
+  uploadMyDocument: (body: {
+    docType: string;
+    originalName: string;
+    mimeType: string;
+    dataBase64: string;
+  }) =>
+    request<{ document: import('../types/api').MyDocumentEntryDTO }>('/my/documents', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  myProfile: () => request<import('../types/api').MyProfileDetailDTO>('/my/profile'),
+  updateMyProfile: (body: Record<string, unknown>) =>
+    request<import('../types/api').MyProfileDetailDTO>('/my/profile', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  submitMyProfile: (body: Record<string, unknown>) =>
+    request<import('../types/api').MyProfileDetailDTO>('/my/profile/submit', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  // Attendance Report (Task C7)
+  attendanceReport: (params: {
+    mode: 'project' | 'department';
+    yearMonth: string;
+    workSiteIds?: string[];
+    departments?: string[];
+    q?: string;
+    reportType?: 'attendance' | 'hourly';
+    hourFormat?: 'decimal' | 'hhmm' | 'overtime';
+    columns?: string[];
+  }) => {
+    const qs = new URLSearchParams({
+      mode: params.mode,
+      yearMonth: params.yearMonth,
+    });
+    if (params.workSiteIds?.length) qs.set('workSiteIds', params.workSiteIds.join(','));
+    if (params.departments?.length) qs.set('departments', params.departments.join(','));
+    if (params.q) qs.set('q', params.q);
+    if (params.reportType) qs.set('reportType', params.reportType);
+    if (params.hourFormat) qs.set('hourFormat', params.hourFormat);
+    if (params.columns?.length) qs.set('columns', params.columns.join(','));
+    return request<import('../types/api').AttendanceReportResponseDTO>(`/attendance/report?${qs.toString()}`);
+  },
+  attendanceReportPdfPath: (params: {
+    mode: 'project' | 'department';
+    yearMonth: string;
+    workSiteIds?: string[];
+    departments?: string[];
+    q?: string;
+    reportType?: 'attendance' | 'hourly';
+    hourFormat?: 'decimal' | 'hhmm' | 'overtime';
+    columns?: string[];
+  }) => {
+    const qs = new URLSearchParams({
+      mode: params.mode,
+      yearMonth: params.yearMonth,
+    });
+    if (params.workSiteIds?.length) qs.set('workSiteIds', params.workSiteIds.join(','));
+    if (params.departments?.length) qs.set('departments', params.departments.join(','));
+    if (params.q) qs.set('q', params.q);
+    if (params.reportType) qs.set('reportType', params.reportType);
+    if (params.hourFormat) qs.set('hourFormat', params.hourFormat);
+    if (params.columns?.length) qs.set('columns', params.columns.join(','));
+    return `/attendance/report/pdf?${qs.toString()}`;
+  },
+  downloadAttendanceReportExcel: async (params: {
+    mode: 'project' | 'department';
+    yearMonth: string;
+    workSiteIds?: string[];
+    departments?: string[];
+    q?: string;
+    reportType?: 'attendance' | 'hourly';
+    hourFormat?: 'decimal' | 'hhmm' | 'overtime';
+    columns?: string[];
+  }): Promise<Blob> => {
+    const qs = new URLSearchParams({
+      mode: params.mode,
+      yearMonth: params.yearMonth,
+    });
+    if (params.workSiteIds?.length) qs.set('workSiteIds', params.workSiteIds.join(','));
+    if (params.departments?.length) qs.set('departments', params.departments.join(','));
+    if (params.q) qs.set('q', params.q);
+    if (params.reportType) qs.set('reportType', params.reportType);
+    if (params.hourFormat) qs.set('hourFormat', params.hourFormat);
+    if (params.columns?.length) qs.set('columns', params.columns.join(','));
+    const res = await fetch(`/api/v1/attendance/report/excel?${qs.toString()}`, {
+      credentials: 'include',
+      headers: activeCompanyHeader ? { 'X-Company-ID': activeCompanyHeader } : undefined,
+    });
+    if (!res.ok) throw new Error(`Excel export failed (${res.status})`);
+    return res.blob();
+  },
+
+  // Onboarding Dashboard (Task C8)
+  onboardingDashboard: (workSiteId?: string) =>
+    request<import('../types/api').OnboardingDashboardDTO>(
+      `/onboarding/dashboard${workSiteId ? `?workSiteId=${encodeURIComponent(workSiteId)}` : ''}`,
     ),
 };

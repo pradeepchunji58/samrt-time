@@ -164,7 +164,7 @@ export class SchedulingStore {
     if (!hasShift) {
       const nowIso = new Date().toISOString();
       this.shifts.set(uuidv7(), {
-        id: `shift-day-${companyId.slice(0, 8)}`,
+        id: `shift-day-${companyId}`,
         companyId,
         name: 'Standard Day Shift (08:30–17:00)',
         type: 'fixed',
@@ -192,7 +192,7 @@ export class SchedulingStore {
         this.shifts.set(first[1].id, first[1]);
       }
 
-      const nightId = `shift-night-${companyId.slice(0, 8)}`;
+      const nightId = `shift-night-${companyId}`;
       this.shifts.set(nightId, {
         id: nightId,
         companyId,
@@ -216,7 +216,7 @@ export class SchedulingStore {
         createdAtUtc: nowIso,
       });
 
-      const remoteRotId = `shift-remote-${companyId.slice(0, 8)}`;
+      const remoteRotId = `shift-remote-${companyId}`;
       this.shifts.set(remoteRotId, {
         id: remoteRotId,
         companyId,

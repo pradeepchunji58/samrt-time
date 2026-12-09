@@ -9,6 +9,8 @@ import {
   encodeAuditCursor,
   normalizeCompanyCode,
   redactAuditSnapshot,
+  type AttendanceAppealRecord,
+  type AttendanceAppealStatus,
   type AttendanceRecord,
   type AuditEntry,
   type AuditPage,
@@ -24,6 +26,7 @@ import {
   type EmployeeRecord,
   type ExportedCollectionMap,
   type HelloGreeting,
+  type PunchChannel,
   type RefreshTokenRecord,
   type Role,
   type SchemaMigrationRecord,
@@ -33,6 +36,7 @@ import {
   type StoredDocumentRecord,
   type SystemSchemaState,
   type SystemUpdateHistoryRecord,
+  type TableColumnPreference,
   type ThemePreference,
   type User,
   type VaultProvider,
@@ -518,6 +522,30 @@ export class MysqlStore implements DataStore {
         payload_json JSON NOT NULL,
         KEY idx_areq_comp_emp (company_id, requester_employee_id)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS table_column_preferences (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        company_id VARCHAR(64) NOT NULL,
+        user_id VARCHAR(64) NOT NULL,
+        table_key VARCHAR(128) NOT NULL,
+        visible_columns_json JSON NOT NULL,
+        column_order_json JSON NOT NULL,
+        updated_at_utc DATETIME(3) NOT NULL,
+        UNIQUE KEY uniq_tcp_comp_usr_tbl (company_id, user_id, table_key)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS attendance_appeals (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        company_id VARCHAR(64) NOT NULL,
+        employee_id VARCHAR(64) NOT NULL,
+        work_date_local VARCHAR(16) NOT NULL,
+        status VARCHAR(32) NOT NULL,
+        payload_json JSON NOT NULL,
+        created_at_utc DATETIME(3) NOT NULL,
+        updated_at_utc DATETIME(3) NOT NULL,
+        KEY idx_aapp_comp_emp_date (company_id, employee_id, work_date_local),
+        KEY idx_aapp_comp_status (company_id, status)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
     ];
 
     for (const sql of statements) {
@@ -533,12 +561,19 @@ export class MysqlStore implements DataStore {
       'ALTER TABLE employees ADD COLUMN photo_file_id VARCHAR(64) NULL',
       'ALTER TABLE employees ADD COLUMN employee_type VARCHAR(24) NULL',
       'ALTER TABLE employees ADD COLUMN contractor_id VARCHAR(64) NULL',
+      'ALTER TABLE employees ADD COLUMN assigned_project_ids_json JSON NULL',
+      'ALTER TABLE employees ADD COLUMN profile_json JSON NULL',
       'ALTER TABLE worksites ADD COLUMN code VARCHAR(64) NULL',
       'ALTER TABLE worksites ADD COLUMN name_ar VARCHAR(191) NULL',
       'ALTER TABLE worksites ADD COLUMN address VARCHAR(512) NULL',
       'ALTER TABLE worksites ADD COLUMN department VARCHAR(128) NULL',
       'ALTER TABLE worksites ADD COLUMN default_shift_id VARCHAR(64) NULL',
       'ALTER TABLE worksites ADD COLUMN weekend_days_override_json JSON NULL',
+      'ALTER TABLE worksites ADD COLUMN web_punch_policy VARCHAR(32) NULL',
+      'ALTER TABLE worksites ADD COLUMN allowed_network_cidrs_json JSON NULL',
+      'ALTER TABLE worksites ADD COLUMN allowed_punch_sources_json JSON NULL',
+      'ALTER TABLE worksites ADD COLUMN qr_secret VARCHAR(128) NULL',
+      'ALTER TABLE worksites ADD COLUMN qr_updated_at_utc DATETIME(3) NULL',
       'ALTER TABLE worksites ADD COLUMN manager_id VARCHAR(64) NULL',
       'ALTER TABLE worksites ADD COLUMN manager_name VARCHAR(191) NULL',
       'ALTER TABLE worksites ADD COLUMN contact_phone VARCHAR(64) NULL',
@@ -547,6 +582,7 @@ export class MysqlStore implements DataStore {
       'ALTER TABLE attendance_records ADD COLUMN checked_zone_id VARCHAR(64) NULL',
       'ALTER TABLE attendance_records ADD COLUMN checked_zone_name VARCHAR(191) NULL',
       'ALTER TABLE attendance_records ADD COLUMN checked_zone_snapshot_json JSON NULL',
+      'ALTER TABLE attendance_records ADD COLUMN meta_json JSON NULL',
     ];
     for (const alter of alterStatements) {
       await this.pool.query(alter).catch(() => undefined);
@@ -749,6 +785,13 @@ export class MysqlStore implements DataStore {
       photoSettings: company.photoSettings,
       attendanceWorkflow: company.attendanceWorkflow,
       featureFlags: company.featureFlags,
+      hideSoonBadges: Boolean(company.hideSoonBadges),
+      allowFutureBulkAttendance: company.allowFutureBulkAttendance,
+      earlyCheckoutReasonMode: company.earlyCheckoutReasonMode,
+      appealMaxDaysBack: company.appealMaxDaysBack,
+      appealTwoStageApproval: company.appealTwoStageApproval,
+      allowedPunchSources: company.allowedPunchSources,
+      menuVersion: company.menuVersion,
     };
     await this.pool.query(
       `INSERT INTO companies (
@@ -796,6 +839,13 @@ export class MysqlStore implements DataStore {
       photoSettings: company.photoSettings,
       attendanceWorkflow: company.attendanceWorkflow,
       featureFlags: company.featureFlags,
+      hideSoonBadges: Boolean(company.hideSoonBadges),
+      allowFutureBulkAttendance: company.allowFutureBulkAttendance,
+      earlyCheckoutReasonMode: company.earlyCheckoutReasonMode,
+      appealMaxDaysBack: company.appealMaxDaysBack,
+      appealTwoStageApproval: company.appealTwoStageApproval,
+      allowedPunchSources: company.allowedPunchSources,
+      menuVersion: company.menuVersion,
     };
     await this.pool.query(
       `UPDATE companies SET
@@ -848,8 +898,9 @@ export class MysqlStore implements DataStore {
       `INSERT INTO worksites (
         id, company_id, code, name, name_ar, address, department, site_type, timezone, latitude, longitude,
         radius_meters, verification_mode, default_shift_id, shift_start_local, shift_end_local,
-        weekend_days_override_json, manager_id, manager_name, contact_phone, notes, active, created_at_utc, updated_at_utc
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        weekend_days_override_json, web_punch_policy, allowed_network_cidrs_json, allowed_punch_sources_json,
+        qr_secret, qr_updated_at_utc, manager_id, manager_name, contact_phone, notes, active, created_at_utc, updated_at_utc
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         site.id,
         cid,
@@ -868,6 +919,11 @@ export class MysqlStore implements DataStore {
         site.shiftStartLocal,
         site.shiftEndLocal,
         site.weekendDaysOverride?.length ? JSON.stringify(site.weekendDaysOverride) : null,
+        site.webPunchPolicy ?? null,
+        site.allowedNetworkCidrs?.length ? JSON.stringify(site.allowedNetworkCidrs) : null,
+        site.allowedPunchSources?.length ? JSON.stringify(site.allowedPunchSources) : null,
+        site.qrSecret ?? null,
+        site.qrUpdatedAtUtc ? toMysqlUtc(site.qrUpdatedAtUtc) : null,
         site.managerId ?? null,
         site.managerName ?? null,
         site.contactPhone ?? null,
@@ -886,6 +942,8 @@ export class MysqlStore implements DataStore {
         code = ?, name = ?, name_ar = ?, address = ?, department = ?, site_type = ?, timezone = ?,
         latitude = ?, longitude = ?, radius_meters = ?, verification_mode = ?, default_shift_id = ?,
         shift_start_local = ?, shift_end_local = ?, weekend_days_override_json = ?,
+        web_punch_policy = ?, allowed_network_cidrs_json = ?, allowed_punch_sources_json = ?,
+        qr_secret = ?, qr_updated_at_utc = ?,
         manager_id = ?, manager_name = ?, contact_phone = ?, notes = ?, active = ?, updated_at_utc = ?
        WHERE id = ? AND company_id = ?`,
       [
@@ -904,6 +962,11 @@ export class MysqlStore implements DataStore {
         site.shiftStartLocal,
         site.shiftEndLocal,
         site.weekendDaysOverride?.length ? JSON.stringify(site.weekendDaysOverride) : null,
+        site.webPunchPolicy ?? null,
+        site.allowedNetworkCidrs?.length ? JSON.stringify(site.allowedNetworkCidrs) : null,
+        site.allowedPunchSources?.length ? JSON.stringify(site.allowedPunchSources) : null,
+        site.qrSecret ?? null,
+        site.qrUpdatedAtUtc ? toMysqlUtc(site.qrUpdatedAtUtc) : null,
         site.managerId ?? null,
         site.managerName ?? null,
         site.contactPhone ?? null,
@@ -993,20 +1056,21 @@ export class MysqlStore implements DataStore {
         toMysqlUtc(emp.createdAtUtc),
       ],
     );
-    if (emp.fullNameAr || emp.jobTitle || emp.photoFileId || emp.employeeType || emp.contractorId) {
-      await this.pool.query(
-        'UPDATE employees SET full_name_ar = ?, job_title = ?, photo_file_id = ?, employee_type = ?, contractor_id = ? WHERE id = ? AND company_id = ?',
-        [
-          emp.fullNameAr ?? null,
-          emp.jobTitle ?? null,
-          emp.photoFileId ?? null,
-          emp.employeeType ?? null,
-          emp.contractorId ?? null,
-          emp.id,
-          cid,
-        ],
-      );
-    }
+    const empProfile = extractEmployeeProfileMeta(emp);
+    await this.pool.query(
+      'UPDATE employees SET full_name_ar = ?, job_title = ?, photo_file_id = ?, employee_type = ?, contractor_id = ?, assigned_project_ids_json = ?, profile_json = ? WHERE id = ? AND company_id = ?',
+      [
+        emp.fullNameAr ?? null,
+        emp.jobTitle ?? null,
+        emp.photoFileId ?? null,
+        emp.employeeType ?? null,
+        emp.contractorId ?? null,
+        emp.assignedProjectIds?.length ? JSON.stringify(emp.assignedProjectIds) : null,
+        Object.keys(empProfile).length > 0 ? JSON.stringify(empProfile) : null,
+        emp.id,
+        cid,
+      ],
+    );
   }
 
   async updateEmployeeProfile(
@@ -1016,6 +1080,14 @@ export class MysqlStore implements DataStore {
   ): Promise<EmployeeRecord | null> {
     const cid = assertCompanyId(companyId);
     const id = assertString(employeeId, 'employeeId');
+    const [curRows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT * FROM employees WHERE id = ? AND company_id = ? LIMIT 1',
+      [id, cid],
+    );
+    const existingRow = curRows[0];
+    if (!existingRow) return null;
+    const existingEmp = toEmployee(existingRow);
+
     const fields: string[] = [];
     const args: unknown[] = [];
     if (patch.fullName !== undefined) {
@@ -1046,6 +1118,14 @@ export class MysqlStore implements DataStore {
       fields.push('role = ?');
       args.push(patch.role);
     }
+    if (patch.employeeCode !== undefined) {
+      fields.push('employee_code = ?');
+      args.push(patch.employeeCode ? patch.employeeCode.trim().toUpperCase() : null);
+    }
+    if (patch.active !== undefined) {
+      fields.push('active = ?');
+      args.push(patch.active ? 1 : 0);
+    }
     if (patch.employeeType !== undefined) {
       fields.push('employee_type = ?');
       args.push(patch.employeeType);
@@ -1054,6 +1134,20 @@ export class MysqlStore implements DataStore {
       fields.push('contractor_id = ?');
       args.push(patch.contractorId);
     }
+    if (patch.assignedProjectIds !== undefined) {
+      fields.push('assigned_project_ids_json = ?');
+      args.push(Array.isArray(patch.assignedProjectIds) ? JSON.stringify(patch.assignedProjectIds) : null);
+    }
+    const mergedContractorId =
+      patch.contractorId !== undefined ? (patch.contractorId ?? undefined) : existingEmp.contractorId;
+    const mergedProfile = extractEmployeeProfileMeta({
+      ...existingEmp,
+      ...patch,
+      contractorId: mergedContractorId,
+    });
+    fields.push('profile_json = ?');
+    args.push(Object.keys(mergedProfile).length > 0 ? JSON.stringify(mergedProfile) : null);
+
     if (fields.length > 0) {
       args.push(id, cid);
       await this.pool.query(
@@ -1067,7 +1161,7 @@ export class MysqlStore implements DataStore {
     );
     const row = rows[0];
     if (!row) return null;
-    if (row.user_id && (patch.fullName || patch.role)) {
+    if (row.user_id && (patch.fullName || patch.role || patch.employeeCode !== undefined)) {
       const uFields: string[] = [];
       const uArgs: unknown[] = [];
       if (patch.fullName) {
@@ -1078,8 +1172,14 @@ export class MysqlStore implements DataStore {
         uFields.push('role = ?');
         uArgs.push(patch.role);
       }
-      uArgs.push(String(row.user_id));
-      await this.pool.query(`UPDATE users SET ${uFields.join(', ')} WHERE id = ?`, uArgs);
+      if (patch.employeeCode !== undefined) {
+        uFields.push('employee_code = ?');
+        uArgs.push(patch.employeeCode ? patch.employeeCode.trim().toUpperCase() : null);
+      }
+      if (uFields.length > 0) {
+        uArgs.push(String(row.user_id));
+        await this.pool.query(`UPDATE users SET ${uFields.join(', ')} WHERE id = ?`, uArgs);
+      }
     }
     return toEmployee(row);
   }
@@ -1120,13 +1220,14 @@ export class MysqlStore implements DataStore {
 
   async createAttendance(rec: AttendanceRecord): Promise<void> {
     const cid = assertCompanyId(rec.companyId);
+    const meta = extractAttendanceMeta(rec);
     await this.pool.query(
       `INSERT INTO attendance_records (
         id, company_id, employee_id, employee_name, work_site_id, work_site_name, site_timezone,
         check_in_utc, check_out_utc, mode, status, approval_status, distance_meters,
         checked_zone_id, checked_zone_name, checked_zone_snapshot_json,
-        remote_note, worked_minutes, reviewed_by, reviewed_at_utc
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        remote_note, worked_minutes, reviewed_by, reviewed_at_utc, meta_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         rec.id,
         cid,
@@ -1148,18 +1249,21 @@ export class MysqlStore implements DataStore {
         rec.workedMinutes,
         rec.reviewedBy ?? null,
         rec.reviewedAtUtc ? toMysqlUtc(rec.reviewedAtUtc) : null,
+        Object.keys(meta).length > 0 ? JSON.stringify(meta) : null,
       ],
     );
   }
 
   async updateAttendance(rec: AttendanceRecord): Promise<void> {
     const cid = assertCompanyId(rec.companyId);
+    const meta = extractAttendanceMeta(rec);
     await this.pool.query(
       `UPDATE attendance_records SET
-        check_out_utc = ?, status = ?, approval_status = ?, distance_meters = ?,
-        remote_note = ?, worked_minutes = ?, reviewed_by = ?, reviewed_at_utc = ?
+        check_in_utc = ?, check_out_utc = ?, status = ?, approval_status = ?, distance_meters = ?,
+        remote_note = ?, worked_minutes = ?, reviewed_by = ?, reviewed_at_utc = ?, meta_json = ?
        WHERE id = ? AND company_id = ?`,
       [
+        toMysqlUtc(rec.checkInUtc),
         rec.checkOutUtc ? toMysqlUtc(rec.checkOutUtc) : null,
         rec.status,
         rec.approvalStatus,
@@ -1168,6 +1272,7 @@ export class MysqlStore implements DataStore {
         rec.workedMinutes,
         rec.reviewedBy ?? null,
         rec.reviewedAtUtc ? toMysqlUtc(rec.reviewedAtUtc) : null,
+        Object.keys(meta).length > 0 ? JSON.stringify(meta) : null,
         rec.id,
         cid,
       ],
@@ -1465,6 +1570,8 @@ export class MysqlStore implements DataStore {
       ['asset_audit_entries', 'asset_audit_entries'],
       ['asset_activities', 'asset_activities'],
       ['asset_requests', 'asset_requests'],
+      ['table_column_preferences', 'table_column_preferences'],
+      ['attendance_appeals', 'attendance_appeals'],
     ];
     const out: Record<string, number> = {};
     for (const [key, tbl] of tables) {
@@ -1508,6 +1615,10 @@ export class MysqlStore implements DataStore {
       companyIdFilter ? 'SELECT * FROM stored_documents WHERE company_id = ?' : 'SELECT * FROM stored_documents',
       companyIdFilter ? [companyIdFilter] : [],
     );
+    const [tcpRows] = await this.pool.query<RowDataPacket[]>(
+      companyIdFilter ? 'SELECT * FROM table_column_preferences WHERE company_id = ?' : 'SELECT * FROM table_column_preferences',
+      companyIdFilter ? [companyIdFilter] : [],
+    );
     const readAssetTbl = async (tbl: string): Promise<Record<string, unknown>[]> => {
       const [rows] = await this.pool.query<RowDataPacket[]>(
         companyIdFilter ? `SELECT payload_json FROM ${tbl} WHERE company_id = ?` : `SELECT payload_json FROM ${tbl}`,
@@ -1548,12 +1659,24 @@ export class MysqlStore implements DataStore {
       asset_audit_entries: await readAssetTbl('asset_audit_entries'),
       asset_activities: await readAssetTbl('asset_activities'),
       asset_requests: await readAssetTbl('asset_requests'),
+      table_column_preferences: tcpRows.map((r) => ({
+        id: String(r.id),
+        companyId: String(r.company_id),
+        userId: String(r.user_id),
+        tableKey: String(r.table_key),
+        visibleColumns: parseJsonField<string[]>(r.visible_columns_json, []),
+        columnOrder: parseJsonField<string[]>(r.column_order_json, []),
+        updatedAtUtc: toIsoUtc(r.updated_at_utc),
+      })),
+      attendance_appeals: await readAssetTbl('attendance_appeals'),
     };
   }
 
   async clearCollections(opts?: { companyIdFilter?: string }): Promise<void> {
     const cid = opts?.companyIdFilter;
     const pairs: Array<[string, string]> = [
+      ['attendance_appeals', 'company_id'],
+      ['table_column_preferences', 'company_id'],
       ['asset_requests', 'company_id'],
       ['asset_activities', 'company_id'],
       ['asset_audit_entries', 'company_id'],
@@ -1911,6 +2034,12 @@ export class MysqlStore implements DataStore {
       } else if (collectionName === 'asset_requests') {
         await this.upsertAssetRequest(r as unknown as AssetRequestRecord);
         count++;
+      } else if (collectionName === 'table_column_preferences') {
+        await this.saveTableColumnPreference(r as unknown as TableColumnPreference);
+        count++;
+      } else if (collectionName === 'attendance_appeals') {
+        await this.upsertAttendanceAppeal(r as unknown as AttendanceAppealRecord);
+        count++;
       }
     }
     return count;
@@ -1948,7 +2077,7 @@ export class MysqlStore implements DataStore {
     await this.pool.query(
       `INSERT INTO asset_categories (id, company_id, code, payload_json) VALUES (?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE code = VALUES(code), payload_json = VALUES(payload_json)`,
-      [cat.id, cid, cat.code, JSON.stringify(cat)],
+      [cat.id, cid, cat.key, JSON.stringify(cat)],
     );
   }
 
@@ -2079,7 +2208,7 @@ export class MysqlStore implements DataStore {
     await this.pool.query(
       `INSERT INTO asset_custodies (id, company_id, asset_id, active, payload_json) VALUES (?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE active = VALUES(active), payload_json = VALUES(payload_json)`,
-      [custody.id, cid, custody.assetId, custody.active ? 1 : 0, JSON.stringify(custody)],
+      [custody.id, cid, custody.assetId, custody.status === 'active' ? 1 : 0, JSON.stringify(custody)],
     );
   }
 
@@ -2233,7 +2362,113 @@ export class MysqlStore implements DataStore {
     await this.pool.query(
       `INSERT INTO asset_requests (id, company_id, requester_employee_id, created_at_utc, payload_json) VALUES (?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE payload_json = VALUES(payload_json)`,
-      [req.id, cid, req.requesterEmployeeId, toMysqlUtc(req.createdAtUtc), JSON.stringify(req)],
+      [req.id, cid, req.requesterUserId, toMysqlUtc(req.createdAtUtc), JSON.stringify(req)],
+    );
+  }
+
+  async getTableColumnPreference(
+    companyId: string,
+    userId: string,
+    tableKey: string,
+  ): Promise<TableColumnPreference | null> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT * FROM table_column_preferences WHERE company_id = ? AND user_id = ? AND table_key = ? LIMIT 1',
+      [cid, assertString(userId, 'userId'), assertString(tableKey, 'tableKey')],
+    );
+    const r = rows[0];
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      companyId: String(r.company_id),
+      userId: String(r.user_id),
+      tableKey: String(r.table_key),
+      visibleColumns: parseJsonField<string[]>(r.visible_columns_json, []),
+      columnOrder: parseJsonField<string[]>(r.column_order_json, []),
+      updatedAtUtc: toIsoUtc(r.updated_at_utc),
+    };
+  }
+
+  async saveTableColumnPreference(pref: TableColumnPreference): Promise<void> {
+    const cid = assertCompanyId(pref.companyId);
+    await this.pool.query(
+      `INSERT INTO table_column_preferences (id, company_id, user_id, table_key, visible_columns_json, column_order_json, updated_at_utc)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         visible_columns_json = VALUES(visible_columns_json),
+         column_order_json = VALUES(column_order_json),
+         updated_at_utc = VALUES(updated_at_utc)`,
+      [
+        pref.id,
+        cid,
+        pref.userId,
+        pref.tableKey,
+        JSON.stringify(pref.visibleColumns || []),
+        JSON.stringify(pref.columnOrder || []),
+        toMysqlUtc(pref.updatedAtUtc || new Date()),
+      ],
+    );
+  }
+
+  async deleteTableColumnPreference(companyId: string, userId: string, tableKey: string): Promise<boolean> {
+    const cid = assertCompanyId(companyId);
+    const [res] = await this.pool.query<mysql.ResultSetHeader>(
+      'DELETE FROM table_column_preferences WHERE company_id = ? AND user_id = ? AND table_key = ?',
+      [cid, assertString(userId, 'userId'), assertString(tableKey, 'tableKey')],
+    );
+    return (res.affectedRows ?? 0) > 0;
+  }
+
+  async listAttendanceAppeals(
+    companyId: string,
+    filter?: { employeeId?: string; status?: AttendanceAppealStatus },
+  ): Promise<AttendanceAppealRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const conds = ['company_id = ?'];
+    const args: unknown[] = [cid];
+    if (filter?.employeeId) {
+      conds.push('employee_id = ?');
+      args.push(filter.employeeId);
+    }
+    if (filter?.status) {
+      conds.push('status = ?');
+      args.push(filter.status);
+    }
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      `SELECT payload_json FROM attendance_appeals WHERE ${conds.join(' AND ')} ORDER BY created_at_utc DESC`,
+      args,
+    );
+    return rows.map((r) => parseJsonField<AttendanceAppealRecord>(r.payload_json, {} as AttendanceAppealRecord));
+  }
+
+  async getAttendanceAppealById(companyId: string, appealId: string): Promise<AttendanceAppealRecord | null> {
+    const cid = assertCompanyId(companyId);
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      'SELECT payload_json FROM attendance_appeals WHERE company_id = ? AND id = ? LIMIT 1',
+      [cid, assertString(appealId, 'appealId')],
+    );
+    return rows[0] ? parseJsonField<AttendanceAppealRecord>(rows[0].payload_json, {} as AttendanceAppealRecord) : null;
+  }
+
+  async upsertAttendanceAppeal(appeal: AttendanceAppealRecord): Promise<void> {
+    const cid = assertCompanyId(appeal.companyId);
+    await this.pool.query(
+      `INSERT INTO attendance_appeals (id, company_id, employee_id, work_date_local, status, payload_json, created_at_utc, updated_at_utc)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         status = VALUES(status),
+         payload_json = VALUES(payload_json),
+         updated_at_utc = VALUES(updated_at_utc)`,
+      [
+        appeal.id,
+        cid,
+        appeal.employeeId,
+        appeal.workDateLocal,
+        appeal.status,
+        JSON.stringify(appeal),
+        toMysqlUtc(appeal.createdAtUtc),
+        toMysqlUtc(appeal.updatedAtUtc || appeal.createdAtUtc),
+      ],
     );
   }
 }
@@ -2347,6 +2582,24 @@ function toCompany(r: RowDataPacket): Company {
         ? (rawProfile.featureFlags as Record<string, boolean>)
         : undefined,
     ),
+    hideSoonBadges: Boolean(rawProfile.hideSoonBadges),
+    ...(rawProfile.allowFutureBulkAttendance !== undefined
+      ? { allowFutureBulkAttendance: Boolean(rawProfile.allowFutureBulkAttendance) }
+      : {}),
+    earlyCheckoutReasonMode:
+      rawProfile.earlyCheckoutReasonMode === 'always' || rawProfile.earlyCheckoutReasonMode === 'early_only'
+        ? rawProfile.earlyCheckoutReasonMode
+        : 'never',
+    appealMaxDaysBack:
+      typeof rawProfile.appealMaxDaysBack === 'number' && Number.isFinite(rawProfile.appealMaxDaysBack) && rawProfile.appealMaxDaysBack >= 1
+        ? Math.min(90, Math.round(rawProfile.appealMaxDaysBack))
+        : 7,
+    appealTwoStageApproval: Boolean(rawProfile.appealTwoStageApproval),
+    allowedPunchSources:
+      Array.isArray(rawProfile.allowedPunchSources) && rawProfile.allowedPunchSources.length > 0
+        ? (rawProfile.allowedPunchSources as PunchChannel[])
+        : ['web', 'mobile', 'qr'],
+    ...(typeof rawProfile.menuVersion === 'string' && rawProfile.menuVersion ? { menuVersion: rawProfile.menuVersion } : {}),
     createdAtUtc: toIsoUtc(r.created_at_utc),
     updatedAtUtc: toIsoUtc(r.updated_at_utc),
   };
@@ -2354,6 +2607,8 @@ function toCompany(r: RowDataPacket): Company {
 
 function toWorkSite(r: RowDataPacket): WorkSite {
   const weekendOverride = parseJsonField<string[] | undefined>(r.weekend_days_override_json, undefined);
+  const allowedNetworkCidrs = parseJsonField<string[] | undefined>(r.allowed_network_cidrs_json, undefined);
+  const allowedPunchSources = parseJsonField<PunchChannel[] | undefined>(r.allowed_punch_sources_json, undefined);
   return {
     id: String(r.id),
     companyId: String(r.company_id),
@@ -2370,6 +2625,11 @@ function toWorkSite(r: RowDataPacket): WorkSite {
     verificationMode: (['geofence', 'remote_reason', 'supervisor_approval'].includes(String(r.verification_mode))
       ? String(r.verification_mode)
       : 'geofence') as WorkSite['verificationMode'],
+    ...(r.web_punch_policy ? { webPunchPolicy: String(r.web_punch_policy) as WorkSite['webPunchPolicy'] } : {}),
+    ...(Array.isArray(allowedNetworkCidrs) ? { allowedNetworkCidrs } : {}),
+    ...(Array.isArray(allowedPunchSources) ? { allowedPunchSources } : {}),
+    ...(r.qr_secret ? { qrSecret: String(r.qr_secret) } : {}),
+    ...(r.qr_updated_at_utc ? { qrUpdatedAtUtc: toIsoUtc(r.qr_updated_at_utc) } : {}),
     ...(r.default_shift_id ? { defaultShiftId: String(r.default_shift_id) } : {}),
     shiftStartLocal: String(r.shift_start_local),
     shiftEndLocal: String(r.shift_end_local),
@@ -2384,7 +2644,46 @@ function toWorkSite(r: RowDataPacket): WorkSite {
   };
 }
 
+function extractEmployeeProfileMeta(emp: Partial<EmployeeRecord>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const keys = [
+    'designation',
+    'dob',
+    'nationality',
+    'gender',
+    'address',
+    'secondaryPhone',
+    'emergencyContactName',
+    'emergencyContactPhone',
+    'emergencyContactRelation',
+    'profileSubmissionStatus',
+    'profileReviewComment',
+    'profileUpdatedAtUtc',
+    'originalPhotoFileId',
+    'processedPhotoFileId',
+    'pendingPhotoFileId',
+    'photoStatus',
+    'photoReviewComment',
+    'photoConsentAcceptedAtUtc',
+    'photoUpdatedAtUtc',
+    'photoChinCropRatio',
+    'photoProcessorName',
+    'managerId',
+    'joiningDate',
+    'shiftId',
+    'geofenceZoneId',
+  ] as const;
+  for (const k of keys) {
+    if (emp[k] !== undefined && emp[k] !== null && emp[k] !== '') {
+      out[k] = emp[k];
+    }
+  }
+  return out;
+}
+
 function toEmployee(r: RowDataPacket): EmployeeRecord {
+  const assignedProjectIds = parseJsonField<string[] | undefined>(r.assigned_project_ids_json, undefined);
+  const rawProfile = parseJsonField<Record<string, unknown>>(r.profile_json, {});
   return {
     id: String(r.id),
     companyId: String(r.company_id),
@@ -2394,12 +2693,42 @@ function toEmployee(r: RowDataPacket): EmployeeRecord {
     ...(r.full_name_ar ? { fullNameAr: String(r.full_name_ar) } : {}),
     email: String(r.email),
     role: String(r.role) as Role,
+    ...(Array.isArray(assignedProjectIds) ? { assignedProjectIds } : {}),
     department: String(r.department),
     ...(r.job_title ? { jobTitle: String(r.job_title) } : {}),
+    ...(typeof rawProfile.designation === 'string' ? { designation: rawProfile.designation } : {}),
+    ...(typeof rawProfile.dob === 'string' ? { dob: rawProfile.dob } : {}),
+    ...(typeof rawProfile.nationality === 'string' ? { nationality: rawProfile.nationality } : {}),
+    ...(typeof rawProfile.gender === 'string' ? { gender: rawProfile.gender } : {}),
+    ...(typeof rawProfile.address === 'string' ? { address: rawProfile.address } : {}),
+    ...(typeof rawProfile.secondaryPhone === 'string' ? { secondaryPhone: rawProfile.secondaryPhone } : {}),
+    ...(typeof rawProfile.emergencyContactName === 'string' ? { emergencyContactName: rawProfile.emergencyContactName } : {}),
+    ...(typeof rawProfile.emergencyContactPhone === 'string' ? { emergencyContactPhone: rawProfile.emergencyContactPhone } : {}),
+    ...(typeof rawProfile.emergencyContactRelation === 'string' ? { emergencyContactRelation: rawProfile.emergencyContactRelation } : {}),
+    ...(typeof rawProfile.profileSubmissionStatus === 'string'
+      ? { profileSubmissionStatus: rawProfile.profileSubmissionStatus as EmployeeRecord['profileSubmissionStatus'] }
+      : {}),
+    ...(typeof rawProfile.profileReviewComment === 'string' ? { profileReviewComment: rawProfile.profileReviewComment } : {}),
+    ...(typeof rawProfile.profileUpdatedAtUtc === 'string' ? { profileUpdatedAtUtc: rawProfile.profileUpdatedAtUtc } : {}),
     ...(r.photo_file_id ? { photoFileId: String(r.photo_file_id) } : {}),
+    ...(typeof rawProfile.originalPhotoFileId === 'string' ? { originalPhotoFileId: rawProfile.originalPhotoFileId } : {}),
+    ...(typeof rawProfile.processedPhotoFileId === 'string' ? { processedPhotoFileId: rawProfile.processedPhotoFileId } : {}),
+    ...(typeof rawProfile.pendingPhotoFileId === 'string' ? { pendingPhotoFileId: rawProfile.pendingPhotoFileId } : {}),
+    ...(typeof rawProfile.photoStatus === 'string' ? { photoStatus: rawProfile.photoStatus as EmployeeRecord['photoStatus'] } : {}),
+    ...(typeof rawProfile.photoReviewComment === 'string' ? { photoReviewComment: rawProfile.photoReviewComment } : {}),
+    ...(typeof rawProfile.photoConsentAcceptedAtUtc === 'string'
+      ? { photoConsentAcceptedAtUtc: rawProfile.photoConsentAcceptedAtUtc }
+      : {}),
+    ...(typeof rawProfile.photoUpdatedAtUtc === 'string' ? { photoUpdatedAtUtc: rawProfile.photoUpdatedAtUtc } : {}),
+    ...(typeof rawProfile.photoChinCropRatio === 'number' ? { photoChinCropRatio: rawProfile.photoChinCropRatio } : {}),
+    ...(typeof rawProfile.photoProcessorName === 'string' ? { photoProcessorName: rawProfile.photoProcessorName } : {}),
     workSiteId: String(r.work_site_id),
     ...(r.employee_type === 'Contractor' ? { employeeType: 'Contractor' } : r.employee_type === 'TDC' ? { employeeType: 'TDC' } : {}),
     ...(r.contractor_id ? { contractorId: String(r.contractor_id) } : {}),
+    ...(typeof rawProfile.managerId === 'string' ? { managerId: rawProfile.managerId } : {}),
+    ...(typeof rawProfile.joiningDate === 'string' ? { joiningDate: rawProfile.joiningDate } : {}),
+    ...(typeof rawProfile.shiftId === 'string' ? { shiftId: rawProfile.shiftId } : {}),
+    ...(typeof rawProfile.geofenceZoneId === 'string' ? { geofenceZoneId: rawProfile.geofenceZoneId } : {}),
     nationalIdEncrypted: String(r.national_id_encrypted),
     nationalIdHash: String(r.national_id_hash),
     nationalIdMasked: String(r.national_id_masked),
@@ -2414,8 +2743,46 @@ function toEmployee(r: RowDataPacket): EmployeeRecord {
   };
 }
 
+function extractAttendanceMeta(rec: AttendanceRecord): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const keys = [
+    'source',
+    'sourceLabel',
+    'workDateLocal',
+    'bulkStatus',
+    'bulkBatchId',
+    'bulkActorUserId',
+    'bulkActorName',
+    'bulkSavedAtUtc',
+    'idempotencyKey',
+    'supersededAtUtc',
+    'supersededById',
+    'supersededByUserId',
+    'fieldActivityId',
+    'fieldActivityCategory',
+    'fieldActivityStatus',
+    'earlyCheckoutReason',
+    'appealId',
+    'checkInLatitude',
+    'checkInLongitude',
+    'checkInAccuracyMeters',
+    'checkOutLatitude',
+    'checkOutLongitude',
+    'checkOutAccuracyMeters',
+    'checkOutDistanceMeters',
+    'checkOutInsideZone',
+  ] as const;
+  for (const k of keys) {
+    if (rec[k] !== undefined && rec[k] !== null) {
+      out[k] = rec[k];
+    }
+  }
+  return out;
+}
+
 function toAttendance(r: RowDataPacket): AttendanceRecord {
   const checkedZoneSnapshot = parseJsonField<CheckedZoneSnapshot | undefined>(r.checked_zone_snapshot_json, undefined);
+  const meta = parseJsonField<Record<string, unknown>>(r.meta_json, {});
   return {
     id: String(r.id),
     companyId: String(r.company_id),
@@ -2435,6 +2802,35 @@ function toAttendance(r: RowDataPacket): AttendanceRecord {
     ...(checkedZoneSnapshot ? { checkedZoneSnapshot } : {}),
     remoteNote: String(r.remote_note ?? ''),
     workedMinutes: Number(r.worked_minutes) || 0,
+    ...(typeof meta.source === 'string' ? { source: meta.source as AttendanceRecord['source'] } : {}),
+    ...(typeof meta.sourceLabel === 'string' ? { sourceLabel: meta.sourceLabel } : {}),
+    ...(typeof meta.workDateLocal === 'string' ? { workDateLocal: meta.workDateLocal } : {}),
+    ...(typeof meta.bulkStatus === 'string' ? { bulkStatus: meta.bulkStatus as AttendanceRecord['bulkStatus'] } : {}),
+    ...(typeof meta.bulkBatchId === 'string' ? { bulkBatchId: meta.bulkBatchId } : {}),
+    ...(typeof meta.bulkActorUserId === 'string' ? { bulkActorUserId: meta.bulkActorUserId } : {}),
+    ...(typeof meta.bulkActorName === 'string' ? { bulkActorName: meta.bulkActorName } : {}),
+    ...(typeof meta.bulkSavedAtUtc === 'string' ? { bulkSavedAtUtc: meta.bulkSavedAtUtc } : {}),
+    ...(typeof meta.idempotencyKey === 'string' ? { idempotencyKey: meta.idempotencyKey } : {}),
+    ...(typeof meta.supersededAtUtc === 'string' ? { supersededAtUtc: meta.supersededAtUtc } : {}),
+    ...(typeof meta.supersededById === 'string' ? { supersededById: meta.supersededById } : {}),
+    ...(typeof meta.supersededByUserId === 'string' ? { supersededByUserId: meta.supersededByUserId } : {}),
+    ...(typeof meta.fieldActivityId === 'string' ? { fieldActivityId: meta.fieldActivityId } : {}),
+    ...(typeof meta.fieldActivityCategory === 'string'
+      ? { fieldActivityCategory: meta.fieldActivityCategory as AttendanceRecord['fieldActivityCategory'] }
+      : {}),
+    ...(typeof meta.fieldActivityStatus === 'string'
+      ? { fieldActivityStatus: meta.fieldActivityStatus as AttendanceRecord['fieldActivityStatus'] }
+      : {}),
+    ...(typeof meta.earlyCheckoutReason === 'string' ? { earlyCheckoutReason: meta.earlyCheckoutReason } : {}),
+    ...(typeof meta.appealId === 'string' ? { appealId: meta.appealId } : {}),
+    ...(typeof meta.checkInLatitude === 'number' ? { checkInLatitude: meta.checkInLatitude } : {}),
+    ...(typeof meta.checkInLongitude === 'number' ? { checkInLongitude: meta.checkInLongitude } : {}),
+    ...(typeof meta.checkInAccuracyMeters === 'number' ? { checkInAccuracyMeters: meta.checkInAccuracyMeters } : {}),
+    ...(typeof meta.checkOutLatitude === 'number' ? { checkOutLatitude: meta.checkOutLatitude } : {}),
+    ...(typeof meta.checkOutLongitude === 'number' ? { checkOutLongitude: meta.checkOutLongitude } : {}),
+    ...(typeof meta.checkOutAccuracyMeters === 'number' ? { checkOutAccuracyMeters: meta.checkOutAccuracyMeters } : {}),
+    ...(meta.checkOutDistanceMeters !== undefined ? { checkOutDistanceMeters: meta.checkOutDistanceMeters as number | null } : {}),
+    ...(typeof meta.checkOutInsideZone === 'boolean' ? { checkOutInsideZone: meta.checkOutInsideZone } : {}),
     ...(r.reviewed_by ? { reviewedBy: String(r.reviewed_by) } : {}),
     ...(r.reviewed_at_utc ? { reviewedAtUtc: toIsoUtc(r.reviewed_at_utc) } : {}),
   };
