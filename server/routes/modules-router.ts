@@ -2368,6 +2368,125 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
     }),
   );
 
+  router.get(
+    '/employees/:employeeId',
+    authMiddleware,
+    requireModule('employees'),
+    requirePermission('employees:read'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const targetKey = String(req.params.employeeId || '').trim();
+      const store = ctx.getStore();
+      const [allInCompany, sites, custodies, allAssets] = await Promise.all([
+        store.listEmployees(cid, '', ''),
+        store.listWorkSites(cid),
+        store.listAssetCustodies(cid),
+        store.listAssets(cid),
+      ]);
+      const emp = allInCompany.find(
+        (e) => e.id === targetKey || e.userId === targetKey || e.employeeCode === targetKey,
+      );
+      if (!emp) {
+        res.status(404).json({ error: 'Employee not found', code: 'NOT_FOUND' });
+        return;
+      }
+
+      const visibleSet = getVisibleTeamUserIds(p, allInCompany);
+      const allowedProjects = getAllowedProjectIds(p, allInCompany);
+      if (visibleSet && !visibleSet.has(emp.userId) && emp.userId !== p.userId) {
+        res.status(403).json({ error: 'Access denied for this employee', code: 'FORBIDDEN' });
+        return;
+      }
+      if (allowedProjects) {
+        const inAllowed =
+          allowedProjects.has(emp.workSiteId) ||
+          (Array.isArray(emp.assignedProjectIds) && emp.assignedProjectIds.some((pid) => allowedProjects.has(pid)));
+        if (!inAllowed && emp.userId !== p.userId) {
+          res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
+          return;
+        }
+      }
+
+      const siteMap = new Map(sites.map((s) => [s.id, s]));
+      const assetMap = new Map(allAssets.map((a) => [a.id, a]));
+      const heldCustodies = custodies.filter(
+        (c) =>
+          c.status === 'active' &&
+          !c.returnedAtUtc &&
+          (c.primaryEmployeeId === emp.id ||
+            c.primaryEmployeeId === emp.userId ||
+            c.secondaryEmployeeId === emp.id ||
+            c.secondaryEmployeeId === emp.userId),
+      );
+      const outstandingAssets = heldCustodies.map((c) => {
+        const a = assetMap.get(c.assetId);
+        return {
+          id: c.assetId,
+          assetTag: a?.tag ?? c.assetTag,
+          description: a?.description ?? '',
+          custodyNumber: c.handoverNumber,
+          role: c.primaryEmployeeId === emp.id || c.primaryEmployeeId === emp.userId ? 'primary' : 'secondary',
+        };
+      });
+
+      const canViewSensitive = p.permissions.includes('*') || p.permissions.includes('employees:view_sensitive');
+      const canUnmaskPhone = canViewSensitive || p.permissions.includes('employees:unmask_phone');
+      const profile = ctx.mobile.getOrCreateProfile(cid, emp);
+      const docCount = (await store.listStoredDocuments(cid, { employeeId: emp.id })).length;
+      const sessions = ctx.sessions
+        .listDevicesForUser(emp.userId, '', cid)
+        .filter((d) => !d.revoked);
+
+      res.json({
+        id: emp.id,
+        companyId: emp.companyId,
+        userId: emp.userId,
+        employeeCode: emp.employeeCode,
+        fullName: emp.fullName,
+        fullNameAr: emp.fullNameAr,
+        email: emp.email,
+        role: emp.role,
+        employeeType: emp.employeeType ?? 'TDC',
+        contractorId: emp.contractorId ?? null,
+        assignedProjectIds: emp.assignedProjectIds ?? [],
+        department: emp.department,
+        jobTitle: emp.jobTitle,
+        designation: emp.designation || emp.jobTitle || '',
+        workSiteId: emp.workSiteId,
+        workSiteName: siteMap.get(emp.workSiteId)?.name || emp.workSiteId,
+        managerId: emp.managerId,
+        joiningDate: emp.joiningDate,
+        shiftId: emp.shiftId,
+        geofenceZoneId: emp.geofenceZoneId,
+        photoFileId: emp.photoFileId,
+        processedPhotoFileId: emp.processedPhotoFileId,
+        pendingPhotoFileId: emp.pendingPhotoFileId,
+        processedPhotoUrl: resolveEmployeePhotoUrl(emp),
+        photoStatus: emp.photoStatus ?? 'none',
+        photoReviewComment: emp.photoReviewComment,
+        photoUpdatedAtUtc: emp.photoUpdatedAtUtc,
+        photoChinCropRatio: emp.photoChinCropRatio,
+        nationalIdMasked: emp.nationalIdMasked,
+        ...(canViewSensitive ? { nationalId: safeDecryptSensitive(emp.nationalIdEncrypted, emp.nationalIdMasked) } : {}),
+        mobileMasked: emp.mobileMasked,
+        ...(canUnmaskPhone ? { mobile: safeDecryptSensitive(emp.mobileEncrypted, emp.mobileMasked) } : {}),
+        consentRecordedAtUtc: emp.consentRecordedAtUtc,
+        consentVersion: emp.consentVersion,
+        retentionUntilUtc: emp.retentionUntilUtc,
+        active: emp.active,
+        createdAtUtc: emp.createdAtUtc,
+        outstandingCustodiesCount: outstandingAssets.length,
+        outstandingAssets,
+        documentsCount: docCount,
+        activeSessionsCount: sessions.length,
+        profileSubmissionStatus: profile.submissionStatus,
+        canViewSensitive,
+        canUnmaskPhone,
+      });
+    }),
+  );
+
   // =========================================================================
   // TASK 5: Invitation Allowlist Module
   // =========================================================================
@@ -5996,9 +6115,11 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       const p = req.principal!;
       const cid = p.activeCompanyId;
       const store = ctx.getStore();
-      const [employees, sites] = await Promise.all([
+      const [employees, sites, company, attendanceRows] = await Promise.all([
         store.listEmployees(cid, '', ''),
         store.listWorkSites(cid),
+        store.getCompanyById(cid),
+        store.listAttendance(cid),
       ]);
       const allowedProjects = getAllowedProjectIds(p, employees);
       const visibleSites = allowedProjects ? sites.filter((s) => allowedProjects.has(s.id)) : sites;
@@ -6026,6 +6147,36 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       const scopedEvents = ctx.monitoring.events.filter(
         (ev) => !allowedProjects || allowedProjects.has(ev.workSiteId),
       );
+      const shiftLifecycleByEmp = new Set(
+        scopedEvents
+          .filter((ev) => ev.type === 'check_in' || ev.type === 'check_out')
+          .map((ev) => ev.employeeId),
+      );
+      const empByUserId = new Map(employees.map((e) => [e.userId, e]));
+      const cutoff24h = Date.now() - 24 * 60 * 60 * 1000;
+      for (const att of attendanceRows) {
+        if (att.checkOutUtc) continue;
+        if (allowedProjects && !allowedProjects.has(att.workSiteId)) continue;
+        if (Date.parse(att.checkInUtc) < cutoff24h) continue;
+        if (!shiftLifecycleByEmp.has(att.employeeId)) {
+          const metaEmp = empByUserId.get(att.employeeId);
+          scopedEvents.push({
+            id: `att-${att.id}`,
+            companyId: cid,
+            employeeId: att.employeeId,
+            employeeName: att.employeeName,
+            department: metaEmp?.department || '',
+            workSiteId: att.workSiteId,
+            workSiteName: att.workSiteName || siteMap.get(att.workSiteId)?.name || 'Site',
+            shiftId: metaEmp?.shiftId,
+            type: 'check_in',
+            occurredAtUtc: att.checkInUtc,
+            insideZone: true,
+            riskFlags: [],
+          });
+          shiftLifecycleByEmp.add(att.employeeId);
+        }
+      }
 
       const snapshot = rebuildSnapshotFromEvents({
         companyId: cid,
@@ -6039,10 +6190,55 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         },
       });
 
+      const nowMs = Date.now();
+      const staleMin = snapshot.staleThresholdMinutes;
+      for (const snapEmp of snapshot.employees) {
+        let trail = await ctx.cache.getLocationTrail(cid, snapEmp.employeeId);
+        if (trail.length === 0) {
+          const dbPings = await store.listLocationPings(cid, {
+            employeeId: snapEmp.employeeId,
+            limit: 3,
+          });
+          if (dbPings.length > 0) {
+            trail = [...dbPings]
+              .reverse()
+              .map((lp) => ({
+                latitude: lp.latitude,
+                longitude: lp.longitude,
+                ...(typeof lp.accuracyMeters === 'number' ? { accuracyMeters: lp.accuracyMeters } : {}),
+                ...(typeof lp.insideZone === 'boolean' ? { insideZone: lp.insideZone } : {}),
+                recordedAtUtc: lp.capturedAtUtc,
+              }));
+          }
+        }
+        if (trail.length > 0) {
+          snapEmp.trail = trail;
+          const latest = trail[trail.length - 1];
+          if (!snapEmp.lastSignalUtc || latest.recordedAtUtc > snapEmp.lastSignalUtc) {
+            snapEmp.lastSignalUtc = latest.recordedAtUtc;
+            snapEmp.latitude = latest.latitude;
+            snapEmp.longitude = latest.longitude;
+            snapEmp.accuracyMeters = latest.accuracyMeters;
+            if (typeof latest.insideZone === 'boolean') {
+              snapEmp.outsideZone = !latest.insideZone;
+            }
+          }
+        }
+        if ((snapEmp.state === 'checked_in' || snapEmp.state === 'outside_zone' || snapEmp.state === 'on_break') && snapEmp.lastSignalUtc) {
+          const ageMin = (nowMs - Date.parse(snapEmp.lastSignalUtc)) / 60000;
+          snapEmp.signalStatus = ageMin <= Math.min(5, staleMin) ? 'live' : 'stale';
+        } else {
+          snapEmp.signalStatus = 'no_signal';
+        }
+      }
+
       res.json({
         snapshot,
         mapProvider: ctx.geofence.mapProvider,
         workSites: visibleSites,
+        zones: ctx.geofence.listZones(cid),
+        locationTrackingEnabled: company?.locationTrackingEnabled !== false,
+        locationRetentionDays: company?.locationRetentionDays ?? 30,
       });
     }),
   );
@@ -6285,7 +6481,10 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
       const cid = p.activeCompanyId;
       const company = await ctx.getStore().getCompanyById(cid);
       const retentionDays = Number(req.body?.retentionDays) || company?.locationRetentionDays || 30;
-      const purgedCount = ctx.monitoring.purgeExpiredLocations(cid, retentionDays);
+      const cutoffIso = new Date(Date.now() - Math.max(1, retentionDays) * 86400_000).toISOString();
+      const memPurged = ctx.monitoring.purgeExpiredLocations(cid, retentionDays);
+      const dbPurged = await ctx.getStore().purgeLocationPingsBefore(cid, cutoffIso);
+      const purgedCount = memPurged + dbPurged;
       await ctx.getStore().appendAudit({
         companyId: cid,
         actorUserId: p.userId,
@@ -6295,7 +6494,7 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         targetId: cid,
         summary: `Purged ${purgedCount} expired location coordinate record(s) older than ${retentionDays} days`,
       });
-      res.json({ purgedCount, retentionDays });
+      res.json({ purgedCount, memPurged, dbPurged, retentionDays });
     }),
   );
 

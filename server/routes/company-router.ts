@@ -68,6 +68,7 @@ function sanitizeProfileSnapshot(c: Company) {
     weekendDays: [...c.weekendDays],
     retentionDays: c.retentionDays,
     locationRetentionDays: c.locationRetentionDays ?? 30,
+    locationTrackingEnabled: c.locationTrackingEnabled !== false,
     enabledModules: [...c.enabledModules],
     logoFileId: c.logoFileId ?? null,
     logoVersion: c.logoVersion ?? 0,
@@ -291,6 +292,7 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
         weekendDays,
         retentionDays,
         locationRetentionDays,
+        locationTrackingEnabled,
         enabledModules,
         departments,
         defaultShift,
@@ -516,6 +518,9 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
       existing.weekendDays = nextWeekendDays;
       existing.retentionDays = nextRetentionDays;
       existing.locationRetentionDays = nextLocationRetention;
+      if (locationTrackingEnabled !== undefined) {
+        existing.locationTrackingEnabled = Boolean(locationTrackingEnabled);
+      }
 
       if (Array.isArray(enabledModules)) {
         const next = new Set(enabledModules.map(String));

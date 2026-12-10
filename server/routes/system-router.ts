@@ -3,23 +3,71 @@ import type { AppContext } from '../app-context.ts';
 import { compareSemver } from '../version.ts';
 import type { RequestWithAuth } from './modules-router.ts';
 import type { UploadedReleasePackage } from '../modules/updates.ts';
-import { testRedisConnection } from '../modules/cache.ts';
+import {
+  classifyConnectionError,
+  testRedisConnection,
+  withTimeout,
+  type ConnectionFailureType,
+  type ConnectionTestStep,
+} from '../modules/cache.ts';
 import { MongoStore } from '../mongo-store.ts';
 import { MysqlStore } from '../mysql-store.ts';
-import { PostgresStore, testPostgresConnection } from '../postgres-store.ts';
+import { parsePostgresConfig, PostgresStore, testPostgresConnection } from '../postgres-store.ts';
 import { MemoryStore, type DataStore } from '../store.ts';
 import { runDatabaseMigration } from '../modules/data-migration.ts';
-import type { DbAdapterKind } from '../server-config.ts';
+import type { ConnectionItemKey, DbAdapterKind, PublicServerConfigStatus } from '../server-config.ts';
+
+export interface SafeSwitchVerification {
+  steps: ConnectionTestStep[];
+  copiedCounts: Record<string, number>;
+  smokeTest: {
+    demo: { ok: boolean; companyCode: string; identifier: string; durationMs: number; detail: string };
+    tdc: { ok: boolean; companyCode: string; identifier: string; durationMs: number; detail: string };
+  };
+}
 
 export interface SystemRouterDeps {
   authMiddleware: express.RequestHandler;
   asyncHandler: (
     fn: (req: RequestWithAuth, res: express.Response, next: express.NextFunction) => Promise<void> | void,
   ) => express.RequestHandler;
-  testDatabase?: (params: Record<string, unknown>) => Promise<{ ok: boolean; message: string; latencyMs?: number }>;
-  applyDatabase?: (params: Record<string, unknown>, actor: { userId: string; sessionId: string; email: string; role: string; activeCompanyId: string }) => Promise<{
+  testDatabase?: (params: Record<string, unknown>) => Promise<{
+    ok: boolean;
+    message: string;
+    latencyMs?: number;
+    errorType?: ConnectionFailureType;
+    advice?: string;
+    steps?: ConnectionTestStep[];
+  }>;
+  applyDatabase?: (
+    params: Record<string, unknown>,
+    actor: { userId: string; sessionId: string; email: string; role: string; activeCompanyId: string },
+  ) => Promise<{
     adapter: DbAdapterKind;
     databaseName: string;
+    activeCompanyId?: string;
+    verification?: SafeSwitchVerification;
+  }>;
+  verifyAndSwitchDatabase?: (
+    params: Record<string, unknown>,
+    actor: { userId: string; sessionId: string; email: string; role: string; activeCompanyId: string },
+  ) => Promise<{
+    adapter: DbAdapterKind;
+    databaseName: string;
+    activeCompanyId?: string;
+    verification: SafeSwitchVerification;
+  }>;
+  switchBackDatabase?: (actor: {
+    userId: string;
+    sessionId: string;
+    email: string;
+    role: string;
+    activeCompanyId: string;
+  }) => Promise<{
+    adapter: DbAdapterKind;
+    databaseName: string;
+    activeCompanyId?: string;
+    switchedBackFrom?: DbAdapterKind;
   }>;
 }
 
@@ -62,6 +110,42 @@ function normalizeAdapter(raw: unknown): DbAdapterKind {
   return 'memory';
 }
 
+function syncPublicConfigWithLiveRuntime(ctx: AppContext): PublicServerConfigStatus | null {
+  const cfg = ctx.serverConfig?.status() ?? null;
+  if (!cfg) return null;
+  const cacheStats = ctx.cache.getStats();
+  if (cacheStats.configured && (cacheStats.circuitOpen || cacheStats.fallbackActive || !cacheStats.connected)) {
+    const cb = ctx.cache.getCircuitBreakerState();
+    const classified = cb.lastError ? classifyConnectionError(cb.lastError, 'redis') : undefined;
+    const errTelemetry = {
+      status: 'error' as const,
+      latencyMs: cacheStats.latencyMs ?? null,
+      testedAtUtc: cfg.lastTests?.redis?.testedAtUtc ?? new Date().toISOString(),
+      message:
+        cacheStats.lastError ||
+        cb.lastError ||
+        (cacheStats.circuitOpen
+          ? `Redis circuit breaker open until ${cacheStats.circuitOpenUntilUtc}; using DB/memory fallback.`
+          : 'Redis unreachable; using DB/memory fallback.'),
+      errorType: classified?.errorType ?? cfg.lastTests?.redis?.errorType,
+      advice: classified?.advice ?? cfg.lastTests?.redis?.advice,
+      steps: cfg.lastTests?.redis?.steps,
+    };
+    return {
+      ...cfg,
+      lastTests: {
+        ...cfg.lastTests,
+        redis: errTelemetry,
+      },
+      itemTests: {
+        ...(cfg.itemTests ?? {}),
+        redis: errTelemetry,
+      },
+    };
+  }
+  return cfg;
+}
+
 export function createSystemRouter(ctx: AppContext, deps: SystemRouterDeps): express.Router {
   const router = express.Router();
   const guardSuperAdmin = [deps.authMiddleware, requireSuperAdmin];
@@ -92,8 +176,36 @@ export function createSystemRouter(ctx: AppContext, deps: SystemRouterDeps): exp
   );
 
   // =========================================================================
-  // TASK D5: Data Connections (Primary DB, Redis Cache, Google Sheets Mirror)
+  // TASK D5 / D5b: Data Connections (Primary DB, Redis Cache, Google Sheets Mirror)
   // =========================================================================
+
+  router.get(
+    '/data-connections/live-status',
+    ...guardSuperAdmin,
+    deps.asyncHandler(async (_req, res) => {
+      const liveStatus = ctx.healthMonitor.getLiveStatus();
+      res.json(liveStatus);
+    }),
+  );
+
+  router.post(
+    '/data-connections/refresh',
+    ...guardSuperAdmin,
+    deps.asyncHandler(async (_req, res) => {
+      const liveStatus = await ctx.healthMonitor.checkNow('manual');
+      res.json({
+        ok: true,
+        liveStatus,
+        activeAdapter: liveStatus.activeAdapter,
+        activeDatabase: liveStatus.activeDatabase,
+        activeSchema: liveStatus.activeSchema,
+        schemaVersion: liveStatus.schemaVersion,
+        config: syncPublicConfigWithLiveRuntime(ctx),
+        cacheStats: ctx.cache.getStats(),
+        circuitBreaker: ctx.cache.getCircuitBreakerState(),
+      });
+    }),
+  );
 
   router.get(
     '/data-connections',
@@ -101,13 +213,165 @@ export function createSystemRouter(ctx: AppContext, deps: SystemRouterDeps): exp
     deps.asyncHandler(async (_req, res) => {
       const store = ctx.getStore();
       const cacheStats = ctx.cache.getStats();
-      const collectionCounts = await store.countCollections();
+      const collectionCounts = await withTimeout(
+        store.countCollections(),
+        5000,
+        `Database (${store.adapterName}) countCollections timed out`,
+      ).catch(() => ({} as Record<string, number>));
+      const liveStatus = ctx.healthMonitor.getLiveStatus();
       res.json({
         activeAdapter: store.adapterName,
         activeDatabase: store.databaseName,
-        config: ctx.serverConfig?.status() ?? null,
+        activeSchema: liveStatus.activeSchema,
+        schemaVersion: liveStatus.schemaVersion,
+        previousAdapter: ctx.serverConfig?.status().previousDbAdapter ?? null,
+        liveStatus,
+        config: syncPublicConfigWithLiveRuntime(ctx),
         cacheStats,
+        circuitBreaker: ctx.cache.getCircuitBreakerState(),
         collectionCounts,
+      });
+    }),
+  );
+
+  router.get(
+    '/connections/diagnose',
+    ...guardSuperAdmin,
+    deps.asyncHandler(async (req, res) => {
+      const store = ctx.getStore();
+      const cfg = ctx.serverConfig;
+      const includeFullProbe = req.query.full !== 'false';
+
+      // 1. Live Database step timings
+      const dbSteps: ConnectionTestStep[] = [];
+      let dbOk = false;
+      let dbErrorType: ConnectionFailureType | undefined;
+      let dbAdvice: string | undefined;
+      let pgPoolInfo: Record<string, unknown> | null = null;
+      const dbT0 = Date.now();
+      try {
+        if (store.adapterName === 'postgres' && cfg && includeFullProbe) {
+          const pgCfg = cfg.getDecryptedPostgresConfig();
+          const parsedPg = parsePostgresConfig(pgCfg, false);
+          pgPoolInfo = {
+            host: parsedPg.host,
+            port: parsedPg.port,
+            database: parsedPg.database,
+            tls: parsedPg.useTls,
+            sslMode: parsedPg.sslMode,
+            allowSelfSigned: parsedPg.allowSelfSigned,
+            maxConnections: parsedPg.maxConnections,
+            connectionTimeoutMs: parsedPg.connectionTimeoutMs,
+            idleTimeoutMs: parsedPg.idleTimeoutMs,
+            statementTimeoutMs: parsedPg.statementTimeoutMs,
+            hasDirectUriForMigrations: Boolean(pgCfg.directUri),
+            pgBouncerCompatible: true,
+          };
+          const pgProbe = await testPostgresConnection(pgCfg);
+          dbOk = pgProbe.ok;
+          dbSteps.push(...pgProbe.steps);
+          dbErrorType = pgProbe.errorType;
+          dbAdvice = pgProbe.advice;
+        } else {
+          const tPing = Date.now();
+          dbOk = await withTimeout(store.ping(), 5000, `Database (${store.adapterName}) ping timed out`);
+          dbSteps.push({
+            step: 'select_1',
+            label: 'Active store ping',
+            ok: dbOk,
+            durationMs: Date.now() - tPing,
+            detail: dbOk ? `${store.adapterName} active store ping succeeded` : `${store.adapterName} ping returned false`,
+          });
+        }
+      } catch (err) {
+        const c = classifyConnectionError(err);
+        dbOk = false;
+        dbErrorType = c.errorType;
+        dbAdvice = c.advice;
+        dbSteps.push({
+          step: 'select_1',
+          label: 'Active store ping',
+          ok: false,
+          durationMs: Date.now() - dbT0,
+          detail: c.message,
+          errorType: c.errorType,
+          advice: c.advice,
+        });
+      }
+
+      // 2. Live Redis step timings & circuit breaker status
+      const redisCfg = cfg?.getDecryptedRedisConfig() ?? null;
+      const cacheStats = ctx.cache.getStats();
+      const circuitBreaker = ctx.cache.getCircuitBreakerState();
+      const redisSteps: ConnectionTestStep[] = [];
+      let redisOk = false;
+      let redisErrorType: ConnectionFailureType | undefined;
+      let redisAdvice: string | undefined;
+
+      if (!redisCfg) {
+        redisSteps.push({
+          step: 'ping',
+          label: 'Redis PING',
+          ok: false,
+          durationMs: 0,
+          detail: 'Redis not configured (using database sessions & memory rate limits)',
+        });
+      } else if (circuitBreaker.open) {
+        redisOk = false;
+        const c = classifyConnectionError(circuitBreaker.lastError || 'Redis circuit breaker open');
+        redisErrorType = c.errorType;
+        redisAdvice = c.advice;
+        redisSteps.push({
+          step: 'ping',
+          label: 'Redis PING',
+          ok: false,
+          durationMs: 0,
+          detail: `Circuit breaker open until ${circuitBreaker.openUntilUtc || 'recovery'}; requests skip Redis immediately`,
+          errorType: c.errorType,
+          advice: c.advice,
+        });
+      } else if (includeFullProbe) {
+        const rProbe = await testRedisConnection(redisCfg);
+        redisOk = rProbe.ok;
+        redisSteps.push(...rProbe.steps);
+        redisErrorType = rProbe.errorType;
+        redisAdvice = rProbe.advice;
+      } else {
+        const ping = await ctx.cache.ping(1000);
+        redisOk = ping.ok;
+        redisSteps.push({
+          step: 'ping',
+          label: 'Redis PING',
+          ok: ping.ok,
+          durationMs: ping.latencyMs ?? 0,
+          detail: ping.ok ? `Redis PING OK in ${ping.latencyMs}ms` : ping.error || 'Redis ping failed',
+        });
+      }
+
+      res.json({
+        diagnosedAtUtc: new Date().toISOString(),
+        activeAdapter: store.adapterName,
+        activeDatabase: store.databaseName,
+        previousAdapter: cfg?.status().previousDbAdapter ?? null,
+        database: {
+          ok: dbOk,
+          latencyMs: Date.now() - dbT0,
+          errorType: dbErrorType,
+          advice: dbAdvice,
+          poolConfig: pgPoolInfo,
+          steps: dbSteps,
+        },
+        redis: {
+          configured: Boolean(redisCfg),
+          ok: redisOk,
+          errorType: redisErrorType,
+          advice: redisAdvice,
+          circuitBreaker,
+          cacheStats,
+          steps: redisSteps,
+        },
+        loginTimings: ctx.getLoginDiagnostics(),
+        config: syncPublicConfigWithLiveRuntime(ctx),
       });
     }),
   );
@@ -126,56 +390,87 @@ export function createSystemRouter(ctx: AppContext, deps: SystemRouterDeps): exp
 
       if (service === 'database') {
         const adapter = normalizeAdapter(b.adapter);
-        if (b.applyImmediately && deps.applyDatabase) {
+        if (b.applyImmediately && (deps.verifyAndSwitchDatabase || deps.applyDatabase)) {
           try {
-            await deps.applyDatabase(b, {
+            const switcher = deps.verifyAndSwitchDatabase ?? deps.applyDatabase!;
+            const applied = await switcher(b, {
               userId: p.userId,
               sessionId: p.sessionId,
               email: p.email,
               role: p.role,
               activeCompanyId: p.activeCompanyId,
             });
+            const liveStatus = await ctx.healthMonitor.checkNow('switch');
+            res.json({
+              ok: true,
+              activeAdapter: applied.adapter,
+              activeDatabase: applied.databaseName,
+              activeSchema: liveStatus.activeSchema,
+              verification: applied.verification,
+              liveStatus,
+              config: syncPublicConfigWithLiveRuntime(ctx),
+            });
+            return;
           } catch (err) {
-            res.status(400).json({
-              error: err instanceof Error ? err.message : 'Database switch failed',
-              code: 'DB_CONNECT_FAILED',
+            const c = classifyConnectionError(err);
+            const isConn =
+              c.errorType !== 'unknown' ||
+              (err as { isDependencyError?: boolean })?.isDependencyError === true;
+            res.status(isConn ? 503 : 400).json({
+              error: c.message || (err instanceof Error ? err.message : 'Database verify & switch failed'),
+              code: (err as { code?: string })?.code || 'DB_SWITCH_FAILED',
+              dependency: adapter,
+              errorType: c.errorType,
+              advice: c.advice,
+              verification: (err as { verification?: SafeSwitchVerification })?.verification,
             });
             return;
           }
-        } else {
-          ctx.serverConfig.saveDatabaseConfig({
-            adapter,
-            mongoDb: typeof b.mongoDb === 'string' ? b.mongoDb : undefined,
-            mongoUri: typeof b.mongoUri === 'string' ? b.mongoUri : undefined,
-            mysqlHost: typeof b.mysqlHost === 'string' ? b.mysqlHost : undefined,
-            mysqlPort: typeof b.mysqlPort === 'number' ? b.mysqlPort : undefined,
-            mysqlDatabase: typeof b.mysqlDatabase === 'string' ? b.mysqlDatabase : undefined,
-            mysqlUser: typeof b.mysqlUser === 'string' ? b.mysqlUser : undefined,
-            mysqlPassword: typeof b.mysqlPassword === 'string' ? b.mysqlPassword : undefined,
-            mysqlTls: typeof b.mysqlTls === 'boolean' ? b.mysqlTls : undefined,
-            postgresUri: typeof b.postgresUri === 'string' ? b.postgresUri : undefined,
-            postgresHost: typeof b.postgresHost === 'string' ? b.postgresHost : undefined,
-            postgresPort: typeof b.postgresPort === 'number' ? b.postgresPort : undefined,
-            postgresDatabase: typeof b.postgresDatabase === 'string' ? b.postgresDatabase : undefined,
-            postgresUser: typeof b.postgresUser === 'string' ? b.postgresUser : undefined,
-            postgresPassword: typeof b.postgresPassword === 'string' ? b.postgresPassword : undefined,
-            postgresTls: typeof b.postgresTls === 'boolean' ? b.postgresTls : undefined,
-          });
         }
+
+        // Save credentials ONLY: never switches the live database until Verify & Switch succeeds
+        ctx.serverConfig.saveDatabaseConfig({
+          adapter,
+          setActiveAdapter: false,
+          mongoDb: typeof b.mongoDb === 'string' ? b.mongoDb : undefined,
+          mongoUri: typeof b.mongoUri === 'string' ? b.mongoUri : undefined,
+          mysqlHost: typeof b.mysqlHost === 'string' ? b.mysqlHost : undefined,
+          mysqlPort: typeof b.mysqlPort === 'number' ? b.mysqlPort : undefined,
+          mysqlDatabase: typeof b.mysqlDatabase === 'string' ? b.mysqlDatabase : undefined,
+          mysqlUser: typeof b.mysqlUser === 'string' ? b.mysqlUser : undefined,
+          mysqlPassword: typeof b.mysqlPassword === 'string' ? b.mysqlPassword : undefined,
+          mysqlTls: typeof b.mysqlTls === 'boolean' ? b.mysqlTls : undefined,
+          postgresUri: typeof b.postgresUri === 'string' ? b.postgresUri : undefined,
+          postgresDirectUri: typeof b.postgresDirectUri === 'string' ? b.postgresDirectUri : undefined,
+          postgresHost: typeof b.postgresHost === 'string' ? b.postgresHost : undefined,
+          postgresPort: typeof b.postgresPort === 'number' ? b.postgresPort : undefined,
+          postgresDatabase: typeof b.postgresDatabase === 'string' ? b.postgresDatabase : undefined,
+          postgresUser: typeof b.postgresUser === 'string' ? b.postgresUser : undefined,
+          postgresPassword: typeof b.postgresPassword === 'string' ? b.postgresPassword : undefined,
+          postgresTls: typeof b.postgresTls === 'boolean' ? b.postgresTls : undefined,
+          postgresAllowSelfSigned: typeof b.postgresAllowSelfSigned === 'boolean' ? b.postgresAllowSelfSigned : undefined,
+          postgresMaxConnections: typeof b.postgresMaxConnections === 'number' ? b.postgresMaxConnections : undefined,
+        });
+
         await ctx.getStore().appendAudit({
           companyId: p.activeCompanyId,
           actorUserId: p.userId,
           actorRole: p.role,
           action: 'system.data_connection_saved',
           targetType: 'data_connection',
-          targetId: 'database',
-          summary: `Saved database connection configuration (adapter=${adapter})`,
+          targetId: adapter,
+          summary: `Saved ${adapter} database credentials without switching active adapter (${ctx.getStore().adapterName})`,
         });
+        const liveStatus = ctx.healthMonitor.getLiveStatus();
         res.json({
           ok: true,
+          savedOnly: true,
+          pendingAdapter: adapter,
           activeAdapter: ctx.getStore().adapterName,
           activeDatabase: ctx.getStore().databaseName,
-          config: ctx.serverConfig.status(),
+          activeSchema: liveStatus.activeSchema,
+          liveStatus,
+          config: syncPublicConfigWithLiveRuntime(ctx),
         });
         return;
       }
@@ -189,17 +484,36 @@ export function createSystemRouter(ctx: AppContext, deps: SystemRouterDeps): exp
           db: b.db !== undefined ? Number(b.db) : undefined,
           password: typeof b.password === 'string' ? b.password : undefined,
           tls: typeof b.tls === 'boolean' ? b.tls : undefined,
+          allowSelfSigned: typeof b.allowSelfSigned === 'boolean' ? b.allowSelfSigned : undefined,
         });
         const redisCfg = ctx.serverConfig.getDecryptedRedisConfig();
         await ctx.cache.reconfigure(redisCfg);
         ctx.realtimePublisher.reconfigure(redisCfg);
         const cacheStats = ctx.cache.getStats();
-        ctx.serverConfig.recordConnectionTest('redis', {
-          status: !redisCfg ? 'not_configured' : cacheStats.connected ? 'connected' : 'error',
-          latencyMs: cacheStats.latencyMs,
-          testedAtUtc: new Date().toISOString(),
-          message: cacheStats.lastError || (cacheStats.connected ? 'Redis cache active' : 'Using memory fallback'),
-        });
+        const classified = cacheStats.lastError ? classifyConnectionError(cacheStats.lastError, 'redis') : undefined;
+        const telemetryStatus = !redisCfg
+          ? 'not_configured'
+          : !cacheStats.connected
+            ? 'error'
+            : (cacheStats.latencyMs ?? 0) >= (Number(process.env.CONNECTION_DEGRADED_CACHE_MS || 200) || 200)
+              ? 'degraded'
+              : 'connected';
+        ctx.serverConfig.recordConnectionTest(
+          'redis',
+          {
+            status: telemetryStatus,
+            latencyMs: redisCfg ? cacheStats.latencyMs : null,
+            testedAtUtc: new Date().toISOString(),
+            message: !redisCfg
+              ? 'Redis cache switched off; saved credentials preserved.'
+              : cacheStats.lastError || (cacheStats.connected ? 'Redis cache active' : 'Using DB/memory fallback'),
+            errorType: cacheStats.connected || !redisCfg ? undefined : classified?.errorType,
+            advice: cacheStats.connected || !redisCfg ? undefined : classified?.advice,
+          },
+          'redis',
+          'manual',
+        );
+        const liveStatus = await ctx.healthMonitor.checkNow('manual');
         await ctx.getStore().appendAudit({
           companyId: p.activeCompanyId,
           actorUserId: p.userId,
@@ -207,11 +521,12 @@ export function createSystemRouter(ctx: AppContext, deps: SystemRouterDeps): exp
           action: 'system.data_connection_saved',
           targetType: 'data_connection',
           targetId: 'redis',
-          summary: `Saved Redis cache configuration (enabled=${Boolean(redisCfg)}, host=${redisCfg?.host || 'none'})`,
+          summary: `Saved Redis cache configuration (enabled=${Boolean(redisCfg)}, tls=${Boolean(redisCfg?.tls)})`,
         });
         res.json({
           ok: true,
-          config: ctx.serverConfig.status(),
+          liveStatus,
+          config: syncPublicConfigWithLiveRuntime(ctx),
           cacheStats,
         });
         return;
@@ -236,14 +551,106 @@ export function createSystemRouter(ctx: AppContext, deps: SystemRouterDeps): exp
           targetId: 'google_sheets',
           summary: 'Saved Google Sheets mirror connection settings (credentials encrypted at rest)',
         });
+        const liveStatus = ctx.healthMonitor.getLiveStatus();
         res.json({
           ok: true,
-          config: ctx.serverConfig.status(),
+          liveStatus,
+          config: syncPublicConfigWithLiveRuntime(ctx),
         });
         return;
       }
 
       res.status(404).json({ error: `Unknown connection service "${service}"`, code: 'NOT_FOUND' });
+    }),
+  );
+
+  router.post(
+    '/data-connections/database/verify-and-switch',
+    ...guardSuperAdmin,
+    deps.asyncHandler(async (req, res) => {
+      if (!deps.verifyAndSwitchDatabase) {
+        res.status(501).json({ error: 'Verify & switch delegate unavailable', code: 'NOT_IMPLEMENTED' });
+        return;
+      }
+      const p = req.principal!;
+      const b = (req.body ?? {}) as Record<string, unknown>;
+      try {
+        const applied = await deps.verifyAndSwitchDatabase(b, {
+          userId: p.userId,
+          sessionId: p.sessionId,
+          email: p.email,
+          role: p.role,
+          activeCompanyId: p.activeCompanyId,
+        });
+        const liveStatus = await ctx.healthMonitor.checkNow('switch');
+        res.json({
+          ok: true,
+          activeAdapter: applied.adapter,
+          activeDatabase: applied.databaseName,
+          activeSchema: liveStatus.activeSchema,
+          activeCompanyId: applied.activeCompanyId,
+          verification: applied.verification,
+          liveStatus,
+          config: syncPublicConfigWithLiveRuntime(ctx),
+          message: `Verified and switched active database to ${applied.adapter} (${applied.databaseName})`,
+        });
+      } catch (err) {
+        const c = classifyConnectionError(err);
+        const isConn =
+          c.errorType !== 'unknown' ||
+          (err as { isDependencyError?: boolean })?.isDependencyError === true;
+        res.status(isConn ? 503 : 400).json({
+          error: c.message || (err instanceof Error ? err.message : 'Database verify & switch failed'),
+          code: (err as { code?: string })?.code || 'DB_VERIFY_SWITCH_FAILED',
+          dependency: normalizeAdapter(b.adapter || ctx.serverConfig?.status().dbAdapter),
+          errorType: c.errorType,
+          advice: c.advice,
+          verification: (err as { verification?: SafeSwitchVerification })?.verification,
+          activeAdapter: ctx.getStore().adapterName,
+          config: syncPublicConfigWithLiveRuntime(ctx),
+        });
+      }
+    }),
+  );
+
+  router.post(
+    '/data-connections/database/switch-back',
+    ...guardSuperAdmin,
+    deps.asyncHandler(async (req, res) => {
+      if (!deps.switchBackDatabase) {
+        res.status(501).json({ error: 'Database switch-back delegate unavailable', code: 'NOT_IMPLEMENTED' });
+        return;
+      }
+      const p = req.principal!;
+      try {
+        const reverted = await deps.switchBackDatabase({
+          userId: p.userId,
+          sessionId: p.sessionId,
+          email: p.email,
+          role: p.role,
+          activeCompanyId: p.activeCompanyId,
+        });
+        const liveStatus = await ctx.healthMonitor.checkNow('switch');
+        res.json({
+          ok: true,
+          activeAdapter: reverted.adapter,
+          activeDatabase: reverted.databaseName,
+          activeSchema: liveStatus.activeSchema,
+          activeCompanyId: reverted.activeCompanyId,
+          switchedBackFrom: reverted.switchedBackFrom,
+          liveStatus,
+          config: syncPublicConfigWithLiveRuntime(ctx),
+          message: `Switched active database back to ${reverted.adapter} (${reverted.databaseName})`,
+        });
+      } catch (err) {
+        const c = classifyConnectionError(err);
+        res.status(c.errorType !== 'unknown' ? 503 : 400).json({
+          error: c.message || (err instanceof Error ? err.message : 'Switch-back failed'),
+          code: (err as { code?: string })?.code || 'DB_SWITCH_BACK_FAILED',
+          errorType: c.errorType,
+          advice: c.advice,
+        });
+      }
     }),
   );
 
@@ -261,11 +668,23 @@ export function createSystemRouter(ctx: AppContext, deps: SystemRouterDeps): exp
 
       if (service === 'database') {
         const adapter = normalizeAdapter(b.adapter || ctx.serverConfig.status().dbAdapter);
-        let result: { ok: boolean; message: string; latencyMs?: number };
+        let result: {
+          ok: boolean;
+          message: string;
+          latencyMs?: number;
+          errorType?: ConnectionFailureType;
+          advice?: string;
+          serverVersion?: string;
+          steps?: ConnectionTestStep[];
+        };
         if (adapter === 'postgres') {
           const saved = ctx.serverConfig.getDecryptedPostgresConfig();
           const pgRes = await testPostgresConnection({
             uri: typeof b.postgresUri === 'string' && b.postgresUri.trim() ? b.postgresUri.trim() : saved.uri,
+            directUri:
+              typeof b.postgresDirectUri === 'string' && b.postgresDirectUri.trim()
+                ? b.postgresDirectUri.trim()
+                : saved.directUri,
             host: typeof b.postgresHost === 'string' && b.postgresHost.trim() ? b.postgresHost.trim() : saved.host,
             port: typeof b.postgresPort === 'number' && b.postgresPort > 0 ? b.postgresPort : saved.port,
             database:
@@ -274,13 +693,23 @@ export function createSystemRouter(ctx: AppContext, deps: SystemRouterDeps): exp
             password:
               typeof b.postgresPassword === 'string' && b.postgresPassword.length > 0 ? b.postgresPassword : saved.password,
             tls: typeof b.postgresTls === 'boolean' ? b.postgresTls : saved.tls,
+            allowSelfSigned:
+              typeof b.postgresAllowSelfSigned === 'boolean' ? b.postgresAllowSelfSigned : saved.allowSelfSigned,
+            maxConnections:
+              typeof b.postgresMaxConnections === 'number' && b.postgresMaxConnections > 0
+                ? b.postgresMaxConnections
+                : saved.maxConnections,
           });
           result = {
             ok: pgRes.ok,
             latencyMs: pgRes.latencyMs,
+            errorType: pgRes.errorType,
+            advice: pgRes.advice,
+            serverVersion: pgRes.serverVersion,
+            steps: pgRes.steps,
             message: pgRes.ok
-              ? `Connected to PostgreSQL${pgRes.serverVersion ? ` (${pgRes.serverVersion})` : ''} in ${pgRes.latencyMs}ms`
-              : `PostgreSQL connection failed: ${pgRes.error || 'Unknown error'}`,
+              ? `Connected to PostgreSQL${pgRes.serverVersion ? ` (${pgRes.serverVersion})` : ''} in ${pgRes.latencyMs}ms (pooler SELECT 1 + rolled-back TX write passed)`
+              : `PostgreSQL connection failed (${pgRes.errorType || 'unknown'}): ${pgRes.error || 'Unknown error'}`,
           };
         } else if (deps.testDatabase) {
           const t0 = Date.now();
@@ -290,20 +719,57 @@ export function createSystemRouter(ctx: AppContext, deps: SystemRouterDeps): exp
           result = { ok: true, latencyMs: 0, message: 'In-memory store healthy' };
         }
 
-        const status = adapter === 'memory' && !result.ok ? 'not_configured' : result.ok ? 'connected' : 'error';
-        ctx.serverConfig.recordConnectionTest('database', {
-          status,
-          latencyMs: result.latencyMs ?? null,
-          testedAtUtc,
-          message: result.message,
-        });
+        const degradedDbMs = Number(process.env.CONNECTION_DEGRADED_DB_MS || 400) || 400;
+        const status =
+          adapter === 'memory' && !result.ok
+            ? 'not_configured'
+            : !result.ok
+              ? 'error'
+              : adapter !== 'memory' && (result.latencyMs ?? 0) >= degradedDbMs
+                ? 'degraded'
+                : 'connected';
+        ctx.serverConfig.recordConnectionTest(
+          'database',
+          {
+            status,
+            latencyMs: result.latencyMs ?? null,
+            testedAtUtc,
+            message: result.message,
+            errorType: result.errorType,
+            advice: result.advice,
+            serverVersion: result.serverVersion,
+            steps: result.steps,
+          },
+          adapter as ConnectionItemKey,
+          'manual',
+        );
+        await ctx.getStore()
+          .appendAudit({
+            companyId: req.principal!.activeCompanyId,
+            actorUserId: req.principal!.userId,
+            actorRole: req.principal!.role,
+            action: 'system.data_connection_tested',
+            targetType: 'data_connection',
+            targetId: adapter,
+            summary: `Tested ${adapter} database connection (${status}, ${result.latencyMs ?? 0}ms)`,
+          })
+          .catch(() => undefined);
+        const liveStatus =
+          adapter === ctx.getStore().adapterName
+            ? await ctx.healthMonitor.checkNow('manual').catch(() => ctx.healthMonitor.getLiveStatus())
+            : ctx.healthMonitor.getLiveStatus();
         res.json({
           ok: result.ok,
           status,
           latencyMs: result.latencyMs ?? null,
           testedAtUtc,
           message: result.message,
-          config: ctx.serverConfig.status(),
+          errorType: result.errorType,
+          advice: result.advice,
+          serverVersion: result.serverVersion,
+          steps: result.steps ?? [],
+          liveStatus,
+          config: syncPublicConfigWithLiveRuntime(ctx),
         });
         return;
       }
@@ -316,37 +782,73 @@ export function createSystemRouter(ctx: AppContext, deps: SystemRouterDeps): exp
         const db = b.db !== undefined ? Number(b.db) : (saved?.db ?? 0);
         const password = typeof b.password === 'string' && b.password.length > 0 ? b.password : saved?.password || '';
         const tls = typeof b.tls === 'boolean' ? b.tls : Boolean(saved?.tls);
+        const allowSelfSigned =
+          typeof b.allowSelfSigned === 'boolean' ? b.allowSelfSigned : Boolean(saved?.allowSelfSigned);
 
         if (!url && !host) {
           const telemetry = {
             status: 'not_configured' as const,
             latencyMs: null,
             testedAtUtc,
-            message: 'Redis host or URL is not configured; using local memory cache fallback.',
+            message: 'Redis host or URL is not configured; using DB sessions & local memory cache fallback.',
           };
-          ctx.serverConfig.recordConnectionTest('redis', telemetry);
-          res.json({ ok: false, ...telemetry, config: ctx.serverConfig.status(), cacheStats: ctx.cache.getStats() });
+          ctx.serverConfig.recordConnectionTest('redis', telemetry, 'redis', 'manual');
+          res.json({
+            ok: false,
+            ...telemetry,
+            steps: [],
+            liveStatus: ctx.healthMonitor.getLiveStatus(),
+            config: syncPublicConfigWithLiveRuntime(ctx),
+            cacheStats: ctx.cache.getStats(),
+          });
           return;
         }
 
-        const ping = await testRedisConnection({ url, host, port, db, password, tls });
-        const status = ping.ok ? 'connected' : 'error';
+        const ping = await testRedisConnection({ url, host, port, db, password, tls, allowSelfSigned });
+        const degradedCacheMs = Number(process.env.CONNECTION_DEGRADED_CACHE_MS || 200) || 200;
+        const status = !ping.ok ? 'error' : ping.latencyMs >= degradedCacheMs ? 'degraded' : 'connected';
         const message = ping.ok
-          ? `Connected to Redis (${host || 'URL'}:${port}) in ${ping.latencyMs}ms`
-          : `Redis connection failed: ${ping.error || 'Unreachable'}`;
-        ctx.serverConfig.recordConnectionTest('redis', {
-          status,
-          latencyMs: ping.latencyMs,
-          testedAtUtc,
-          message,
-        });
+          ? `Connected to Redis${url.startsWith('rediss://') || tls ? ' (TLS)' : ''} in ${ping.latencyMs}ms (PING + SET/GET/DEL passed)`
+          : `Redis connection failed (${ping.errorType || 'unknown'}): ${ping.error || 'Unreachable'}`;
+        ctx.serverConfig.recordConnectionTest(
+          'redis',
+          {
+            status,
+            latencyMs: ping.latencyMs,
+            testedAtUtc,
+            message,
+            errorType: ping.errorType,
+            advice: ping.advice,
+            steps: ping.steps,
+          },
+          'redis',
+          'manual',
+        );
+        await ctx.getStore()
+          .appendAudit({
+            companyId: req.principal!.activeCompanyId,
+            actorUserId: req.principal!.userId,
+            actorRole: req.principal!.role,
+            action: 'system.data_connection_tested',
+            targetType: 'data_connection',
+            targetId: 'redis',
+            summary: `Tested Redis connection (${status}, ${ping.latencyMs}ms)`,
+          })
+          .catch(() => undefined);
+        const liveStatus = ctx.serverConfig.getDecryptedRedisConfig()
+          ? await ctx.healthMonitor.checkNow('manual').catch(() => ctx.healthMonitor.getLiveStatus())
+          : ctx.healthMonitor.getLiveStatus();
         res.json({
           ok: ping.ok,
           status,
           latencyMs: ping.latencyMs,
           testedAtUtc,
           message,
-          config: ctx.serverConfig.status(),
+          errorType: ping.errorType,
+          advice: ping.advice,
+          steps: ping.steps,
+          liveStatus,
+          config: syncPublicConfigWithLiveRuntime(ctx),
           cacheStats: ctx.cache.getStats(),
         });
         return;
@@ -365,13 +867,25 @@ export function createSystemRouter(ctx: AppContext, deps: SystemRouterDeps): exp
 
         if (!spreadsheetId || !email || !rawKey) {
           const message = 'Spreadsheet ID, Service Account Email, and JSON Private Key are required to test.';
-          ctx.serverConfig.recordConnectionTest('googleSheets', {
+          ctx.serverConfig.recordConnectionTest(
+            'googleSheets',
+            {
+              status: 'not_configured',
+              latencyMs: null,
+              testedAtUtc,
+              message,
+            },
+            'google_sheets',
+            'manual',
+          );
+          res.json({
+            ok: false,
             status: 'not_configured',
-            latencyMs: null,
             testedAtUtc,
             message,
+            liveStatus: ctx.healthMonitor.getLiveStatus(),
+            config: syncPublicConfigWithLiveRuntime(ctx),
           });
-          res.json({ ok: false, status: 'not_configured', testedAtUtc, message, config: ctx.serverConfig.status() });
           return;
         }
 
@@ -389,14 +903,31 @@ export function createSystemRouter(ctx: AppContext, deps: SystemRouterDeps): exp
           status === 'connected'
             ? `Service account (${email}) & Spreadsheet ID (${spreadsheetId.slice(0, 10)}...) validated.`
             : 'Invalid Google service account private key JSON or email address.';
-        ctx.serverConfig.recordConnectionTest('googleSheets', { status, latencyMs, testedAtUtc, message });
+        ctx.serverConfig.recordConnectionTest(
+          'googleSheets',
+          { status, latencyMs, testedAtUtc, message },
+          'google_sheets',
+          'manual',
+        );
+        await ctx.getStore()
+          .appendAudit({
+            companyId: req.principal!.activeCompanyId,
+            actorUserId: req.principal!.userId,
+            actorRole: req.principal!.role,
+            action: 'system.data_connection_tested',
+            targetType: 'data_connection',
+            targetId: 'google_sheets',
+            summary: `Tested Google Sheets mirror (${status})`,
+          })
+          .catch(() => undefined);
         res.json({
           ok: status === 'connected',
           status,
           latencyMs,
           testedAtUtc,
           message,
-          config: ctx.serverConfig.status(),
+          liveStatus: ctx.healthMonitor.getLiveStatus(),
+          config: syncPublicConfigWithLiveRuntime(ctx),
         });
         return;
       }
@@ -419,33 +950,51 @@ export function createSystemRouter(ctx: AppContext, deps: SystemRouterDeps): exp
         res.status(404).json({ error: `Unknown connection service "${service}"`, code: 'NOT_FOUND' });
         return;
       }
-      if (service === 'database' && deps.applyDatabase) {
-        await deps.applyDatabase({ adapter: 'memory' }, {
-          userId: p.userId,
-          sessionId: p.sessionId,
-          email: p.email,
-          role: p.role,
-          activeCompanyId: p.activeCompanyId,
-        });
+      const rawAdapterParam =
+        typeof req.query.adapter === 'string' && req.query.adapter.trim()
+          ? req.query.adapter.trim()
+          : typeof req.body?.adapter === 'string' && req.body.adapter.trim()
+            ? req.body.adapter.trim()
+            : '';
+      const targetAdapter =
+        service === 'database' && rawAdapterParam ? normalizeAdapter(rawAdapterParam) : undefined;
+
+      if (service === 'database') {
+        const activeBefore = ctx.getStore().adapterName as DbAdapterKind;
+        const clearingActive = !targetAdapter || activeBefore === targetAdapter;
+        if (clearingActive && activeBefore !== 'memory' && deps.applyDatabase) {
+          await deps.applyDatabase({ adapter: 'memory' }, {
+            userId: p.userId,
+            sessionId: p.sessionId,
+            email: p.email,
+            role: p.role,
+            activeCompanyId: p.activeCompanyId,
+          });
+        }
       }
-      ctx.serverConfig.clearServiceConfig(service);
+
+      ctx.serverConfig.clearServiceConfig(service, targetAdapter);
       if (service === 'redis') {
         await ctx.cache.reconfigure(null);
         ctx.realtimePublisher.reconfigure(null);
       }
+      const liveStatus = await ctx.healthMonitor.checkNow('manual');
       await ctx.getStore().appendAudit({
         companyId: p.activeCompanyId,
         actorUserId: p.userId,
         actorRole: p.role,
         action: 'system.data_connection_cleared',
         targetType: 'data_connection',
-        targetId: service,
-        summary: `Cleared saved configuration for ${service}`,
+        targetId: targetAdapter ? `${service}:${targetAdapter}` : service,
+        summary: `Cleared saved configuration for ${targetAdapter ? `${service} (${targetAdapter})` : service}`,
       });
       res.json({
         ok: true,
         activeAdapter: ctx.getStore().adapterName,
-        config: ctx.serverConfig.status(),
+        activeDatabase: ctx.getStore().databaseName,
+        activeSchema: liveStatus.activeSchema,
+        liveStatus,
+        config: syncPublicConfigWithLiveRuntime(ctx),
         cacheStats: ctx.cache.getStats(),
       });
     }),

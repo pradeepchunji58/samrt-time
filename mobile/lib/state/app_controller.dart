@@ -9,6 +9,7 @@ enum AppRouteStage {
   booting,
   serverUrl,
   login,
+  updateRequired,
   forcePasswordChange,
   appLock,
   home,
@@ -45,30 +46,61 @@ class AppController extends ChangeNotifier {
     api.onPasswordChangeRequired = _handlePasswordChangeRequired;
   }
 
+  static bool isVersionBelowMinimum(String current, String minimum) {
+    int part(List<String> list, int index) {
+      if (index >= list.length) return 0;
+      final clean = list[index].split('+').first.trim();
+      return int.tryParse(clean) ?? 0;
+    }
+
+    final curParts = current.split('.');
+    final minParts = minimum.split('.');
+    for (int i = 0; i < 3; i++) {
+      final c = part(curParts, i);
+      final m = part(minParts, i);
+      if (c < m) return true;
+      if (c > m) return false;
+    }
+    return false;
+  }
+
+  String get effectiveServerUrl {
+    if (serverBaseUrl != null && serverBaseUrl!.trim().isNotEmpty) {
+      return serverBaseUrl!.trim();
+    }
+    return MobileApiClient.builtInApiBaseUrl.replaceAll(RegExp(r'/+$'), '');
+  }
+
   Future<void> bootstrap() async {
     language = await storage.readLanguage();
     appLockEnabled = await storage.isAppLockEnabled();
     hasPinSet = await storage.hasPin();
 
     final savedServer = await storage.readServerConfig();
-    serverBaseUrl = savedServer.url;
+    serverBaseUrl = (savedServer.url != null && savedServer.url!.trim().isNotEmpty)
+        ? savedServer.url!.trim()
+        : MobileApiClient.builtInApiBaseUrl.replaceAll(RegExp(r'/+$'), '');
     companyCode = savedServer.companyCode;
 
     final token = await storage.readToken();
-    if (serverBaseUrl == null || serverBaseUrl!.isEmpty) {
-      stage = AppRouteStage.serverUrl;
-      notifyListeners();
-      return;
+    api.configure(baseUrl: effectiveServerUrl, token: token);
+
+    try {
+      verifiedConfig = await api.fetchConfig(effectiveServerUrl, companyCode: companyCode);
+      if (verifiedConfig != null &&
+          isVersionBelowMinimum(
+            MobileApiClient.appVersion,
+            verifiedConfig!.minimumAppVersion,
+          )) {
+        stage = AppRouteStage.updateRequired;
+        notifyListeners();
+        return;
+      }
+    } catch (_) {
+      // Proceed cleanly using built-in address; login handles connectivity errors gracefully.
     }
 
-    api.configure(baseUrl: serverBaseUrl!, token: token);
-
     if (token == null || token.isEmpty) {
-      try {
-        verifiedConfig = await api.fetchConfig(serverBaseUrl!, companyCode: companyCode);
-      } catch (_) {
-        // Proceed to Login with cached name/URL; login or server change handles offline edge cases.
-      }
       stage = AppRouteStage.login;
       notifyListeners();
       return;
@@ -107,6 +139,23 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<ServerConfig?> previewCompanyByCode(String rawCode) async {
+    final trimmed = rawCode.trim().toUpperCase();
+    if (trimmed.isEmpty) return null;
+    try {
+      final cfg = await api.fetchConfig(effectiveServerUrl, companyCode: trimmed);
+      verifiedConfig = cfg;
+      companyCode = cfg.companyCode ?? trimmed;
+      if (isVersionBelowMinimum(MobileApiClient.appVersion, cfg.minimumAppVersion)) {
+        stage = AppRouteStage.updateRequired;
+      }
+      notifyListeners();
+      return cfg;
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<ServerConfig> verifyAndSaveServerUrl(String rawUrlInput) async {
     final parsed = parseServerUrlInput(rawUrlInput);
     if (parsed == null) {
@@ -127,6 +176,9 @@ class AppController extends ChangeNotifier {
       companyName: config.companyName,
       logoUrl: config.logoUrl,
     );
+    if (isVersionBelowMinimum(MobileApiClient.appVersion, config.minimumAppVersion)) {
+      stage = AppRouteStage.updateRequired;
+    }
     notifyListeners();
     return config;
   }
@@ -142,9 +194,10 @@ class AppController extends ChangeNotifier {
     api.setToken(null);
     me = null;
     verifiedConfig = null;
-    serverBaseUrl = null;
+    serverBaseUrl = MobileApiClient.builtInApiBaseUrl.replaceAll(RegExp(r'/+$'), '');
     companyCode = null;
-    stage = AppRouteStage.serverUrl;
+    api.configure(baseUrl: serverBaseUrl!);
+    stage = AppRouteStage.login;
     notifyListeners();
   }
 

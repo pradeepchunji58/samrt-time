@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
-import { api, type ApiError } from '../api/client';
+import { ArrowRightLeft, Eye, Pencil } from 'lucide-react';
+import { api } from '../api/client';
 import { EmployeeAvatar } from '../components/EmployeeAvatar';
 import { PdfViewerModal } from '../components/PdfViewerModal';
 import { PhotoPipelineModal } from '../components/PhotoPipelineModal';
 import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
-import { SelectField, TextAreaField, TextField } from '../components/ui/Input';
+import { SelectField, TextField } from '../components/ui/Input';
 import { Modal } from '../components/ui/Modal';
 import { StatusText } from '../components/ui/StatusText';
 import { Table, type Column } from '../components/ui/Table';
@@ -17,10 +18,8 @@ import type {
   MobileProfileReviewItemDTO,
   PhotoReviewItemDTO,
   Principal,
-  SessionDeviceDTO,
   WorkSite,
 } from '../types/api';
-import { formatUtcTimestamp } from '../utils/format';
 import styles from './Pages.module.css';
 
 interface Props {
@@ -33,6 +32,7 @@ interface Props {
   initialOpenAdd?: boolean;
   onSearch: (q: string) => void;
   onRefresh: () => void;
+  onNavigate?: (path: string) => void;
   onOpenEmployeeInfo?: (employee: EmployeeDTO) => void;
 }
 
@@ -63,6 +63,7 @@ export function EmployeesPage({
   initialOpenAdd,
   onSearch,
   onRefresh,
+  onNavigate,
   onOpenEmployeeInfo,
 }: Props) {
   const t = translations[lang];
@@ -114,28 +115,12 @@ export function EmployeesPage({
   const [columnOrder, setColumnOrder] = useState<string[]>(ALL_COLUMN_KEYS);
   const [dragColKey, setDragColKey] = useState<string | null>(null);
 
-  // Detail Drawer & B&W PDF Viewer
-  const [detailTarget, setDetailTarget] = useState<EmployeeDTO | null>(null);
+  // B&W PDF Viewer
   const [pdfOpen, setPdfOpen] = useState(false);
 
   // Active roles & contractors
   const [activeRoleOptions, setActiveRoleOptions] = useState<Array<{ key: string; nameEn: string; nameAr: string; projectScope?: string }>>([]);
   const [contractors, setContractors] = useState<ContractorDTO[]>([]);
-
-  // Edit role / project assignments modal (R7 + A6 Custody Guard)
-  const [editTarget, setEditTarget] = useState<EmployeeDTO | null>(null);
-  const [editRole, setEditRole] = useState('Employee');
-  const [editEmployeeType, setEditEmployeeType] = useState<'TDC' | 'Contractor'>('TDC');
-  const [editContractorId, setEditContractorId] = useState('');
-  const [editSiteId, setEditSiteId] = useState('');
-  const [editAssignedProjects, setEditAssignedProjects] = useState<string[]>([]);
-  const [editBusy, setEditBusy] = useState(false);
-  const [custodyMovePrompt, setCustodyMovePrompt] = useState<{
-    code: 'CUSTODY_BLOCKED' | 'CUSTODY_REASON_REQUIRED';
-    message: string;
-    assets: NonNullable<ApiError['outstandingAssets']>;
-  } | null>(null);
-  const [projectMoveReason, setProjectMoveReason] = useState('');
 
   // Photo pipeline modal (R6)
   const [photoTarget, setPhotoTarget] = useState<{
@@ -146,19 +131,6 @@ export function EmployeesPage({
   const [photoReviews, setPhotoReviews] = useState<PhotoReviewItemDTO[]>([]);
   const [photoReviewsLoading, setPhotoReviewsLoading] = useState(false);
 
-  const [resetResult, setResetResult] = useState<{
-    employeeName: string;
-    employeeCode?: string;
-    temporaryPassword: string;
-  } | null>(null);
-  const [resetBusyId, setResetBusyId] = useState<string | null>(null);
-
-  // HR/Admin per-employee device sessions modal state
-  const [deviceTarget, setDeviceTarget] = useState<EmployeeDTO | null>(null);
-  const [deviceRows, setDeviceRows] = useState<SessionDeviceDTO[]>([]);
-  const [devicesLoading, setDevicesLoading] = useState(false);
-  const [revokingId, setRevokingId] = useState<string | null>(null);
-
   // HR/Admin mobile profile review queue state
   const [reviews, setReviews] = useState<MobileProfileReviewItemDTO[]>([]);
   const [reviewsLoading, setReviewsLoading] = useState(false);
@@ -167,8 +139,16 @@ export function EmployeesPage({
   const [reviewBusy, setReviewBusy] = useState(false);
 
   const canWrite = user.permissions.includes('*') || user.permissions.includes('employees:write');
-  const canResetPwd = user.permissions.includes('*') || user.permissions.includes('auth:reset_password');
   const isHrOrAdmin = ['SuperAdmin', 'CompanyAdmin', 'HR'].includes(user.role);
+
+  function goToEmployee(e: EmployeeDTO, transfer = false) {
+    const base = `/teams/employees/${encodeURIComponent(e.id)}`;
+    if (onNavigate) {
+      onNavigate(transfer ? `${base}/transfer` : base);
+      return;
+    }
+    onOpenEmployeeInfo?.(e);
+  }
 
   const siteNameMap = useMemo(() => new Map(workSites.map((s) => [s.id, s.name])), [workSites]);
   const distinctDepartments = useMemo(() => {
@@ -380,53 +360,6 @@ export function EmployeesPage({
     }
   }
 
-  async function submitEmployeeUpdate(withReason?: string) {
-    if (!editTarget) return;
-    setEditBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      await api.updateEmployee(editTarget.id, {
-        role: editRole,
-        workSiteId: editSiteId,
-        assignedProjectIds:
-          editRole === 'ProjectAdmin' || editRole === 'ProjectManager' || activeRoleOptions.find((r) => r.key === editRole)?.projectScope === 'assigned'
-            ? editAssignedProjects
-            : [editSiteId],
-        employeeType: editEmployeeType,
-        contractorId: editEmployeeType === 'Contractor' ? editContractorId || null : null,
-        ...(withReason ? { projectMoveReason: withReason } : {}),
-      });
-      setNotice(`Updated role & project assignments for ${editTarget.fullName}.`);
-      setEditTarget(null);
-      setCustodyMovePrompt(null);
-      setProjectMoveReason('');
-      onRefresh();
-      void loadDirectory();
-    } catch (err) {
-      const apiErr = err as ApiError;
-      if (
-        (apiErr.code === 'CUSTODY_BLOCKED' || apiErr.code === 'CUSTODY_REASON_REQUIRED') &&
-        apiErr.outstandingAssets
-      ) {
-        setCustodyMovePrompt({
-          code: apiErr.code,
-          message: apiErr.message,
-          assets: apiErr.outstandingAssets,
-        });
-      } else {
-        setError(apiErr.message || 'Failed to update role/project assignment');
-      }
-    } finally {
-      setEditBusy(false);
-    }
-  }
-
-  async function handleSaveAssignment(e: FormEvent) {
-    e.preventDefault();
-    await submitEmployeeUpdate();
-  }
-
   async function handleExportEmployees() {
     setError(null);
     try {
@@ -447,53 +380,6 @@ export function EmployeesPage({
       URL.revokeObjectURL(url);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Export failed');
-    }
-  }
-
-  async function handleResetPassword(emp: EmployeeDTO) {
-    setResetBusyId(emp.id);
-    setError(null);
-    try {
-      const res = await api.resetEmployeePassword(emp.id);
-      setResetResult({
-        employeeName: emp.fullName,
-        employeeCode: res.employeeCode || emp.employeeCode,
-        temporaryPassword: res.temporaryPassword,
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Password reset failed');
-    } finally {
-      setResetBusyId(null);
-    }
-  }
-
-  async function openEmployeeDevices(emp: EmployeeDTO) {
-    setDeviceTarget(emp);
-    setDeviceRows([]);
-    setDevicesLoading(true);
-    setError(null);
-    try {
-      const res = await api.employeeSessions(emp.id);
-      setDeviceRows(res.devices);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load employee device sessions');
-    } finally {
-      setDevicesLoading(false);
-    }
-  }
-
-  async function handleRevokeEmployeeSession(sessionId: string) {
-    if (!deviceTarget) return;
-    setRevokingId(sessionId);
-    setError(null);
-    try {
-      await api.revokeEmployeeSession(deviceTarget.id, sessionId);
-      const res = await api.employeeSessions(deviceTarget.id);
-      setDeviceRows(res.devices);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to revoke session');
-    } finally {
-      setRevokingId(null);
     }
   }
 
@@ -575,7 +461,7 @@ export function EmployeesPage({
             <button
               type="button"
               className={styles.sortableHeaderBtn}
-              onClick={() => setDetailTarget(e)}
+              onClick={() => goToEmployee(e)}
             >
               {e.fullName}
             </button>
@@ -678,38 +564,37 @@ export function EmployeesPage({
       key: 'actions',
       header: t.actions,
       render: (e) => (
-        <div className={styles.actionRow}>
-          {onOpenEmployeeInfo && (
-            <Button size="sm" variant="secondary" onClick={() => onOpenEmployeeInfo(e)} title="Employee Information">
-              i
-            </Button>
-          )}
-          <Button size="sm" variant="secondary" onClick={() => setDetailTarget(e)}>
-            Details
-          </Button>
+        <div className={styles.iconActionGroup}>
+          <button
+            type="button"
+            className={styles.iconActionBtn}
+            title={lang === 'ar' ? 'عرض تفاصيل الموظف' : 'View employee details'}
+            aria-label={lang === 'ar' ? 'عرض تفاصيل الموظف' : 'View employee details'}
+            onClick={() => goToEmployee(e)}
+          >
+            <Eye size={15} aria-hidden="true" />
+          </button>
           {canWrite && (
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => {
-                setEditTarget(e);
-                setEditRole(e.role);
-                setEditEmployeeType(e.employeeType || 'TDC');
-                setEditContractorId(e.contractorId || '');
-                setEditSiteId(e.workSiteId || workSites[0]?.id || '');
-                setEditAssignedProjects(
-                  e.assignedProjectIds && e.assignedProjectIds.length > 0
-                    ? e.assignedProjectIds
-                    : e.workSiteId
-                      ? [e.workSiteId]
-                      : [],
-                );
-                setCustodyMovePrompt(null);
-                setProjectMoveReason('');
-              }}
-            >
-              Projects
-            </Button>
+            <>
+              <button
+                type="button"
+                className={styles.iconActionBtn}
+                title={lang === 'ar' ? 'نقل لمشروع آخر' : 'Transfer to another project'}
+                aria-label={lang === 'ar' ? 'نقل لمشروع آخر' : 'Transfer to another project'}
+                onClick={() => goToEmployee(e, true)}
+              >
+                <ArrowRightLeft size={15} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className={styles.iconActionBtn}
+                title={lang === 'ar' ? 'تعديل ملف الموظف' : 'Edit employee profile'}
+                aria-label={lang === 'ar' ? 'تعديل ملف الموظف' : 'Edit employee profile'}
+                onClick={() => goToEmployee(e)}
+              >
+                <Pencil size={15} aria-hidden="true" />
+              </button>
+            </>
           )}
         </div>
       ),
@@ -780,50 +665,7 @@ export function EmployeesPage({
     },
   ];
 
-  const deviceColumns: Column<SessionDeviceDTO>[] = [
-    {
-      key: 'device',
-      header: 'Device',
-      render: (d) => (
-        <div>
-          <div>{d.deviceLabel}</div>
-          <div className={styles.moduleMeta}>
-            {d.sessionKind === 'mobile' ? `Mobile · ${d.platform || 'device'}` : 'Web'} · {d.ipAddress}
-          </div>
-        </div>
-      ),
-    },
-    {
-      key: 'last',
-      header: 'Last Active (UTC)',
-      numeric: true,
-      render: (d) => <span className={styles.monoCell}>{formatUtcTimestamp(d.lastSeenAtUtc)}</span>,
-    },
-    {
-      key: 'status',
-      header: t.status,
-      render: (d) => (
-        <StatusText tone={d.revoked ? 'danger' : 'success'} label={d.revoked ? 'Revoked' : 'Active'} />
-      ),
-    },
-    {
-      key: 'act',
-      header: t.actions,
-      render: (d) =>
-        !d.revoked ? (
-          <Button
-            size="sm"
-            variant="danger"
-            disabled={revokingId === d.id}
-            onClick={() => void handleRevokeEmployeeSession(d.id)}
-          >
-            {t.revokeSession}
-          </Button>
-        ) : (
-          '—'
-        ),
-    },
-  ];
+
 
   const reviewColumns: Column<MobileProfileReviewItemDTO>[] = [
     {
@@ -1087,10 +929,7 @@ export function EmployeesPage({
                   <div className={styles.moduleMeta}>{t.emptyState}</div>
                 ) : (
                   pagedEmployees.map((e) => (
-                    <div
-                      key={e.id}
-                      className={`${styles.tileCard} ${detailTarget?.id === e.id ? styles.tileCardSelected : ''}`}
-                    >
+                    <div key={e.id} className={styles.tileCard}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                         <EmployeeAvatar name={e.fullName} photoUrl={e.processedPhotoUrl} photoStatus={e.photoStatus} size="sm" />
                         <div style={{ minWidth: 0, flex: 1 }}>
@@ -1106,38 +945,37 @@ export function EmployeesPage({
                       <div className={styles.moduleMeta}>
                         {canUnmaskPhone && e.mobile ? e.mobile : e.mobileMasked}
                       </div>
-                      <div className={styles.actionRow}>
-                        {onOpenEmployeeInfo && (
-                          <Button size="sm" variant="secondary" onClick={() => onOpenEmployeeInfo(e)} title="Employee Information">
-                            i
-                          </Button>
-                        )}
-                        <Button size="sm" variant="secondary" onClick={() => setDetailTarget(e)}>
-                          Details
-                        </Button>
+                      <div className={styles.iconActionGroup}>
+                        <button
+                          type="button"
+                          className={styles.iconActionBtn}
+                          title={lang === 'ar' ? 'عرض تفاصيل الموظف' : 'View employee details'}
+                          aria-label={lang === 'ar' ? 'عرض تفاصيل الموظف' : 'View employee details'}
+                          onClick={() => goToEmployee(e)}
+                        >
+                          <Eye size={15} aria-hidden="true" />
+                        </button>
                         {canWrite && (
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            onClick={() => {
-                              setEditTarget(e);
-                              setEditRole(e.role);
-                              setEditEmployeeType(e.employeeType || 'TDC');
-                              setEditContractorId(e.contractorId || '');
-                              setEditSiteId(e.workSiteId || workSites[0]?.id || '');
-                              setEditAssignedProjects(
-                                e.assignedProjectIds && e.assignedProjectIds.length > 0
-                                  ? e.assignedProjectIds
-                                  : e.workSiteId
-                                    ? [e.workSiteId]
-                                    : [],
-                              );
-                              setCustodyMovePrompt(null);
-                              setProjectMoveReason('');
-                            }}
-                          >
-                            Projects
-                          </Button>
+                          <>
+                            <button
+                              type="button"
+                              className={styles.iconActionBtn}
+                              title={lang === 'ar' ? 'نقل لمشروع آخر' : 'Transfer to another project'}
+                              aria-label={lang === 'ar' ? 'نقل لمشروع آخر' : 'Transfer to another project'}
+                              onClick={() => goToEmployee(e, true)}
+                            >
+                              <ArrowRightLeft size={15} aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              className={styles.iconActionBtn}
+                              title={lang === 'ar' ? 'تعديل ملف الموظف' : 'Edit employee profile'}
+                              aria-label={lang === 'ar' ? 'تعديل ملف الموظف' : 'Edit employee profile'}
+                              onClick={() => goToEmployee(e)}
+                            >
+                              <Pencil size={15} aria-hidden="true" />
+                            </button>
+                          </>
                         )}
                       </div>
                     </div>
@@ -1209,106 +1047,7 @@ export function EmployeesPage({
         )}
       </Card>
 
-      {detailTarget && (
-        <div
-          className={styles.drawerBackdrop}
-          onClick={() => setDetailTarget(null)}
-          role="dialog"
-          aria-modal="true"
-          aria-label="Employee Details"
-        >
-          <div className={styles.drawerPanel} onClick={(ev) => ev.stopPropagation()}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                <EmployeeAvatar
-                  name={detailTarget.fullName}
-                  photoUrl={detailTarget.processedPhotoUrl}
-                  photoStatus={detailTarget.photoStatus}
-                  size="md"
-                />
-                <div>
-                  <div style={{ fontWeight: 700, fontSize: 16 }}>{detailTarget.fullName}</div>
-                  {detailTarget.fullNameAr && <div className={styles.moduleMeta}>{detailTarget.fullNameAr}</div>}
-                  <div className={styles.moduleMeta}>
-                    {detailTarget.employeeCode || detailTarget.userId} · {detailTarget.email}
-                  </div>
-                </div>
-              </div>
-              <Button size="sm" variant="secondary" onClick={() => setDetailTarget(null)}>
-                Close
-              </Button>
-            </div>
 
-            <div className={styles.dbStatusRow}>
-              <span className={styles.moduleMeta}>Project</span>
-              <span>{detailTarget.workSiteName || siteNameMap.get(detailTarget.workSiteId) || detailTarget.workSiteId}</span>
-            </div>
-            <div className={styles.dbStatusRow}>
-              <span className={styles.moduleMeta}>Department / Role</span>
-              <span>{detailTarget.department} · {detailTarget.role}</span>
-            </div>
-            <div className={styles.dbStatusRow}>
-              <span className={styles.moduleMeta}>Personnel Type</span>
-              <span>{detailTarget.employeeType || 'TDC'}</span>
-            </div>
-            <div className={styles.dbStatusRow}>
-              <span className={styles.moduleMeta}>Iqama / National ID</span>
-              <span className={styles.monoCell}>
-                {canViewSensitive && detailTarget.nationalId ? detailTarget.nationalId : detailTarget.nationalIdMasked}
-              </span>
-            </div>
-            <div className={styles.dbStatusRow}>
-              <span className={styles.moduleMeta}>Mobile</span>
-              <span className={styles.monoCell}>
-                {canUnmaskPhone && detailTarget.mobile ? detailTarget.mobile : detailTarget.mobileMasked}
-              </span>
-            </div>
-            <div className={styles.dbStatusRow}>
-              <span className={styles.moduleMeta}>Designation</span>
-              <span>{detailTarget.designation || detailTarget.jobTitle || '—'}</span>
-            </div>
-            <div className={styles.dbStatusRow}>
-              <span className={styles.moduleMeta}>Consent</span>
-              <span className={styles.monoCell}>
-                {detailTarget.consentVersion} · {detailTarget.consentRecordedAtUtc.slice(0, 10)}
-              </span>
-            </div>
-
-            <div className={styles.actionRow}>
-              {(isHrOrAdmin || detailTarget.userId === user.userId) && (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() =>
-                    setPhotoTarget({
-                      userId: detailTarget.userId,
-                      name: detailTarget.fullName,
-                      currentPhotoUrl: detailTarget.processedPhotoUrl,
-                    })
-                  }
-                >
-                  Photo
-                </Button>
-              )}
-              {isHrOrAdmin && (
-                <Button size="sm" variant="secondary" onClick={() => void openEmployeeDevices(detailTarget)}>
-                  {t.employeeDevicesBtn}
-                </Button>
-              )}
-              {canResetPwd && (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={resetBusyId === detailTarget.id}
-                  onClick={() => void handleResetPassword(detailTarget)}
-                >
-                  {t.resetPasswordHr}
-                </Button>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
 
       <PdfViewerModal
         open={pdfOpen}
@@ -1432,155 +1171,7 @@ export function EmployeesPage({
         </form>
       </Modal>
 
-      <Modal
-        open={Boolean(editTarget)}
-        title={editTarget ? `Role & Project Assignments · ${editTarget.fullName}` : ''}
-        onClose={() => setEditTarget(null)}
-      >
-        {editTarget && (
-          <form className={styles.modalForm} onSubmit={handleSaveAssignment}>
-            <SelectField id="edit-role" label={t.role} value={editRole} onChange={(e) => setEditRole(e.target.value)}>
-              {activeRoleOptions.length > 0 ? (
-                activeRoleOptions.map((r) => (
-                  <option key={r.key} value={r.key}>
-                    {lang === 'ar' ? r.nameAr : r.nameEn}
-                  </option>
-                ))
-              ) : (
-                <>
-                  <option value="Employee">Employee</option>
-                  <option value="ProjectAdmin">ProjectAdmin</option>
-                  <option value="ProjectManager">ProjectManager</option>
-                  <option value="Manager">Manager</option>
-                  <option value="HR">HR</option>
-                  <option value="CompanyAdmin">CompanyAdmin</option>
-                </>
-              )}
-            </SelectField>
-            <div className={styles.twoCol}>
-              <SelectField id="edit-type" label="Personnel Type" value={editEmployeeType} onChange={(e) => setEditEmployeeType(e.target.value as 'TDC' | 'Contractor')}>
-                <option value="TDC">TDC Employee</option>
-                <option value="Contractor">Contractor Staff</option>
-              </SelectField>
-              {editEmployeeType === 'Contractor' && (
-                <SelectField id="edit-contractor" label="Contractor Company" value={editContractorId} onChange={(e) => setEditContractorId(e.target.value)}>
-                  <option value="">Select Contractor...</option>
-                  {contractors.map((c) => (
-                    <option key={c.id} value={c.id}>{c.companyName}</option>
-                  ))}
-                </SelectField>
-              )}
-            </div>
-            <SelectField id="edit-site" label="Primary Project / Site" value={editSiteId} onChange={(e) => setEditSiteId(e.target.value)}>
-              {workSites.map((ws) => (
-                <option key={ws.id} value={ws.id}>
-                  {ws.name}
-                </option>
-              ))}
-            </SelectField>
-            {(editRole === 'ProjectAdmin' || editRole === 'ProjectManager' || activeRoleOptions.find((r) => r.key === editRole)?.projectScope === 'assigned') && (
-              <div>
-                <div className={styles.sectionHeading}>Assigned Projects (Server-Enforced Scope)</div>
-                <div className={styles.dayGrid}>
-                  {workSites.map((ws) => (
-                    <label key={ws.id} className={styles.dayChip}>
-                      <input
-                        type="checkbox"
-                        checked={editAssignedProjects.includes(ws.id)}
-                        onChange={(e) =>
-                          setEditAssignedProjects((prev) =>
-                            e.target.checked ? [...prev, ws.id] : prev.filter((id) => id !== ws.id),
-                          )
-                        }
-                      />
-                      <span>{ws.name}</span>
-                    </label>
-                  ))}
-                </div>
-              </div>
-            )}
 
-            {custodyMovePrompt && (
-              <div className={styles.errorBox}>
-                <div style={{ fontWeight: 700, marginBottom: 4 }}>{custodyMovePrompt.message}</div>
-                <ul style={{ margin: '4px 0 8px 18px', fontSize: 12 }}>
-                  {custodyMovePrompt.assets.map((oa) => (
-                    <li key={oa.id}>
-                      <strong>{oa.assetTag}</strong> — {oa.description} ({oa.custodyNumber})
-                    </li>
-                  ))}
-                </ul>
-                {custodyMovePrompt.code === 'CUSTODY_REASON_REQUIRED' ? (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    <TextAreaField
-                      id="emp-move-reason"
-                      label="Project Move Reason (required by company policy)"
-                      value={projectMoveReason}
-                      onChange={(e) => setProjectMoveReason(e.target.value)}
-                    />
-                    <Button
-                      type="button"
-                      size="sm"
-                      disabled={editBusy || !projectMoveReason.trim()}
-                      onClick={() => void submitEmployeeUpdate(projectMoveReason.trim())}
-                    >
-                      Confirm Project Move with Reason
-                    </Button>
-                  </div>
-                ) : (
-                  <div style={{ fontSize: 12 }}>
-                    Return active asset custody from Deploy &amp; Handover before moving this employee to another project.
-                  </div>
-                )}
-              </div>
-            )}
-
-            <div className={styles.actionRow}>
-              <Button type="submit" disabled={editBusy}>
-                {editBusy ? 'Saving...' : t.save}
-              </Button>
-              <Button type="button" variant="secondary" onClick={() => setEditTarget(null)}>
-                {t.cancel}
-              </Button>
-            </div>
-          </form>
-        )}
-      </Modal>
-
-      <Modal open={Boolean(resetResult)} title={t.resetPasswordHr} onClose={() => setResetResult(null)}>
-        {resetResult && (
-          <div className={styles.modalForm}>
-            <p className={styles.moduleMeta}>
-              One-time temporary password issued for <strong>{resetResult.employeeName}</strong>
-              {resetResult.employeeCode ? ` (${resetResult.employeeCode})` : ''}. Existing active sessions have been revoked, and the employee will be forced to change this password on first sign-in.
-            </p>
-            <div className={styles.dbStatusRow}>
-              <span className={styles.moduleMeta}>Temporary Password</span>
-              <span className={styles.dbBadge}>{resetResult.temporaryPassword}</span>
-            </div>
-            <div className={styles.actionRow}>
-              <Button onClick={() => setResetResult(null)}>Done</Button>
-            </div>
-          </div>
-        )}
-      </Modal>
-
-      <Modal
-        open={Boolean(deviceTarget)}
-        title={deviceTarget ? `${t.employeeDevicesTitle} · ${deviceTarget.fullName}` : t.employeeDevicesTitle}
-        onClose={() => setDeviceTarget(null)}
-      >
-        <div className={styles.modalForm}>
-          <Table
-            columns={deviceColumns}
-            rows={deviceRows}
-            rowKey={(d) => d.id}
-            loading={devicesLoading}
-            loadingText={t.loading}
-            emptyText="No device sessions recorded for this employee."
-          />
-        </div>
-      </Modal>
 
       <Modal
         open={Boolean(activeReview)}

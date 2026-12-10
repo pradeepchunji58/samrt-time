@@ -1,67 +1,203 @@
-import { useCallback, useEffect, useState } from 'react';
-import { api } from '../../api/client';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import {
+  Activity,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Database,
+  ExternalLink,
+  FileSpreadsheet,
+  FolderLock,
+  Layers,
+  RefreshCw,
+} from 'lucide-react';
+import { api, type ApiError } from '../../api/client';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { SelectField, TextAreaField, TextField } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
-import { StatusText } from '../../components/ui/StatusText';
 import type { Lang } from '../../i18n/translations';
 import type {
+  ConnectionFailureType,
   ConnectionHealthState,
+  ConnectionItemKey,
+  ConnectionTestStepDTO,
   ConnectionTestTelemetry,
+  ConnectionsDiagnoseResponseDTO,
   DataConnectionsResponseDTO,
   DataMigrationReport,
   DbAdapterKind,
+  ItemCheckHistoryEntryDTO,
+  LiveConnectionChipDTO,
+  LiveConnectionsStatusDTO,
   Principal,
+  SafeSwitchVerificationDTO,
 } from '../../types/api';
 import styles from './DataConnectionsPage.module.css';
 
 interface Props {
   lang: Lang;
   user: Principal;
+  onNavigate?: (path: string) => void;
   onRefreshWorkspace?: () => Promise<void> | void;
 }
 
-function statusToTone(status?: ConnectionHealthState): 'success' | 'danger' | 'warning' {
-  if (status === 'connected') return 'success';
-  if (status === 'error') return 'danger';
-  return 'warning';
+interface ItemFeedback {
+  ok: boolean;
+  text: string;
+  errorType?: ConnectionFailureType;
+  advice?: string;
+  steps?: ConnectionTestStepDTO[];
 }
 
-function statusLabel(status: ConnectionHealthState | undefined, isAr: boolean): string {
+type TreeGroupId = 'databases' | 'cache' | 'mirrors';
+
+function dotClassForStatus(status?: ConnectionHealthState): string {
+  if (status === 'connected') return styles.dotConnected;
+  if (status === 'degraded') return styles.dotDegraded;
+  if (status === 'error') return styles.dotError;
+  return styles.dotOff;
+}
+
+function chipClassForStatus(status?: ConnectionHealthState): string {
+  if (status === 'connected') return styles.chipConnected;
+  if (status === 'degraded') return styles.chipDegraded;
+  if (status === 'error') return styles.chipError;
+  return styles.chipOff;
+}
+
+function chipStateClass(status?: ConnectionHealthState): string {
+  if (status === 'connected') return styles.chipStateConnected;
+  if (status === 'degraded') return styles.chipStateDegraded;
+  if (status === 'error') return styles.chipStateError;
+  return styles.chipStateOff;
+}
+
+function historyBadgeClass(status: ConnectionHealthState): string {
+  if (status === 'connected') return styles.badgeOk;
+  if (status === 'degraded') return styles.badgeWarn;
+  if (status === 'error') return styles.badgeErr;
+  return styles.badgeMuted;
+}
+
+function statusLabelText(status: ConnectionHealthState | undefined, isAr: boolean, itemKey?: ConnectionItemKey): string {
   if (status === 'connected') return isAr ? 'متصل' : 'Connected';
+  if (status === 'degraded') return isAr ? 'بطيء' : 'Slow';
   if (status === 'error') return isAr ? 'خطأ' : 'Error';
+  if (itemKey === 'redis') return isAr ? 'متوقف' : 'Cache off';
   return isAr ? 'غير مهيأ' : 'Not configured';
 }
 
-export function DataConnectionsPage({ lang, user, onRefreshWorkspace }: Props) {
+function formatStepName(step: ConnectionTestStepDTO['step'], isAr: boolean): string {
+  switch (step) {
+    case 'dns':
+      return isAr ? 'تحليل DNS' : 'DNS lookup';
+    case 'tcp':
+      return isAr ? 'اتصال TCP' : 'TCP connect';
+    case 'tls':
+      return isAr ? 'مصافحة TLS' : 'TLS handshake';
+    case 'auth':
+      return isAr ? 'المصادقة' : 'Authentication';
+    case 'ping':
+      return 'PING';
+    case 'write_read_del':
+      return 'SET / GET / DEL';
+    case 'select_1':
+      return 'SELECT 1';
+    case 'tx_write_rollback':
+      return isAr ? 'كتابة وتراجع المعاملة' : 'TX write + rollback';
+    case 'migrate':
+      return isAr ? 'ترحيل البنية' : 'Migrate schema';
+    case 'seed_copy':
+      return isAr ? 'نسخ/تهيئة السجلات' : 'Copy / seed core records';
+    case 'smoke_demo':
+      return isAr ? 'اختبار دخول DEMO' : 'DEMO login smoke test';
+    case 'smoke_tdc':
+      return isAr ? 'اختبار دخول TDC' : 'TDC login smoke test';
+    default:
+      return step;
+  }
+}
+
+function formatShortTime(iso?: string | null): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toISOString().replace('T', ' ').slice(0, 19) + 'Z';
+}
+
+function notifyHeaderStatusUpdated() {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('sa:connections-updated'));
+  }
+}
+
+export function DataConnectionsPage({ lang, user, onNavigate, onRefreshWorkspace }: Props) {
   const isAr = lang === 'ar';
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [data, setData] = useState<DataConnectionsResponseDTO | null>(null);
+  const [liveStatus, setLiveStatus] = useState<LiveConnectionsStatusDTO | null>(null);
 
-  // Primary DB state (secrets always start empty)
-  const [dbAdapter, setDbAdapter] = useState<DbAdapterKind>('memory');
+  // Tree navigation & expandable groups
+  const [selectedItem, setSelectedItem] = useState<ConnectionItemKey>('postgres');
+  const [hasInitializedSelection, setHasInitializedSelection] = useState(false);
+  const [expandedGroups, setExpandedGroups] = useState<Record<TreeGroupId, boolean>>({
+    databases: true,
+    cache: true,
+    mirrors: true,
+  });
+
+  // Database credentials (secrets always start blank!)
   const [mongoDb, setMongoDb] = useState('smart_attendance');
   const [mongoUri, setMongoUri] = useState('');
   const [postgresUri, setPostgresUri] = useState('');
+  const [postgresDirectUri, setPostgresDirectUri] = useState('');
   const [postgresHost, setPostgresHost] = useState('127.0.0.1');
   const [postgresPort, setPostgresPort] = useState('5432');
   const [postgresDatabase, setPostgresDatabase] = useState('smart_attendance');
   const [postgresUser, setPostgresUser] = useState('postgres');
   const [postgresPassword, setPostgresPassword] = useState('');
   const [postgresTls, setPostgresTls] = useState(false);
+  const [postgresAllowSelfSigned, setPostgresAllowSelfSigned] = useState(false);
+  const [postgresMaxConnections, setPostgresMaxConnections] = useState('10');
   const [mysqlHost, setMysqlHost] = useState('127.0.0.1');
   const [mysqlPort, setMysqlPort] = useState('3306');
   const [mysqlDatabase, setMysqlDatabase] = useState('time_db');
   const [mysqlUser, setMysqlUser] = useState('');
   const [mysqlPassword, setMysqlPassword] = useState('');
   const [mysqlTls, setMysqlTls] = useState(false);
-  const [dbFeedback, setDbFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const [dbFeedbackByItem, setDbFeedbackByItem] = useState<Partial<Record<DbAdapterKind, ItemFeedback>>>({});
+  const [switchVerification, setSwitchVerification] = useState<SafeSwitchVerificationDTO | null>(null);
   const [dbBusy, setDbBusy] = useState(false);
   const [confirmSwitchOpen, setConfirmSwitchOpen] = useState(false);
 
-  // Migration state
+  // Redis credentials & state (url/password start blank!)
+  const [redisEnabled, setRedisEnabled] = useState(false);
+  const [redisUrl, setRedisUrl] = useState('');
+  const [redisHost, setRedisHost] = useState('127.0.0.1');
+  const [redisPort, setRedisPort] = useState('6379');
+  const [redisDb, setRedisDb] = useState('0');
+  const [redisPassword, setRedisPassword] = useState('');
+  const [redisTls, setRedisTls] = useState(false);
+  const [redisAllowSelfSigned, setRedisAllowSelfSigned] = useState(false);
+  const [redisFeedback, setRedisFeedback] = useState<ItemFeedback | null>(null);
+  const [redisBusy, setRedisBusy] = useState(false);
+
+  // Google Sheets mirror state (privateKeyJson starts blank!)
+  const [sheetsEnabled, setSheetsEnabled] = useState(false);
+  const [sheetsSpreadsheetId, setSheetsSpreadsheetId] = useState('');
+  const [sheetsEmail, setSheetsEmail] = useState('');
+  const [sheetsPrivateKeyJson, setSheetsPrivateKeyJson] = useState('');
+  const [sheetsTabPrefix, setSheetsTabPrefix] = useState('SmartTime_');
+  const [sheetsSyncInterval, setSheetsSyncInterval] = useState('15');
+  const [sheetsFeedback, setSheetsFeedback] = useState<ItemFeedback | null>(null);
+  const [sheetsBusy, setSheetsBusy] = useState(false);
+
+  // MongoDB <-> PostgreSQL Migration & Diagnostics
+  const [migOpen, setMigOpen] = useState(false);
   const [migDirection, setMigDirection] = useState<'mongo_to_postgres' | 'postgres_to_mongo'>('mongo_to_postgres');
   const [migUseActive, setMigUseActive] = useState(true);
   const [migBusy, setMigBusy] = useState(false);
@@ -71,56 +207,52 @@ export function DataConnectionsPage({ lang, user, onRefreshWorkspace }: Props) {
   const [reauthPassword, setReauthPassword] = useState('');
   const [reauthError, setReauthError] = useState<string | null>(null);
 
-  // Redis state (password/url always start blank)
-  const [redisEnabled, setRedisEnabled] = useState(false);
-  const [redisUrl, setRedisUrl] = useState('');
-  const [redisHost, setRedisHost] = useState('127.0.0.1');
-  const [redisPort, setRedisPort] = useState('6379');
-  const [redisDb, setRedisDb] = useState('0');
-  const [redisPassword, setRedisPassword] = useState('');
-  const [redisTls, setRedisTls] = useState(false);
-  const [redisFeedback, setRedisFeedback] = useState<{ ok: boolean; text: string } | null>(null);
-  const [redisBusy, setRedisBusy] = useState(false);
+  const [diagOpen, setDiagOpen] = useState(false);
+  const [diagBusy, setDiagBusy] = useState(false);
+  const [diagError, setDiagError] = useState<string | null>(null);
+  const [diagReport, setDiagReport] = useState<ConnectionsDiagnoseResponseDTO | null>(null);
 
-  // Google Sheets mirror state (privateKeyJson starts blank)
-  const [sheetsEnabled, setSheetsEnabled] = useState(false);
-  const [sheetsSpreadsheetId, setSheetsSpreadsheetId] = useState('');
-  const [sheetsEmail, setSheetsEmail] = useState('');
-  const [sheetsPrivateKeyJson, setSheetsPrivateKeyJson] = useState('');
-  const [sheetsTabPrefix, setSheetsTabPrefix] = useState('SmartTime_');
-  const [sheetsSyncInterval, setSheetsSyncInterval] = useState('15');
-  const [sheetsFeedback, setSheetsFeedback] = useState<{ ok: boolean; text: string } | null>(null);
-  const [sheetsBusy, setSheetsBusy] = useState(false);
+  const syncFromResponse = useCallback(
+    (res: DataConnectionsResponseDTO) => {
+      setData(res);
+      if (res.liveStatus) setLiveStatus(res.liveStatus);
+      const cfg = res.config;
+      if (!hasInitializedSelection) {
+        const active = (res.activeAdapter || cfg?.dbAdapter || 'memory') as ConnectionItemKey;
+        setSelectedItem(active);
+        setHasInitializedSelection(true);
+      }
+      if (!cfg) return;
 
-  const syncFromConfig = useCallback((res: DataConnectionsResponseDTO) => {
-    setData(res);
-    const cfg = res.config;
-    if (!cfg) return;
-    setDbAdapter(cfg.dbAdapter || res.activeAdapter || 'memory');
-    setMongoDb(cfg.mongoDb || 'smart_attendance');
-    setPostgresHost(cfg.postgresHost || '127.0.0.1');
-    setPostgresPort(String(cfg.postgresPort || 5432));
-    setPostgresDatabase(cfg.postgresDatabase || 'smart_attendance');
-    setPostgresUser(cfg.postgresUser || 'postgres');
-    setPostgresTls(Boolean(cfg.postgresTls));
-    setMysqlHost(cfg.mysqlHost || '127.0.0.1');
-    setMysqlPort(String(cfg.mysqlPort || 3306));
-    setMysqlDatabase(cfg.mysqlDatabase || 'time_db');
-    setMysqlUser(cfg.mysqlUser || '');
-    setMysqlTls(Boolean(cfg.mysqlTls));
+      setMongoDb(cfg.mongoDb || 'smart_attendance');
+      setPostgresHost(cfg.postgresHost || '127.0.0.1');
+      setPostgresPort(String(cfg.postgresPort || 5432));
+      setPostgresDatabase(cfg.postgresDatabase || 'smart_attendance');
+      setPostgresUser(cfg.postgresUser || 'postgres');
+      setPostgresTls(Boolean(cfg.postgresTls));
+      setPostgresAllowSelfSigned(Boolean(cfg.postgresAllowSelfSigned));
+      setPostgresMaxConnections(String(cfg.postgresMaxConnections || 10));
+      setMysqlHost(cfg.mysqlHost || '127.0.0.1');
+      setMysqlPort(String(cfg.mysqlPort || 3306));
+      setMysqlDatabase(cfg.mysqlDatabase || 'time_db');
+      setMysqlUser(cfg.mysqlUser || '');
+      setMysqlTls(Boolean(cfg.mysqlTls));
 
-    setRedisEnabled(Boolean(cfg.redisEnabled));
-    setRedisHost(cfg.redisHost || '127.0.0.1');
-    setRedisPort(String(cfg.redisPort || 6379));
-    setRedisDb(String(cfg.redisDb ?? 0));
-    setRedisTls(Boolean(cfg.redisTls));
+      setRedisEnabled(Boolean(cfg.redisEnabled));
+      setRedisHost(cfg.redisHost || '127.0.0.1');
+      setRedisPort(String(cfg.redisPort || 6379));
+      setRedisDb(String(cfg.redisDb ?? 0));
+      setRedisTls(Boolean(cfg.redisTls));
+      setRedisAllowSelfSigned(Boolean(cfg.redisAllowSelfSigned));
 
-    setSheetsEnabled(Boolean(cfg.sheetsEnabled));
-    setSheetsSpreadsheetId(cfg.sheetsSpreadsheetId || '');
-    setSheetsEmail(cfg.sheetsServiceAccountEmail || '');
-    setSheetsTabPrefix(cfg.sheetsTabPrefix || 'SmartTime_');
-    setSheetsSyncInterval(String(cfg.sheetsSyncIntervalMinutes ?? 15));
-  }, []);
+      setSheetsEnabled(Boolean(cfg.sheetsEnabled));
+      setSheetsSpreadsheetId(cfg.sheetsSpreadsheetId || '');
+      setSheetsEmail(cfg.sheetsServiceAccountEmail || '');
+      setSheetsTabPrefix(cfg.sheetsTabPrefix || 'SmartTime_');
+      setSheetsSyncInterval(String(cfg.sheetsSyncIntervalMinutes ?? 15));
+    },
+    [hasInitializedSelection],
+  );
 
   const loadConnections = useCallback(async () => {
     if (user.role !== 'SuperAdmin') {
@@ -131,17 +263,33 @@ export function DataConnectionsPage({ lang, user, onRefreshWorkspace }: Props) {
     setLoadError(null);
     try {
       const res = await api.getDataConnections();
-      syncFromConfig(res);
+      syncFromResponse(res);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Failed to load data connections');
     } finally {
       setLoading(false);
     }
-  }, [user.role, syncFromConfig]);
+  }, [user.role, syncFromResponse]);
 
   useEffect(() => {
     void loadConnections();
   }, [loadConnections]);
+
+  // Keep status bar & check histories synced with the server 30s background monitor
+  useEffect(() => {
+    if (user.role !== 'SuperAdmin') return;
+    const timer = window.setInterval(() => {
+      void (async () => {
+        try {
+          const res = await api.getDataConnections();
+          syncFromResponse(res);
+        } catch {
+          // Preserve current snapshot if transient poll fails
+        }
+      })();
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [user.role, syncFromResponse]);
 
   if (user.role !== 'SuperAdmin') {
     return (
@@ -155,91 +303,458 @@ export function DataConnectionsPage({ lang, user, onRefreshWorkspace }: Props) {
     );
   }
 
-  const buildDatabasePayload = (applyImmediately = false): Record<string, unknown> => ({
-    adapter: dbAdapter,
-    applyImmediately,
-    mongoDb: mongoDb.trim() || 'smart_attendance',
-    ...(mongoUri.trim() ? { mongoUri: mongoUri.trim() } : {}),
-    ...(postgresUri.trim() ? { postgresUri: postgresUri.trim() } : {}),
-    postgresHost: postgresHost.trim() || undefined,
-    postgresPort: Number(postgresPort) || 5432,
-    postgresDatabase: postgresDatabase.trim() || 'smart_attendance',
-    postgresUser: postgresUser.trim() || undefined,
-    ...(postgresPassword ? { postgresPassword } : {}),
-    postgresTls,
-    mysqlHost: mysqlHost.trim() || undefined,
-    mysqlPort: Number(mysqlPort) || 3306,
-    mysqlDatabase: mysqlDatabase.trim() || 'time_db',
-    mysqlUser: mysqlUser.trim() || undefined,
-    ...(mysqlPassword ? { mysqlPassword } : {}),
-    mysqlTls,
-  });
+  async function handleManualRefresh() {
+    setRefreshing(true);
+    setLoadError(null);
+    try {
+      const refreshed = await api.refreshDataConnections();
+      setLiveStatus(refreshed.liveStatus);
+      setData((prev) => ({
+        activeAdapter: refreshed.activeAdapter,
+        activeDatabase: refreshed.activeDatabase,
+        activeSchema: refreshed.activeSchema,
+        schemaVersion: refreshed.schemaVersion,
+        previousAdapter: prev?.previousAdapter ?? refreshed.config?.previousDbAdapter ?? null,
+        config: refreshed.config,
+        cacheStats: refreshed.cacheStats,
+        circuitBreaker: refreshed.circuitBreaker ?? prev?.circuitBreaker,
+        collectionCounts: prev?.collectionCounts ?? {},
+        liveStatus: refreshed.liveStatus,
+      }));
+      notifyHeaderStatusUpdated();
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Refresh check failed');
+    } finally {
+      setRefreshing(false);
+    }
+  }
 
-  async function handleSaveDatabase(applyImmediately: boolean) {
+  const isDbItem =
+    selectedItem === 'mongo' ||
+    selectedItem === 'postgres' ||
+    selectedItem === 'mysql' ||
+    selectedItem === 'memory';
+  const activeDbAdapter: DbAdapterKind = (liveStatus?.activeAdapter || data?.activeAdapter || 'memory') as DbAdapterKind;
+  const selectedDbAdapter: DbAdapterKind = isDbItem ? (selectedItem as DbAdapterKind) : activeDbAdapter;
+
+  const buildDatabasePayloadFor = (adapter: DbAdapterKind): Record<string, unknown> => {
+    if (adapter === 'mongo') {
+      return {
+        adapter: 'mongo',
+        mongoDb: mongoDb.trim() || 'smart_attendance',
+        ...(mongoUri.trim() ? { mongoUri: mongoUri.trim() } : {}),
+      };
+    }
+    if (adapter === 'postgres') {
+      return {
+        adapter: 'postgres',
+        ...(postgresUri.trim() ? { postgresUri: postgresUri.trim() } : {}),
+        ...(postgresDirectUri.trim() ? { postgresDirectUri: postgresDirectUri.trim() } : {}),
+        postgresHost: postgresHost.trim() || undefined,
+        postgresPort: Number(postgresPort) || 5432,
+        postgresDatabase: postgresDatabase.trim() || 'smart_attendance',
+        postgresUser: postgresUser.trim() || undefined,
+        ...(postgresPassword ? { postgresPassword } : {}),
+        postgresTls,
+        postgresAllowSelfSigned,
+        postgresMaxConnections: Math.max(1, Number(postgresMaxConnections) || 10),
+      };
+    }
+    if (adapter === 'mysql') {
+      return {
+        adapter: 'mysql',
+        mysqlHost: mysqlHost.trim() || undefined,
+        mysqlPort: Number(mysqlPort) || 3306,
+        mysqlDatabase: mysqlDatabase.trim() || 'time_db',
+        mysqlUser: mysqlUser.trim() || undefined,
+        ...(mysqlPassword ? { mysqlPassword } : {}),
+        mysqlTls,
+      };
+    }
+    return { adapter: 'memory' };
+  };
+
+  function setDbItemFeedback(adapter: DbAdapterKind, fb: ItemFeedback | null) {
+    setDbFeedbackByItem((prev) => {
+      const next = { ...prev };
+      if (!fb) delete next[adapter];
+      else next[adapter] = fb;
+      return next;
+    });
+  }
+
+  async function handleSaveDatabaseOnly(adapter: DbAdapterKind) {
     setDbBusy(true);
-    setDbFeedback(null);
+    setDbItemFeedback(adapter, null);
     setConfirmSwitchOpen(false);
     try {
-      const res = await api.saveDataConnection('database', buildDatabasePayload(applyImmediately));
-      setMongoUri('');
-      setPostgresUri('');
-      setPostgresPassword('');
-      setMysqlPassword('');
-      setDbFeedback({
+      const res = await api.saveDataConnection('database', buildDatabasePayloadFor(adapter));
+      if (adapter === 'mongo') setMongoUri('');
+      if (adapter === 'postgres') {
+        setPostgresUri('');
+        setPostgresDirectUri('');
+        setPostgresPassword('');
+      }
+      if (adapter === 'mysql') setMysqlPassword('');
+      if (res.liveStatus) setLiveStatus(res.liveStatus);
+      setDbItemFeedback(adapter, {
         ok: true,
-        text: applyImmediately
-          ? isAr
-            ? `تم حفظ الإعدادات وتبديل محرك قاعدة البيانات النشط إلى ${res.activeAdapter}.`
-            : `Saved and switched active database engine to ${res.activeAdapter} (${res.activeDatabase}).`
-          : isAr
-            ? 'تم حفظ إعدادات قاعدة البيانات مشفرة على الخادم.'
-            : 'Database connection configuration saved encrypted on the server.',
+        text: isAr
+          ? 'تم حفظ بيانات الاتصال مشفرة على الخادم دون تبديل قاعدة البيانات النشطة. استخدم "اختبار الاتصال" ثم "التحقق والتبديل".'
+          : 'Credentials saved encrypted on server. Active primary database was NOT switched yet — use Test connection, then Verify and switch.',
       });
       await loadConnections();
-      if (applyImmediately && onRefreshWorkspace) {
+      notifyHeaderStatusUpdated();
+    } catch (err) {
+      const apiErr = err as ApiError;
+      setDbItemFeedback(adapter, {
+        ok: false,
+        text: apiErr.message || 'Failed to save database configuration',
+        errorType: apiErr.errorType,
+        advice: apiErr.advice,
+      });
+    } finally {
+      setDbBusy(false);
+    }
+  }
+
+  async function handleTestDatabase(adapter: DbAdapterKind) {
+    setDbBusy(true);
+    setDbItemFeedback(adapter, null);
+    try {
+      const res = await api.testDataConnection('database', buildDatabasePayloadFor(adapter));
+      if (res.liveStatus) setLiveStatus(res.liveStatus);
+      setDbItemFeedback(adapter, {
+        ok: res.ok,
+        text: res.message,
+        errorType: res.errorType,
+        advice: res.advice,
+        steps: res.steps,
+      });
+      await loadConnections();
+      notifyHeaderStatusUpdated();
+    } catch (err) {
+      const apiErr = err as ApiError;
+      setDbItemFeedback(adapter, {
+        ok: false,
+        text: apiErr.message || 'Database connection test failed',
+        errorType: apiErr.errorType,
+        advice: apiErr.advice,
+      });
+    } finally {
+      setDbBusy(false);
+    }
+  }
+
+  async function handleVerifyAndSwitchDatabase(adapter: DbAdapterKind) {
+    setDbBusy(true);
+    setDbItemFeedback(adapter, null);
+    setSwitchVerification(null);
+    setConfirmSwitchOpen(false);
+    try {
+      const res = await api.verifyAndSwitchDatabase(buildDatabasePayloadFor(adapter));
+      if (adapter === 'mongo') setMongoUri('');
+      if (adapter === 'postgres') {
+        setPostgresUri('');
+        setPostgresDirectUri('');
+        setPostgresPassword('');
+      }
+      if (adapter === 'mysql') setMysqlPassword('');
+      setSwitchVerification(res.verification);
+      if (res.liveStatus) setLiveStatus(res.liveStatus);
+      setDbItemFeedback(adapter, {
+        ok: true,
+        text: res.message,
+        steps: res.verification.steps,
+      });
+      await loadConnections();
+      notifyHeaderStatusUpdated();
+      if (onRefreshWorkspace) {
         await onRefreshWorkspace();
       }
     } catch (err) {
-      setDbFeedback({ ok: false, text: err instanceof Error ? err.message : 'Failed to save database configuration' });
-    } finally {
-      setDbBusy(false);
-    }
-  }
-
-  async function handleTestDatabase() {
-    setDbBusy(true);
-    setDbFeedback(null);
-    try {
-      const res = await api.testDataConnection('database', buildDatabasePayload(false));
-      setDbFeedback({ ok: res.ok, text: res.message });
-      await loadConnections();
-    } catch (err) {
-      setDbFeedback({ ok: false, text: err instanceof Error ? err.message : 'Database connection test failed' });
-    } finally {
-      setDbBusy(false);
-    }
-  }
-
-  async function handleClearDatabase() {
-    setDbBusy(true);
-    setDbFeedback(null);
-    try {
-      await api.clearDataConnection('database');
-      setMongoUri('');
-      setPostgresUri('');
-      setPostgresPassword('');
-      setMysqlPassword('');
-      setDbFeedback({
-        ok: true,
-        text: isAr
-          ? 'تم مسح بيانات اتصال قاعدة البيانات والعودة إلى التخزين المؤقت بالذاكرة.'
-          : 'Cleared saved database credentials and reverted to In-Memory storage.',
+      const apiErr = err as ApiError;
+      if (apiErr.verification) setSwitchVerification(apiErr.verification);
+      setDbItemFeedback(adapter, {
+        ok: false,
+        text: apiErr.message || 'Verify and switch failed — previous database remains active.',
+        errorType: apiErr.errorType,
+        advice: apiErr.advice,
+        steps: apiErr.verification?.steps,
       });
       await loadConnections();
-    } catch (err) {
-      setDbFeedback({ ok: false, text: err instanceof Error ? err.message : 'Failed to clear database config' });
+      notifyHeaderStatusUpdated();
     } finally {
       setDbBusy(false);
+    }
+  }
+
+  async function handleSwitchBackDatabase(currentSelected: DbAdapterKind) {
+    setDbBusy(true);
+    setDbItemFeedback(currentSelected, null);
+    try {
+      const res = await api.switchBackDatabase();
+      setSwitchVerification(null);
+      if (res.liveStatus) setLiveStatus(res.liveStatus);
+      setDbItemFeedback(res.activeAdapter, {
+        ok: true,
+        text: res.message,
+      });
+      setSelectedItem(res.activeAdapter);
+      await loadConnections();
+      notifyHeaderStatusUpdated();
+      if (onRefreshWorkspace) {
+        await onRefreshWorkspace();
+      }
+    } catch (err) {
+      const apiErr = err as ApiError;
+      setDbItemFeedback(currentSelected, {
+        ok: false,
+        text: apiErr.message || 'Switch back failed',
+        errorType: apiErr.errorType,
+        advice: apiErr.advice,
+      });
+    } finally {
+      setDbBusy(false);
+    }
+  }
+
+  async function handleClearDatabase(adapter: DbAdapterKind) {
+    setDbBusy(true);
+    setDbItemFeedback(adapter, null);
+    setSwitchVerification(null);
+    setConfirmSwitchOpen(false);
+    try {
+      const res = await api.clearDataConnection('database', adapter);
+      if (adapter === 'mongo') setMongoUri('');
+      if (adapter === 'postgres') {
+        setPostgresUri('');
+        setPostgresDirectUri('');
+        setPostgresPassword('');
+        setPostgresAllowSelfSigned(false);
+      }
+      if (adapter === 'mysql') setMysqlPassword('');
+      if (res.liveStatus) setLiveStatus(res.liveStatus);
+      setDbItemFeedback(adapter, {
+        ok: true,
+        text: isAr
+          ? `تم مسح إعدادات ${adapter} بنجاح.`
+          : `Cleared saved ${adapter} configuration${res.activeAdapter === 'memory' && activeDbAdapter === adapter ? ' and reverted active database to Memory.' : '.'}`,
+      });
+      await loadConnections();
+      notifyHeaderStatusUpdated();
+    } catch (err) {
+      setDbItemFeedback(adapter, {
+        ok: false,
+        text: err instanceof Error ? err.message : 'Failed to clear database config',
+      });
+    } finally {
+      setDbBusy(false);
+    }
+  }
+
+  const buildRedisPayload = (enabledOverride?: boolean) => ({
+    enabled: enabledOverride !== undefined ? enabledOverride : redisEnabled,
+    ...(redisUrl.trim() ? { url: redisUrl.trim() } : {}),
+    host: redisHost.trim() || undefined,
+    port: Number(redisPort) || 6379,
+    db: Number(redisDb) || 0,
+    ...(redisPassword ? { password: redisPassword } : {}),
+    tls: redisTls,
+    allowSelfSigned: redisAllowSelfSigned,
+  });
+
+  async function handleToggleRedisEnabled() {
+    const nextEnabled = !redisEnabled;
+    setRedisEnabled(nextEnabled);
+    setRedisBusy(true);
+    setRedisFeedback(null);
+    try {
+      const res = await api.saveDataConnection('redis', buildRedisPayload(nextEnabled));
+      if (res.liveStatus) setLiveStatus(res.liveStatus);
+      setRedisFeedback({
+        ok: !nextEnabled || Boolean(res.cacheStats?.connected),
+        text: !nextEnabled
+          ? isAr
+            ? 'تم إيقاف ذاكرة Redis المؤقتة مع الاحتفاظ ببيانات الاتصال المشفرة.'
+            : 'Redis cache switched off; saved encrypted credentials preserved.'
+          : res.cacheStats?.connected
+            ? isAr
+              ? 'تم تشغيل Redis والاتصال نشط الآن.'
+              : `Redis cache enabled and connected (${res.cacheStats.latencyMs ?? 0}ms).`
+            : isAr
+              ? 'تم تشغيل Redis، يتعذر الوصول حالياً — يتم استخدام التراجع التلقائي.'
+              : `Redis enabled; ${res.cacheStats?.lastError ? `${res.cacheStats.lastError} — ` : ''}using fallback.`,
+      });
+      await loadConnections();
+      notifyHeaderStatusUpdated();
+    } catch (err) {
+      setRedisEnabled(!nextEnabled);
+      const apiErr = err as ApiError;
+      setRedisFeedback({
+        ok: false,
+        text: apiErr.message || 'Failed to update Redis switch',
+        errorType: apiErr.errorType,
+        advice: apiErr.advice,
+      });
+    } finally {
+      setRedisBusy(false);
+    }
+  }
+
+  async function handleSaveRedis() {
+    setRedisBusy(true);
+    setRedisFeedback(null);
+    try {
+      const res = await api.saveDataConnection('redis', buildRedisPayload());
+      setRedisUrl('');
+      setRedisPassword('');
+      if (res.liveStatus) setLiveStatus(res.liveStatus);
+      setRedisFeedback({
+        ok: Boolean(res.cacheStats?.connected || !redisEnabled),
+        text: !redisEnabled
+          ? isAr
+            ? 'تم حفظ إعدادات Redis (متوقف حالياً).'
+            : 'Redis credentials saved encrypted on server (cache currently switched off).'
+          : res.cacheStats?.connected
+            ? isAr
+              ? 'تم حفظ إعدادات Redis والاتصال نشط الآن.'
+              : `Redis configuration saved and connected (${res.cacheStats.latencyMs ?? 0}ms).`
+            : isAr
+              ? 'تم حفظ الإعدادات. تعذر الوصول إلى Redis — يتم استخدام قاعدة البيانات/الذاكرة تلقائياً.'
+              : `Redis settings saved. ${res.cacheStats?.lastError ? `Offline (${res.cacheStats.lastError}) — ` : ''}Using fallback.`,
+      });
+      await loadConnections();
+      notifyHeaderStatusUpdated();
+    } catch (err) {
+      const apiErr = err as ApiError;
+      setRedisFeedback({
+        ok: false,
+        text: apiErr.message || 'Failed to save Redis settings',
+        errorType: apiErr.errorType,
+        advice: apiErr.advice,
+      });
+    } finally {
+      setRedisBusy(false);
+    }
+  }
+
+  async function handleTestRedis() {
+    setRedisBusy(true);
+    setRedisFeedback(null);
+    try {
+      const res = await api.testDataConnection('redis', buildRedisPayload());
+      if (res.liveStatus) setLiveStatus(res.liveStatus);
+      setRedisFeedback({
+        ok: res.ok,
+        text: res.message,
+        errorType: res.errorType,
+        advice: res.advice,
+        steps: res.steps,
+      });
+      await loadConnections();
+      notifyHeaderStatusUpdated();
+    } catch (err) {
+      const apiErr = err as ApiError;
+      setRedisFeedback({
+        ok: false,
+        text: apiErr.message || 'Redis test failed',
+        errorType: apiErr.errorType,
+        advice: apiErr.advice,
+      });
+    } finally {
+      setRedisBusy(false);
+    }
+  }
+
+  async function handleClearRedis() {
+    setRedisBusy(true);
+    setRedisFeedback(null);
+    try {
+      const res = await api.clearDataConnection('redis');
+      setRedisUrl('');
+      setRedisPassword('');
+      setRedisAllowSelfSigned(false);
+      if (res.liveStatus) setLiveStatus(res.liveStatus);
+      setRedisFeedback({
+        ok: true,
+        text: isAr
+          ? 'تم مسح إعدادات Redis والعودة للتخزين بالذاكرة.'
+          : 'Cleared Redis credentials; cache switched off.',
+      });
+      await loadConnections();
+      notifyHeaderStatusUpdated();
+    } catch (err) {
+      setRedisFeedback({ ok: false, text: err instanceof Error ? err.message : 'Failed to clear Redis settings' });
+    } finally {
+      setRedisBusy(false);
+    }
+  }
+
+  const buildSheetsPayload = () => ({
+    enabled: sheetsEnabled,
+    spreadsheetId: sheetsSpreadsheetId.trim() || undefined,
+    serviceAccountEmail: sheetsEmail.trim() || undefined,
+    ...(sheetsPrivateKeyJson.trim() ? { privateKeyJson: sheetsPrivateKeyJson.trim() } : {}),
+    tabPrefix: sheetsTabPrefix.trim() || 'SmartTime_',
+    syncIntervalMinutes: Math.max(1, Number(sheetsSyncInterval) || 15),
+  });
+
+  async function handleSaveSheets() {
+    setSheetsBusy(true);
+    setSheetsFeedback(null);
+    try {
+      const res = await api.saveDataConnection('google_sheets', buildSheetsPayload());
+      setSheetsPrivateKeyJson('');
+      if (res.liveStatus) setLiveStatus(res.liveStatus);
+      setSheetsFeedback({
+        ok: true,
+        text: isAr
+          ? 'تم حفظ إعدادات مزامنة Google Sheets مشفرة على الخادم.'
+          : 'Google Sheets mirror settings saved encrypted on the server.',
+      });
+      await loadConnections();
+      notifyHeaderStatusUpdated();
+    } catch (err) {
+      setSheetsFeedback({ ok: false, text: err instanceof Error ? err.message : 'Failed to save Google Sheets config' });
+    } finally {
+      setSheetsBusy(false);
+    }
+  }
+
+  async function handleTestSheets() {
+    setSheetsBusy(true);
+    setSheetsFeedback(null);
+    try {
+      const res = await api.testDataConnection('google_sheets', buildSheetsPayload());
+      if (res.liveStatus) setLiveStatus(res.liveStatus);
+      setSheetsFeedback({ ok: res.ok, text: res.message });
+      await loadConnections();
+      notifyHeaderStatusUpdated();
+    } catch (err) {
+      setSheetsFeedback({ ok: false, text: err instanceof Error ? err.message : 'Google Sheets test failed' });
+    } finally {
+      setSheetsBusy(false);
+    }
+  }
+
+  async function handleClearSheets() {
+    setSheetsBusy(true);
+    setSheetsFeedback(null);
+    try {
+      const res = await api.clearDataConnection('google_sheets');
+      setSheetsPrivateKeyJson('');
+      if (res.liveStatus) setLiveStatus(res.liveStatus);
+      setSheetsFeedback({
+        ok: true,
+        text: isAr ? 'تم مسح إعدادات Google Sheets.' : 'Cleared Google Sheets mirror configuration.',
+      });
+      await loadConnections();
+      notifyHeaderStatusUpdated();
+    } catch (err) {
+      setSheetsFeedback({ ok: false, text: err instanceof Error ? err.message : 'Failed to clear Google Sheets config' });
+    } finally {
+      setSheetsBusy(false);
     }
   }
 
@@ -280,796 +795,1392 @@ export function DataConnectionsPage({ lang, user, onRefreshWorkspace }: Props) {
     }
   }
 
-  const buildRedisPayload = () => ({
-    enabled: redisEnabled,
-    ...(redisUrl.trim() ? { url: redisUrl.trim() } : {}),
-    host: redisHost.trim() || undefined,
-    port: Number(redisPort) || 6379,
-    db: Number(redisDb) || 0,
-    ...(redisPassword ? { password: redisPassword } : {}),
-    tls: redisTls,
-  });
-
-  async function handleSaveRedis() {
-    setRedisBusy(true);
-    setRedisFeedback(null);
+  async function handleRunDiagnostics() {
+    setDiagBusy(true);
+    setDiagError(null);
     try {
-      const res = await api.saveDataConnection('redis', buildRedisPayload());
-      setRedisUrl('');
-      setRedisPassword('');
-      setRedisFeedback({
-        ok: true,
-        text:
-          res.cacheStats?.connected
-            ? isAr
-              ? 'تم حفظ إعدادات Redis والاتصال نشط الآن.'
-              : `Redis configuration saved and connected (${res.cacheStats.latencyMs ?? 0}ms).`
-            : isAr
-              ? 'تم حفظ الإعدادات. في حال تعذر الوصول إلى Redis سيعمل التخزين المؤقت بالذاكرة تلقائياً.'
-              : 'Redis settings saved. Cache falls back to in-memory automatically if Redis is unreachable.',
-      });
+      const rep = await api.diagnoseConnections(true);
+      setDiagReport(rep);
       await loadConnections();
+      notifyHeaderStatusUpdated();
     } catch (err) {
-      setRedisFeedback({ ok: false, text: err instanceof Error ? err.message : 'Failed to save Redis settings' });
+      setDiagError(err instanceof Error ? err.message : 'Diagnostics probe failed');
     } finally {
-      setRedisBusy(false);
-    }
-  }
-
-  async function handleTestRedis() {
-    setRedisBusy(true);
-    setRedisFeedback(null);
-    try {
-      const res = await api.testDataConnection('redis', buildRedisPayload());
-      setRedisFeedback({ ok: res.ok, text: res.message });
-      await loadConnections();
-    } catch (err) {
-      setRedisFeedback({ ok: false, text: err instanceof Error ? err.message : 'Redis test failed' });
-    } finally {
-      setRedisBusy(false);
-    }
-  }
-
-  async function handleClearRedis() {
-    setRedisBusy(true);
-    setRedisFeedback(null);
-    try {
-      await api.clearDataConnection('redis');
-      setRedisUrl('');
-      setRedisPassword('');
-      setRedisFeedback({
-        ok: true,
-        text: isAr ? 'تم مسح إعدادات Redis والعودة للتخزين بالذاكرة.' : 'Cleared Redis credentials; using memory fallback.',
-      });
-      await loadConnections();
-    } catch (err) {
-      setRedisFeedback({ ok: false, text: err instanceof Error ? err.message : 'Failed to clear Redis settings' });
-    } finally {
-      setRedisBusy(false);
-    }
-  }
-
-  const buildSheetsPayload = () => ({
-    enabled: sheetsEnabled,
-    spreadsheetId: sheetsSpreadsheetId.trim() || undefined,
-    serviceAccountEmail: sheetsEmail.trim() || undefined,
-    ...(sheetsPrivateKeyJson.trim() ? { privateKeyJson: sheetsPrivateKeyJson.trim() } : {}),
-    tabPrefix: sheetsTabPrefix.trim() || 'SmartTime_',
-    syncIntervalMinutes: Math.max(1, Number(sheetsSyncInterval) || 15),
-  });
-
-  async function handleSaveSheets() {
-    setSheetsBusy(true);
-    setSheetsFeedback(null);
-    try {
-      await api.saveDataConnection('google_sheets', buildSheetsPayload());
-      setSheetsPrivateKeyJson('');
-      setSheetsFeedback({
-        ok: true,
-        text: isAr
-          ? 'تم حفظ إعدادات مزامنة Google Sheets مشفرة على الخادم.'
-          : 'Google Sheets mirror connection saved encrypted on the server.',
-      });
-      await loadConnections();
-    } catch (err) {
-      setSheetsFeedback({ ok: false, text: err instanceof Error ? err.message : 'Failed to save Google Sheets config' });
-    } finally {
-      setSheetsBusy(false);
-    }
-  }
-
-  async function handleTestSheets() {
-    setSheetsBusy(true);
-    setSheetsFeedback(null);
-    try {
-      const res = await api.testDataConnection('google_sheets', buildSheetsPayload());
-      setSheetsFeedback({ ok: res.ok, text: res.message });
-      await loadConnections();
-    } catch (err) {
-      setSheetsFeedback({ ok: false, text: err instanceof Error ? err.message : 'Google Sheets test failed' });
-    } finally {
-      setSheetsBusy(false);
-    }
-  }
-
-  async function handleClearSheets() {
-    setSheetsBusy(true);
-    setSheetsFeedback(null);
-    try {
-      await api.clearDataConnection('google_sheets');
-      setSheetsPrivateKeyJson('');
-      setSheetsFeedback({
-        ok: true,
-        text: isAr ? 'تم مسح إعدادات Google Sheets.' : 'Cleared Google Sheets mirror configuration.',
-      });
-      await loadConnections();
-    } catch (err) {
-      setSheetsFeedback({ ok: false, text: err instanceof Error ? err.message : 'Failed to clear Google Sheets config' });
-    } finally {
-      setSheetsBusy(false);
+      setDiagBusy(false);
     }
   }
 
   const cfg = data?.config ?? null;
-  const dbTelemetry: ConnectionTestTelemetry | undefined = cfg?.tests?.database;
-  const redisTelemetry: ConnectionTestTelemetry | undefined = cfg?.tests?.redis;
-  const sheetsTelemetry: ConnectionTestTelemetry | undefined = cfg?.tests?.googleSheets;
   const cacheStats = data?.cacheStats;
+  const previousAdapter = data?.previousAdapter ?? cfg?.previousDbAdapter ?? null;
 
-  const dbStatus: ConnectionHealthState =
-    dbTelemetry?.status ?? (data?.activeAdapter && data.activeAdapter !== 'memory' ? 'connected' : 'not_configured');
-  const redisStatus: ConnectionHealthState =
-    redisTelemetry?.status ?? (cacheStats?.connected ? 'connected' : cfg?.redisEnabled ? 'error' : 'not_configured');
-  const sheetsStatus: ConnectionHealthState =
-    sheetsTelemetry?.status ?? (cfg?.sheetsEnabled && cfg?.sheetsSpreadsheetId ? 'connected' : 'not_configured');
+  const fallbackPrimaryChip: LiveConnectionChipDTO = liveStatus?.primaryDb ?? {
+    kind: 'database',
+    adapter: activeDbAdapter,
+    label:
+      activeDbAdapter === 'postgres'
+        ? 'PostgreSQL'
+        : activeDbAdapter === 'mongo'
+          ? 'MongoDB'
+          : activeDbAdapter === 'mysql'
+            ? 'MySQL'
+            : 'Memory',
+    status: activeDbAdapter === 'memory' ? 'connected' : 'not_configured',
+    stateLabel: activeDbAdapter === 'memory' ? 'Connected' : 'Not configured',
+    live: true,
+    databaseName: data?.activeDatabase ?? 'in-memory',
+    schemaName: data?.activeSchema,
+    schemaVersion: data?.schemaVersion,
+    latencyMs: 0,
+    usingFallback: false,
+    checkedAtUtc: new Date().toISOString(),
+  };
+
+  const fallbackCacheChip: LiveConnectionChipDTO = liveStatus?.cache ?? {
+    kind: 'cache',
+    adapter: cfg?.redisEnabled ? 'redis' : 'memory',
+    label: 'Redis cache',
+    status: cfg?.redisEnabled ? (cacheStats?.connected ? 'connected' : 'error') : 'not_configured',
+    stateLabel: cfg?.redisEnabled ? (cacheStats?.connected ? 'Connected' : 'Error') : 'Cache off',
+    live: Boolean(cfg?.redisEnabled && cacheStats?.connected),
+    latencyMs: cfg?.redisEnabled ? (cacheStats?.latencyMs ?? null) : null,
+    hitRate: cacheStats?.hitRate ?? 0,
+    usingFallback: Boolean(cfg?.redisEnabled && (cacheStats?.fallbackActive || cacheStats?.circuitOpen)),
+    checkedAtUtc: new Date().toISOString(),
+  };
+
+  const localizeChipEngine = (label: string) => {
+    if (!isAr) return label;
+    if (label === 'Redis cache') return 'ذاكرة Redis المؤقتة';
+    if (label === 'Memory') return 'الذاكرة';
+    return label;
+  };
+
+  const localizeChipState = (chip: LiveConnectionChipDTO) => {
+    if (!isAr) return chip.stateLabel;
+    if (chip.stateLabel === 'Cache off') return 'التخزين المؤقت متوقف';
+    if (chip.status === 'connected') return 'متصل';
+    if (chip.status === 'degraded') return 'بطيء';
+    if (chip.status === 'error') return 'خطأ';
+    return 'غير مهيأ';
+  };
+
+  const renderChip = (chip: LiveConnectionChipDTO, isCache = false) => {
+    const engineTitle = localizeChipEngine(chip.label);
+    const stateText = localizeChipState(chip);
+    const showLive = chip.live && (chip.status === 'connected' || chip.status === 'degraded');
+    const cacheOn = chip.stateLabel !== 'Cache off';
+
+    return (
+      <div
+        key={chip.kind}
+        className={`${styles.chip} ${chipClassForStatus(chip.status)}`}
+        data-testid={isCache ? 'status-chip-cache' : 'status-chip-db'}
+      >
+        <span className={`${styles.dot} ${dotClassForStatus(chip.status)}`} aria-hidden="true" />
+        <span className={styles.chipEngine}>{engineTitle}</span>
+        <span className={styles.chipSep}>·</span>
+        <span className={chipStateClass(chip.status)}>{stateText}</span>
+        {showLive && (
+          <>
+            <span className={styles.chipSep}>·</span>
+            <span className={styles.chipLiveTag}>{isAr ? 'مباشر' : 'Live'}</span>
+          </>
+        )}
+        {!isCache && chip.databaseName && (
+          <>
+            <span className={styles.chipSep}>·</span>
+            <span className={styles.chipMeta}>{chip.databaseName}</span>
+          </>
+        )}
+        {chip.latencyMs != null && (
+          <>
+            <span className={styles.chipSep}>·</span>
+            <span className={styles.chipMeta}>{chip.latencyMs} ms</span>
+          </>
+        )}
+        {!isCache && chip.serverVersion && (
+          <>
+            <span className={styles.chipSep}>·</span>
+            <span className={styles.chipMeta}>{chip.serverVersion}</span>
+          </>
+        )}
+        {isCache && cacheOn && chip.hitRate != null && (
+          <>
+            <span className={styles.chipSep}>·</span>
+            <span className={styles.chipMeta}>
+              {chip.hitRate}% {isAr ? 'إصابة' : 'hit'}
+            </span>
+          </>
+        )}
+        {chip.status === 'error' && chip.errorType && (
+          <>
+            <span className={styles.chipSep}>·</span>
+            <span className={styles.chipMeta}>{chip.errorType}</span>
+          </>
+        )}
+        {chip.usingFallback && (
+          <>
+            <span className={styles.chipSep}>·</span>
+            <span className={styles.chipFallback}>{isAr ? 'وضع احتياطي' : 'Using fallback'}</span>
+          </>
+        )}
+      </div>
+    );
+  };
+
+  const renderStepsTable = (steps?: ConnectionTestStepDTO[]) => {
+    if (!steps || steps.length === 0) return null;
+    return (
+      <div className={styles.tableWrap}>
+        <table className={styles.table}>
+          <thead>
+            <tr>
+              <th>{isAr ? 'الخطوة' : 'Step'}</th>
+              <th>{isAr ? 'النتيجة' : 'Result'}</th>
+              <th>{isAr ? 'المدة' : 'Duration'}</th>
+              <th>{isAr ? 'التفاصيل' : 'Detail'}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {steps.map((s, idx) => (
+              <tr key={`${s.step}-${idx}`}>
+                <td className={styles.mono}>{formatStepName(s.step, isAr)}</td>
+                <td>
+                  <span className={s.ok ? styles.badgeOk : styles.badgeErr}>
+                    {s.ok ? 'PASS' : s.errorType ? s.errorType.toUpperCase() : 'FAIL'}
+                  </span>
+                </td>
+                <td className={styles.mono}>{s.durationMs} ms</td>
+                <td>{s.detail}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    );
+  };
+
+  const renderHistorySection = (itemKey: ConnectionItemKey) => {
+    const entries: ItemCheckHistoryEntryDTO[] = cfg?.itemHistories?.[itemKey] ?? [];
+    return (
+      <div className={styles.sectionBlock} data-testid={`history-${itemKey}`}>
+        <div className={styles.sectionHeader}>
+          <div>
+            <h3 className={styles.sectionTitle}>{isAr ? 'آخر 10 فحوصات' : 'Last 10 checks'}</h3>
+            <p className={styles.sectionSub}>
+              {isAr
+                ? 'تشمل الفحوصات الخلفية كل 30 ثانية والفحوصات اليدوية.'
+                : 'Includes automatic 30s background server checks and manual tests.'}
+            </p>
+          </div>
+        </div>
+        {entries.length === 0 ? (
+          <div className={styles.secretHint}>
+            {isAr ? 'لم يتم تسجيل فحوصات لهذا العنصر بعد.' : 'No health checks recorded for this item yet.'}
+          </div>
+        ) : (
+          <div className={styles.tableWrap}>
+            <table className={styles.table}>
+              <thead>
+                <tr>
+                  <th>{isAr ? 'الوقت (UTC)' : 'Checked (UTC)'}</th>
+                  <th>{isAr ? 'المصدر' : 'Source'}</th>
+                  <th>{isAr ? 'الحالة' : 'Status'}</th>
+                  <th>{isAr ? 'الزمن' : 'Latency'}</th>
+                  <th>{isAr ? 'التفاصيل' : 'Result'}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {entries.slice(0, 10).map((entry, idx) => (
+                  <tr key={`${entry.checkedAtUtc}-${idx}`}>
+                    <td className={styles.mono}>{formatShortTime(entry.checkedAtUtc)}</td>
+                    <td className={styles.mono}>{entry.source}</td>
+                    <td>
+                      <span className={historyBadgeClass(entry.status)}>
+                        {statusLabelText(entry.status, isAr, itemKey)}
+                      </span>
+                    </td>
+                    <td className={styles.mono}>{entry.latencyMs != null ? `${entry.latencyMs} ms` : '—'}</td>
+                    <td>
+                      {entry.errorType ? `[${entry.errorType}] ` : ''}
+                      {entry.message}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const getItemDotStatus = (itemKey: ConnectionItemKey): ConnectionHealthState => {
+    const liveItem = liveStatus?.items?.[itemKey];
+    if (liveItem) return liveItem.status;
+    if (itemKey === 'memory') return activeDbAdapter === 'memory' ? 'connected' : 'not_configured';
+    if (itemKey === 'redis') return fallbackCacheChip.status;
+    if (itemKey === 'google_sheets') {
+      return cfg?.sheetsEnabled && cfg?.sheetsSpreadsheetId ? 'connected' : 'not_configured';
+    }
+    return cfg?.itemTests?.[itemKey]?.status ?? 'not_configured';
+  };
+
+  const treeGroups: Array<{
+    id: TreeGroupId;
+    label: string;
+    icon: ReactNode;
+    items: Array<{ key: ConnectionItemKey; label: string }>;
+  }> = [
+    {
+      id: 'databases',
+      label: isAr ? 'قواعد البيانات' : 'Databases',
+      icon: <Database size={14} aria-hidden="true" />,
+      items: [
+        { key: 'mongo', label: 'MongoDB' },
+        { key: 'postgres', label: 'PostgreSQL' },
+        { key: 'mysql', label: 'MySQL' },
+        { key: 'memory', label: isAr ? 'الذاكرة (للاختبار فقط)' : 'Memory (test only)' },
+      ],
+    },
+    {
+      id: 'cache',
+      label: isAr ? 'التخزين المؤقت' : 'Cache',
+      icon: <Layers size={14} aria-hidden="true" />,
+      items: [{ key: 'redis', label: 'Redis' }],
+    },
+    {
+      id: 'mirrors',
+      label: isAr ? 'النسخ الاحتياطي والمرايا' : 'Mirrors',
+      icon: <FileSpreadsheet size={14} aria-hidden="true" />,
+      items: [{ key: 'google_sheets', label: 'Google Sheets' }],
+    },
+  ];
+
+  const itemTelemetry: ConnectionTestTelemetry | undefined =
+    cfg?.itemTests?.[selectedItem] ??
+    (selectedItem === activeDbAdapter
+      ? cfg?.lastTests?.database
+      : selectedItem === 'redis'
+        ? cfg?.lastTests?.redis
+        : selectedItem === 'google_sheets'
+          ? cfg?.lastTests?.googleSheets
+          : undefined);
+
+  const selectedFeedback = isDbItem
+    ? dbFeedbackByItem[selectedDbAdapter]
+    : selectedItem === 'redis'
+      ? redisFeedback
+      : sheetsFeedback;
+
+  const selectedSteps = selectedFeedback?.steps ?? itemTelemetry?.steps;
+  const selectedErrorType = selectedFeedback?.errorType ?? (!selectedFeedback?.ok ? itemTelemetry?.errorType : undefined);
+  const selectedAdvice = selectedFeedback?.advice ?? (!selectedFeedback?.ok ? itemTelemetry?.advice : undefined);
+  const selectedItemStatus = getItemDotStatus(selectedItem);
+  const selectedIsActivePrimaryDb = isDbItem && activeDbAdapter === selectedDbAdapter;
+
+  const activeDbDisplayName =
+    liveStatus?.activeDatabase ||
+    data?.activeDatabase ||
+    (activeDbAdapter === 'postgres'
+      ? postgresDatabase
+      : activeDbAdapter === 'mongo'
+        ? mongoDb
+        : activeDbAdapter === 'mysql'
+          ? mysqlDatabase
+          : 'in-memory');
+  const activeSchemaName =
+    liveStatus?.activeSchema ||
+    data?.activeSchema ||
+    (activeDbAdapter === 'postgres' ? 'public' : activeDbAdapter === 'memory' ? 'in-memory' : activeDbDisplayName);
+  const activeSchemaVersion = liveStatus?.schemaVersion || data?.schemaVersion;
 
   return (
-    <div className={styles.stack}>
-      <div className={styles.summaryBar}>
-        <div className={styles.summaryMeta}>
-          <span>{isAr ? 'المحرك النشط:' : 'Active database:'}</span>
-          <strong className={styles.mono}>{data?.activeAdapter ?? '—'}</strong>
-          <span>·</span>
-          <span className={styles.mono}>{data?.activeDatabase ?? '—'}</span>
-          <span>·</span>
-          <span>{isAr ? 'ذاكرة التخزين المؤقت:' : 'Cache:'}</span>
-          <strong className={styles.mono}>
-            {cacheStats?.adapter ?? 'memory'}
-            {cacheStats?.fallbackActive ? ' (fallback)' : ''}
-          </strong>
+    <div className={styles.page}>
+      {/* Always-visible Top Status Bar */}
+      <div className={styles.statusBar} role="region" aria-label={isAr ? 'حالة الاتصالات المباشرة' : 'Live connection status'}>
+        <div className={styles.chipsGroup}>
+          {renderChip(fallbackPrimaryChip, false)}
+          {renderChip(fallbackCacheChip, true)}
         </div>
-        <Button type="button" variant="secondary" size="sm" disabled={loading} onClick={() => void loadConnections()}>
-          {isAr ? 'تحديث' : 'Refresh'}
-        </Button>
+        <div className={styles.statusBarActions}>
+          <span className={styles.checkedStamp} title={liveStatus?.checkedAtUtc || ''}>
+            {isAr ? 'فحص تلقائي كل 30ث' : 'Auto 30s'} · {formatShortTime(liveStatus?.checkedAtUtc)}
+          </span>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            disabled={loading || refreshing}
+            onClick={() => void handleManualRefresh()}
+          >
+            <RefreshCw size={14} aria-hidden="true" />
+            <span>{refreshing ? (isAr ? 'جارٍ الفحص…' : 'Refreshing…') : (isAr ? 'تحديث' : 'Refresh')}</span>
+          </Button>
+          {onNavigate && (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={() => onNavigate('/settings/document-vault')}
+            >
+              <FolderLock size={14} aria-hidden="true" />
+              <span>{isAr ? 'خزينة المستندات' : 'Document Vault'}</span>
+            </Button>
+          )}
+        </div>
       </div>
 
       {loadError && <div className={styles.feedbackErr}>{loadError}</div>}
 
-      {/* Card 1: Primary Database + MongoDB <-> PostgreSQL JSONL Migration */}
-      <Card
-        title={isAr ? 'قاعدة البيانات الرئيسية' : 'Primary Database'}
-        subtitle={
-          isAr
-            ? 'تهيئة MongoDB أو PostgreSQL أو MySQL وتبديل محرك البيانات النشط وأداة الترحيل الآمن.'
-            : 'Configure Memory, MongoDB, PostgreSQL, or MySQL, test connectivity, and migrate between MongoDB and PostgreSQL.'
-        }
-        action={
-          <div className={styles.cardHeaderRight}>
-            {dbTelemetry?.latencyMs != null && (
-              <span className={styles.latencyText}>{dbTelemetry.latencyMs} ms</span>
-            )}
-            <StatusText tone={statusToTone(dbStatus)} label={statusLabel(dbStatus, isAr)} />
-          </div>
-        }
-      >
-        {cfg?.envOverrides?.database && (
-          <div className={styles.envNotice}>
-            {isAr
-              ? 'ملاحظة: توجد متغيرات بيئة (ENV) لقاعدة البيانات على مستوى الخادم.'
-              : 'Environment override active: server-level database ENV variables detected alongside saved settings.'}
-          </div>
-        )}
+      {/* Stacked Tree Menu (Left) + Selected Connection Form (Right) */}
+      <div className={styles.workspace}>
+        <nav className={styles.treePanel} aria-label={isAr ? 'قائمة اتصالات البيانات' : 'Data connections tree'}>
+          <div className={styles.treeTitle}>{isAr ? 'الاتصالات' : 'Connections'}</div>
+          {treeGroups.map((group) => {
+            const expanded = expandedGroups[group.id];
+            return (
+              <div key={group.id} className={styles.treeGroup}>
+                <button
+                  type="button"
+                  className={styles.treeGroupToggle}
+                  aria-expanded={expanded}
+                  onClick={() =>
+                    setExpandedGroups((prev) => ({
+                      ...prev,
+                      [group.id]: !prev[group.id],
+                    }))
+                  }
+                >
+                  <span className={styles.treeItemMain}>
+                    {group.icon}
+                    <span>{group.label}</span>
+                  </span>
+                  {expanded ? (
+                    <ChevronDown size={14} aria-hidden="true" />
+                  ) : isAr ? (
+                    <ChevronLeft size={14} aria-hidden="true" />
+                  ) : (
+                    <ChevronRight size={14} aria-hidden="true" />
+                  )}
+                </button>
 
-        <div className={styles.fieldGrid}>
-          <SelectField
-            id="dc-db-adapter"
-            label={isAr ? 'محرك قاعدة البيانات' : 'Database Engine'}
-            value={dbAdapter}
-            onChange={(e) => {
-              setDbAdapter(e.target.value as DbAdapterKind);
-              setConfirmSwitchOpen(false);
-            }}
-          >
-            <option value="memory">In-Memory (Development)</option>
-            <option value="mongo">MongoDB</option>
-            <option value="postgres">PostgreSQL</option>
-            <option value="mysql">MySQL</option>
-          </SelectField>
-
-          {dbAdapter === 'mongo' && (
-            <TextField
-              id="dc-mongo-db"
-              label={isAr ? 'اسم قاعدة بيانات MongoDB' : 'MongoDB Database Name'}
-              value={mongoDb}
-              onChange={(e) => setMongoDb(e.target.value)}
-            />
-          )}
-
-          {dbAdapter === 'postgres' && (
-            <TextField
-              id="dc-pg-db"
-              label={isAr ? 'اسم قاعدة بيانات PostgreSQL' : 'PostgreSQL Database'}
-              value={postgresDatabase}
-              onChange={(e) => setPostgresDatabase(e.target.value)}
-            />
-          )}
-
-          {dbAdapter === 'mysql' && (
-            <TextField
-              id="dc-mysql-db"
-              label={isAr ? 'اسم قاعدة بيانات MySQL' : 'MySQL Database'}
-              value={mysqlDatabase}
-              onChange={(e) => setMysqlDatabase(e.target.value)}
-            />
-          )}
-        </div>
-
-        {dbAdapter === 'mongo' && (
-          <div style={{ marginTop: 12 }}>
-            <TextField
-              id="dc-mongo-uri"
-              type="password"
-              label={isAr ? 'رابط اتصال MongoDB (سري)' : 'MongoDB Connection URI (secret)'}
-              value={mongoUri}
-              onChange={(e) => setMongoUri(e.target.value)}
-              placeholder={
-                cfg?.uriMasked ? `Saved: ${cfg.uriMasked}` : 'mongodb+srv://user:password@cluster.example/smart_attendance'
-              }
-            />
-            {cfg?.hasMongoUri && !mongoUri && (
-              <div className={styles.secretHint}>
-                {isAr ? 'تم حفظ الرابط مشفراً على الخادم — اترك الحقل فارغاً للإبقاء عليه.' : 'Encrypted on server — leave blank to keep existing URI.'}
+                {expanded && (
+                  <div className={styles.treeGroupItems}>
+                    {group.items.map((item) => {
+                      const dotStatus = getItemDotStatus(item.key);
+                      const isActivePrimary =
+                        (item.key === 'mongo' ||
+                          item.key === 'postgres' ||
+                          item.key === 'mysql' ||
+                          item.key === 'memory') &&
+                        activeDbAdapter === item.key;
+                      const isSelected = selectedItem === item.key;
+                      return (
+                        <button
+                          key={item.key}
+                          type="button"
+                          onClick={() => {
+                            setSelectedItem(item.key);
+                            setConfirmSwitchOpen(false);
+                          }}
+                          className={`${styles.treeItemBtn} ${isSelected ? styles.treeItemSelected : ''}`}
+                          data-testid={`tree-item-${item.key}`}
+                        >
+                          <span className={styles.treeItemMain}>
+                            <span className={`${styles.dot} ${dotClassForStatus(dotStatus)}`} aria-hidden="true" />
+                            <span className={styles.treeItemLabel}>{item.label}</span>
+                          </span>
+                          {isActivePrimary && (
+                            <span className={styles.activeBadge}>{isAr ? 'نشط' : 'Active'}</span>
+                          )}
+                          {item.key === 'redis' && (
+                            <span className={styles.subtleStateTag}>
+                              {redisEnabled ? (isAr ? 'مفعّل' : 'On') : (isAr ? 'متوقف' : 'Off')}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
-            )}
-          </div>
-        )}
+            );
+          })}
 
-        {dbAdapter === 'postgres' && (
-          <div className={styles.stack} style={{ marginTop: 12 }}>
-            <div>
-              <TextField
-                id="dc-pg-uri"
-                type="password"
-                label={isAr ? 'رابط PostgreSQL الكامل (اختياري، يتجاوز الحقول أدناه)' : 'PostgreSQL Connection URI (optional, overrides host/port)'}
-                value={postgresUri}
-                onChange={(e) => setPostgresUri(e.target.value)}
-                placeholder={
-                  cfg?.postgresUriMasked
-                    ? `Saved: ${cfg.postgresUriMasked}`
-                    : 'postgresql://postgres:password@host:5432/smart_attendance'
-                }
-              />
-              {cfg?.postgresHasUri && !postgresUri && (
-                <div className={styles.secretHint}>
-                  {isAr ? 'الرابط محفوظ مشفراً — اتركه فارغاً للإبقاء عليه.' : 'Encrypted URI saved — leave blank to keep existing.'}
-                </div>
-              )}
-            </div>
-            <div className={styles.fieldGrid}>
-              <TextField
-                id="dc-pg-host"
-                label={isAr ? 'المضيف (Host)' : 'Host'}
-                value={postgresHost}
-                onChange={(e) => setPostgresHost(e.target.value)}
-                placeholder="127.0.0.1"
-              />
-              <TextField
-                id="dc-pg-port"
-                type="number"
-                label={isAr ? 'المنفذ (Port)' : 'Port'}
-                value={postgresPort}
-                onChange={(e) => setPostgresPort(e.target.value)}
-              />
-              <TextField
-                id="dc-pg-user"
-                label={isAr ? 'المستخدم (User)' : 'User'}
-                value={postgresUser}
-                onChange={(e) => setPostgresUser(e.target.value)}
-              />
-              <TextField
-                id="dc-pg-pwd"
-                type="password"
-                label={isAr ? 'كلمة المرور (سرية)' : 'Password (secret)'}
-                value={postgresPassword}
-                onChange={(e) => setPostgresPassword(e.target.value)}
-                placeholder={cfg?.postgresHasPassword ? 'Saved encrypted — leave blank to keep' : ''}
-              />
-            </div>
-            <label className={styles.checkboxRow}>
-              <input
-                id="dc-pg-tls"
-                type="checkbox"
-                checked={postgresTls}
-                onChange={(e) => setPostgresTls(e.target.checked)}
-              />
-              <span>{isAr ? 'تفعيل اتصال TLS / SSL' : 'Require TLS / SSL'}</span>
-            </label>
-          </div>
-        )}
-
-        {dbAdapter === 'mysql' && (
-          <div className={styles.stack} style={{ marginTop: 12 }}>
-            <div className={styles.fieldGrid}>
-              <TextField
-                id="dc-mysql-host"
-                label={isAr ? 'المضيف (Host)' : 'Host'}
-                value={mysqlHost}
-                onChange={(e) => setMysqlHost(e.target.value)}
-              />
-              <TextField
-                id="dc-mysql-port"
-                type="number"
-                label={isAr ? 'المنفذ (Port)' : 'Port'}
-                value={mysqlPort}
-                onChange={(e) => setMysqlPort(e.target.value)}
-              />
-              <TextField
-                id="dc-mysql-user"
-                label={isAr ? 'المستخدم (User)' : 'User'}
-                value={mysqlUser}
-                onChange={(e) => setMysqlUser(e.target.value)}
-              />
-              <TextField
-                id="dc-mysql-pwd"
-                type="password"
-                label={isAr ? 'كلمة المرور (سرية)' : 'Password (secret)'}
-                value={mysqlPassword}
-                onChange={(e) => setMysqlPassword(e.target.value)}
-                placeholder={cfg?.mysqlHasPassword ? 'Saved encrypted — leave blank to keep' : ''}
-              />
-            </div>
-            <label className={styles.checkboxRow}>
-              <input
-                id="dc-mysql-tls"
-                type="checkbox"
-                checked={mysqlTls}
-                onChange={(e) => setMysqlTls(e.target.checked)}
-              />
-              <span>{isAr ? 'تفعيل اتصال TLS / SSL' : 'Require TLS / SSL'}</span>
-            </label>
-          </div>
-        )}
-
-        <div className={styles.telemetryRow}>
-          <span>{isAr ? 'آخر اختبار:' : 'Last test:'}</span>
-          <span className={styles.mono}>{dbTelemetry?.testedAtUtc || (isAr ? 'لم يختبر بعد' : 'Never')}</span>
-          <span>·</span>
-          <span>{dbTelemetry?.message || (isAr ? 'جاهز للاختبار' : 'Ready to test')}</span>
-        </div>
-
-        {dbFeedback && (
-          <div className={dbFeedback.ok ? styles.feedbackOk : styles.feedbackErr}>{dbFeedback.text}</div>
-        )}
-
-        {confirmSwitchOpen && (
-          <div className={styles.warningBanner}>
-            <div>
-              {isAr
-                ? `تأكيد تبديل المحرك النشط إلى "${dbAdapter}"؟ تأكد من نجاح اختبار الاتصال وترحيل البيانات قبل التبديل في بيئة الإنتاج.`
-                : `Confirm switching the live active engine from "${data?.activeAdapter}" to "${dbAdapter}"? Run Test Connection and migrate existing data before switching production traffic.`}
-            </div>
-            <div className={styles.actionsRow} style={{ marginTop: 0 }}>
-              <Button type="button" size="sm" disabled={dbBusy} onClick={() => void handleSaveDatabase(true)}>
-                {isAr ? 'تأكيد والتبديل الآن' : 'Confirm Switch'}
-              </Button>
-              <Button type="button" size="sm" variant="secondary" disabled={dbBusy} onClick={() => setConfirmSwitchOpen(false)}>
-                {isAr ? 'إلغاء' : 'Cancel'}
-              </Button>
-            </div>
-          </div>
-        )}
-
-        <div className={styles.actionsRow}>
-          <Button type="button" disabled={dbBusy} onClick={() => void handleSaveDatabase(false)}>
-            {isAr ? 'حفظ' : 'Save'}
-          </Button>
-          <Button type="button" variant="secondary" disabled={dbBusy} onClick={() => void handleTestDatabase()}>
-            {isAr ? 'اختبار الاتصال' : 'Test connection'}
-          </Button>
-          <Button
-            type="button"
-            variant="secondary"
-            disabled={dbBusy}
-            onClick={() => {
-              if (dbAdapter !== data?.activeAdapter) {
-                setConfirmSwitchOpen(true);
-              } else {
-                void handleSaveDatabase(true);
-              }
-            }}
-          >
-            {isAr ? 'حفظ وتبديل المحرك النشط' : 'Save & Switch Active DB'}
-          </Button>
-          <Button type="button" variant="secondary" disabled={dbBusy} onClick={() => void handleClearDatabase()}>
-            {isAr ? 'مسح' : 'Clear'}
-          </Button>
-        </div>
-
-        {/* MongoDB <-> PostgreSQL JSON Lines (NDJSON) Migration Tool */}
-        <div className={styles.migrationBox}>
-          <div>
-            <h3 className={styles.sectionTitle}>
-              {isAr ? 'أداة ترحيل البيانات MongoDB ↔ PostgreSQL (NDJSON)' : 'MongoDB ↔ PostgreSQL JSON Lines (NDJSON) Migration'}
-            </h3>
-            <p className={styles.sectionSub}>
-              {isAr
-                ? 'معاينة الأعداد وبصمة التحقق SHA-256 وخطة التراجع قبل تنفيذ الترحيل مع نسخة احتياطية إلزامية.'
-                : 'Preview per-collection counts, SHA-256 verification checksums, and rollback steps via Dry Run before executing with an automatic snapshot backup.'}
-            </p>
-          </div>
-
-          <div className={styles.fieldGrid}>
-            <SelectField
-              id="dc-mig-direction"
-              label={isAr ? 'اتجاه الترحيل' : 'Migration Direction'}
-              value={migDirection}
-              onChange={(e) => setMigDirection(e.target.value as 'mongo_to_postgres' | 'postgres_to_mongo')}
-            >
-              <option value="mongo_to_postgres">MongoDB → PostgreSQL</option>
-              <option value="postgres_to_mongo">PostgreSQL → MongoDB</option>
-            </SelectField>
-            <div style={{ alignSelf: 'end', paddingBottom: 8 }}>
-              <label className={styles.checkboxRow}>
-                <input
-                  id="dc-mig-active-source"
-                  type="checkbox"
-                  checked={migUseActive}
-                  onChange={(e) => setMigUseActive(e.target.checked)}
-                />
-                <span>
-                  {isAr
-                    ? 'في المعاينة التجريبية (Dry run): استخدام المحرك النشط كمصدر'
-                    : 'For Dry Run: inspect active store as source'}
+          {onNavigate && (
+            <>
+              <div className={styles.treeDivider} />
+              <button
+                type="button"
+                className={styles.vaultLinkBtn}
+                onClick={() => onNavigate('/settings/document-vault')}
+              >
+                <span className={styles.treeItemMain}>
+                  <FolderLock size={14} aria-hidden="true" />
+                  <span>{isAr ? 'خزينة المستندات (إعداد منفصل)' : 'Document Vault'}</span>
                 </span>
-              </label>
+                <ExternalLink size={13} aria-hidden="true" />
+              </button>
+            </>
+          )}
+        </nav>
+
+        {/* Right Detail Panel */}
+        <div className={styles.detailStack}>
+          <div className={styles.detailCard} data-testid={`detail-panel-${selectedItem}`}>
+            {/* Panel Header */}
+            <div className={styles.detailHeader}>
+              <div className={styles.detailTitleGroup}>
+                <div className={styles.detailTitleRow}>
+                  <span className={`${styles.dot} ${dotClassForStatus(selectedItemStatus)}`} aria-hidden="true" />
+                  <h2 className={styles.detailTitle}>
+                    {selectedItem === 'postgres'
+                      ? 'PostgreSQL'
+                      : selectedItem === 'mongo'
+                        ? 'MongoDB'
+                        : selectedItem === 'mysql'
+                          ? 'MySQL'
+                          : selectedItem === 'memory'
+                            ? isAr
+                              ? 'الذاكرة (للاختبار فقط)'
+                              : 'Memory (test only)'
+                            : selectedItem === 'redis'
+                              ? 'Redis Cache'
+                              : 'Google Sheets Mirror'}
+                  </h2>
+                  {selectedIsActivePrimaryDb && (
+                    <span className={styles.activeBadge}>{isAr ? 'القاعدة النشطة' : 'Active'}</span>
+                  )}
+                </div>
+                <p className={styles.detailSubtitle}>
+                  {selectedItem === 'postgres'
+                    ? isAr
+                      ? 'يدعم مجمّع اتصالات PgBouncer مع TLS وخيار الرابط المباشر للترحيل الآمن.'
+                      : 'Supports PgBouncer pooler URLs over TLS and an optional direct URL for migrations.'
+                    : selectedItem === 'mongo'
+                      ? isAr
+                        ? 'قاعدة بيانات مستندات MongoDB مشفرة الأسرار مع التحقق قبل التبديل.'
+                        : 'Encrypted MongoDB connection URI with pre-switch verification and smoke tests.'
+                      : selectedItem === 'mysql'
+                        ? isAr
+                          ? 'اتصال MySQL قياسي مع تشفير TLS واختبار خطوات الاتصال.'
+                          : 'MySQL connection configuration with TLS and step-by-step verification.'
+                        : selectedItem === 'memory'
+                          ? isAr
+                            ? 'تخزين مؤقت داخل الذاكرة للتطوير والاختبار فقط — يُمسح عند إعادة التشغيل.'
+                            : 'Ephemeral in-memory storage for testing only; records are not persisted across restarts.'
+                          : selectedItem === 'redis'
+                            ? isAr
+                              ? 'تسريع الجلسات والقوائم ومحدد المعدل مع العودة التلقائية للقاعدة والذاكرة عند الانقطاع.'
+                              : 'Sessions, read-through cache, and rate limits over TLS with automatic DB/memory fallback.'
+                            : isAr
+                              ? 'مرآة احتياطية مجدولة للقراءة فقط إلى Google Sheets بمفتاح حساب الخدمة.'
+                              : 'Scheduled read-only backup mirror using an encrypted Google Service Account key.'}
+                </p>
+              </div>
+
+              <div className={styles.cardHeaderRight}>
+                {selectedItem === 'redis' && (
+                  <div className={styles.switchControl}>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={redisEnabled}
+                      aria-label={isAr ? 'تفعيل Redis' : 'Enable Redis cache'}
+                      disabled={redisBusy}
+                      onClick={() => void handleToggleRedisEnabled()}
+                      className={`${styles.switchTrack} ${redisEnabled ? styles.switchTrackOn : ''}`}
+                      data-testid="redis-enable-switch"
+                    >
+                      <span className={styles.switchThumb} />
+                    </button>
+                    <span className={styles.switchLabel}>
+                      {redisEnabled ? (isAr ? 'مفعّل' : 'Enabled') : (isAr ? 'متوقف' : 'Off')}
+                    </span>
+                  </div>
+                )}
+                {(itemTelemetry?.latencyMs ?? liveStatus?.items?.[selectedItem]?.latencyMs) != null && (
+                  <span className={styles.latencyText}>
+                    {itemTelemetry?.latencyMs ?? liveStatus?.items?.[selectedItem]?.latencyMs} ms
+                  </span>
+                )}
+                <span className={historyBadgeClass(selectedItemStatus)}>
+                  {statusLabelText(selectedItemStatus, isAr, selectedItem)}
+                </span>
+              </div>
             </div>
-          </div>
 
-          <div className={styles.actionsRow} style={{ marginTop: 0 }}>
-            <Button type="button" variant="secondary" disabled={migBusy} onClick={() => void handleDryRunMigration()}>
-              {isAr ? 'معاينة تجريبية (Dry Run)' : 'Dry Run'}
-            </Button>
-            <Button
-              type="button"
-              disabled={migBusy}
-              onClick={() => {
-                setReauthError(null);
-                setReauthPassword('');
-                setReauthModalOpen(true);
-              }}
-            >
-              {isAr ? 'تنفيذ الترحيل (يتطلب كلمة المرور)' : 'Execute Migration'}
-            </Button>
-          </div>
-
-          {migError && <div className={styles.feedbackErr}>{migError}</div>}
-
-          {migReport && (
-            <div className={styles.stack}>
-              <div className={styles.telemetryRow}>
-                <strong>{migReport.dryRun ? 'DRY RUN' : 'EXECUTED'}</strong>
+            {/* Active DB shows Database Name + Schema */}
+            {selectedIsActivePrimaryDb && (
+              <div className={styles.activeContextStrip} data-testid="active-db-schema-info">
+                <span>
+                  {isAr ? 'قاعدة البيانات النشطة:' : 'Database:'}{' '}
+                  <strong className={styles.mono}>{activeDbDisplayName}</strong>
+                </span>
                 <span>·</span>
-                <span className={styles.mono}>{migReport.sourceAdapter} → {migReport.targetAdapter}</span>
-                <span>·</span>
-                <span className={styles.mono}>Records: {migReport.totalSourceRecords} → {migReport.totalTargetRecords}</span>
-                <span>·</span>
-                <span className={styles.mono}>SHA-256: {migReport.overallSha256.slice(0, 16)}…</span>
-                {migReport.rollbackBackupId && (
+                <span>
+                  {isAr ? 'المخطط (Schema):' : 'Schema:'}{' '}
+                  <strong className={styles.mono}>{activeSchemaName}</strong>
+                </span>
+                {activeSchemaVersion && (
                   <>
                     <span>·</span>
-                    <span className={styles.mono}>Backup: {migReport.rollbackBackupId}</span>
+                    <span>
+                      {isAr ? 'إصدار المخطط:' : 'Schema version:'}{' '}
+                      <strong className={styles.mono}>{activeSchemaVersion}</strong>
+                    </span>
+                  </>
+                )}
+                {fallbackPrimaryChip.serverVersion && (
+                  <>
+                    <span>·</span>
+                    <span>
+                      {isAr ? 'إصدار الخادم:' : 'Server:'}{' '}
+                      <strong className={styles.mono}>{fallbackPrimaryChip.serverVersion}</strong>
+                    </span>
                   </>
                 )}
               </div>
+            )}
 
-              <div className={styles.tableWrap}>
-                <table className={styles.table}>
-                  <thead>
-                    <tr>
-                      <th>{isAr ? 'المجموعة' : 'Collection'}</th>
-                      <th>{isAr ? 'المصدر' : 'Source'}</th>
-                      <th>{isAr ? 'الهدف' : 'Target'}</th>
-                      <th>{isAr ? 'متحقق' : 'Verified'}</th>
-                      <th>SHA-256</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {migReport.collections.map((c) => (
-                      <tr key={c.collection}>
-                        <td className={styles.mono}>{c.collection}</td>
-                        <td className={styles.mono}>{c.sourceCount}</td>
-                        <td className={styles.mono}>{c.targetCount}</td>
-                        <td>{c.verified ? (isAr ? 'نعم' : 'Yes') : (isAr ? 'اختلاف' : 'Mismatch')}</td>
-                        <td className={styles.mono}>{c.sha256.slice(0, 14)}…</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+            {/* Environment variable overrides notice */}
+            {isDbItem && cfg?.envOverrides?.database && (
+              <div className={styles.envNotice}>
+                {isAr
+                  ? 'ملاحظة: توجد متغيرات بيئة (ENV) لقاعدة البيانات على مستوى الخادم.'
+                  : 'Environment override active: server-level database ENV variables detected alongside saved settings.'}
               </div>
+            )}
+            {selectedItem === 'redis' && cfg?.envOverrides?.redis && (
+              <div className={styles.envNotice}>
+                {isAr
+                  ? 'ملاحظة: توجد إعدادات REDIS_URL / REDIS_HOST في متغيرات البيئة.'
+                  : 'Environment override active: REDIS_URL or REDIS_HOST detected in environment.'}
+              </div>
+            )}
+            {selectedItem === 'google_sheets' && cfg?.envOverrides?.googleSheets && (
+              <div className={styles.envNotice}>
+                {isAr
+                  ? 'ملاحظة: توجد متغيرات بيئة (ENV) لإعدادات Google Sheets.'
+                  : 'Environment override active: GOOGLE_SHEETS_* variables detected in environment.'}
+              </div>
+            )}
 
-              {migReport.ndjsonPreviewSample && (
+            {/* PostgreSQL Form */}
+            {selectedItem === 'postgres' && (
+              <div className={styles.stack}>
                 <div>
-                  <div className={styles.metricLabel}>
-                    {isAr ? 'عينة JSON Lines (NDJSON)' : 'Sample NDJSON Preview'}
+                  <TextField
+                    id="dc-pg-uri"
+                    type="password"
+                    label={isAr ? 'رابط PostgreSQL المجمع / التطبيق (سري)' : 'PostgreSQL Pooled / App Connection URI (secret)'}
+                    value={postgresUri}
+                    onChange={(e) => setPostgresUri(e.target.value)}
+                    placeholder={
+                      cfg?.postgresUriMasked
+                        ? `Saved: ${cfg.postgresUriMasked}`
+                        : 'postgresql://user:password@pooler-host:6543/tdc_pg?sslmode=require'
+                    }
+                  />
+                  {cfg?.postgresHasUri && !postgresUri && (
+                    <div className={styles.secretHint}>
+                      {isAr ? 'الرابط محفوظ مشفراً — اترك الحقل فارغاً للإبقاء على الموجود.' : 'Leave blank to keep existing encrypted URI.'}
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <TextField
+                    id="dc-pg-direct-uri"
+                    type="password"
+                    label={isAr ? 'رابط الاتصال المباشر للترحيل والأقفال (اختياري لـ PgBouncer)' : 'PostgreSQL Direct URI for Migrations (optional, secret)'}
+                    value={postgresDirectUri}
+                    onChange={(e) => setPostgresDirectUri(e.target.value)}
+                    placeholder={
+                      cfg?.postgresDirectUriMasked
+                        ? `Saved: ${cfg.postgresDirectUriMasked}`
+                        : 'postgresql://user:password@direct-host:5432/tdc_pg?sslmode=require'
+                    }
+                  />
+                  {cfg?.postgresHasDirectUri && !postgresDirectUri && (
+                    <div className={styles.secretHint}>
+                      {isAr ? 'الرابط المباشر محفوظ مشفراً — اترك الحقل فارغاً للإبقاء على الموجود.' : 'Leave blank to keep existing encrypted direct URI.'}
+                    </div>
+                  )}
+                </div>
+
+                <div className={styles.fieldGrid}>
+                  <TextField
+                    id="dc-pg-host"
+                    label={isAr ? 'المضيف (Host)' : 'Host'}
+                    value={postgresHost}
+                    onChange={(e) => setPostgresHost(e.target.value)}
+                    placeholder="127.0.0.1"
+                  />
+                  <TextField
+                    id="dc-pg-port"
+                    type="number"
+                    label={isAr ? 'المنفذ (Port)' : 'Port'}
+                    value={postgresPort}
+                    onChange={(e) => setPostgresPort(e.target.value)}
+                  />
+                  <TextField
+                    id="dc-pg-db"
+                    label={isAr ? 'اسم قاعدة البيانات' : 'Database Name'}
+                    value={postgresDatabase}
+                    onChange={(e) => setPostgresDatabase(e.target.value)}
+                  />
+                  <TextField
+                    id="dc-pg-user"
+                    label={isAr ? 'المستخدم (User)' : 'User'}
+                    value={postgresUser}
+                    onChange={(e) => setPostgresUser(e.target.value)}
+                  />
+                  <TextField
+                    id="dc-pg-pwd"
+                    type="password"
+                    label={isAr ? 'كلمة المرور (سرية)' : 'Password (secret)'}
+                    value={postgresPassword}
+                    onChange={(e) => setPostgresPassword(e.target.value)}
+                    placeholder={cfg?.postgresHasPassword ? 'Saved: ******** — Leave blank to keep existing' : ''}
+                  />
+                  <TextField
+                    id="dc-pg-max-conns"
+                    type="number"
+                    label={isAr ? 'أقصى عدد اتصالات المجمّع' : 'Max Pool Connections'}
+                    value={postgresMaxConnections}
+                    onChange={(e) => setPostgresMaxConnections(e.target.value)}
+                  />
+                </div>
+                {cfg?.postgresHasPassword && !postgresPassword && (
+                  <div className={styles.secretHint}>
+                    {isAr ? 'كلمة المرور محفوظة مشفرة — اترك الحقل فارغاً للإبقاء على الموجود.' : 'Leave blank to keep existing password.'}
                   </div>
-                  <pre className={styles.previewPre}>{migReport.ndjsonPreviewSample}</pre>
-                </div>
-              )}
+                )}
 
-              {migReport.rollbackPlan.length > 0 && (
+                <div className={styles.checkboxGroup}>
+                  <label className={styles.checkboxRow}>
+                    <input
+                      id="dc-pg-tls"
+                      type="checkbox"
+                      checked={postgresTls}
+                      onChange={(e) => setPostgresTls(e.target.checked)}
+                    />
+                    <span>{isAr ? 'تفعيل اتصال TLS / SSL' : 'Require TLS / SSL'}</span>
+                  </label>
+                  <label className={styles.checkboxRow}>
+                    <input
+                      id="dc-pg-self-signed"
+                      type="checkbox"
+                      checked={postgresAllowSelfSigned}
+                      onChange={(e) => setPostgresAllowSelfSigned(e.target.checked)}
+                    />
+                    <span>
+                      {isAr ? 'السماح بشهادة TLS موقعة ذاتياً (للمشرف فقط)' : 'Allow self-signed certificate (admin only)'}
+                    </span>
+                  </label>
+                </div>
+              </div>
+            )}
+
+            {/* MongoDB Form */}
+            {selectedItem === 'mongo' && (
+              <div className={styles.stack}>
+                <TextField
+                  id="dc-mongo-db"
+                  label={isAr ? 'اسم قاعدة بيانات MongoDB' : 'MongoDB Database Name'}
+                  value={mongoDb}
+                  onChange={(e) => setMongoDb(e.target.value)}
+                />
                 <div>
-                  <div className={styles.metricLabel}>{isAr ? 'خطة التراجع الآمن' : 'Rollback Plan'}</div>
-                  <ul className={styles.planList}>
-                    {migReport.rollbackPlan.map((step, idx) => (
-                      <li key={idx}>{step}</li>
-                    ))}
-                  </ul>
+                  <TextField
+                    id="dc-mongo-uri"
+                    type="password"
+                    label={isAr ? 'رابط اتصال MongoDB (سري)' : 'MongoDB Connection URI (secret)'}
+                    value={mongoUri}
+                    onChange={(e) => setMongoUri(e.target.value)}
+                    placeholder={
+                      cfg?.uriMasked ? `Saved: ${cfg.uriMasked}` : 'mongodb+srv://user:password@cluster.example/smart_attendance'
+                    }
+                  />
+                  {cfg?.hasMongoUri && !mongoUri && (
+                    <div className={styles.secretHint}>
+                      {isAr ? 'تم حفظ الرابط مشفراً — اترك الحقل فارغاً للإبقاء على الموجود.' : 'Leave blank to keep existing encrypted URI.'}
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
-          )}
-        </div>
-      </Card>
-
-      {/* Card 2: Redis Cache */}
-      <Card
-        title={isAr ? 'ذاكرة التخزين المؤقت Redis' : 'Redis Cache'}
-        subtitle={
-          isAr
-            ? 'تسريع القوائم والجلسات والأقفال مع العودة التلقائية للذاكرة عند التعطل. مستبعدة: المستندات والملفات والأسرار.'
-            : 'Read-through cache & rate/job locks with automatic memory fallback. Blocked from cache: documents, binaries, secrets, tokens, previews.'
-        }
-        action={
-          <div className={styles.cardHeaderRight}>
-            {(redisTelemetry?.latencyMs ?? cacheStats?.latencyMs) != null && (
-              <span className={styles.latencyText}>
-                {redisTelemetry?.latencyMs ?? cacheStats?.latencyMs} ms
-              </span>
-            )}
-            <StatusText tone={statusToTone(redisStatus)} label={statusLabel(redisStatus, isAr)} />
-          </div>
-        }
-      >
-        {cfg?.envOverrides?.redis && (
-          <div className={styles.envNotice}>
-            {isAr
-              ? 'ملاحظة: توجد إعدادات REDIS_URL / REDIS_HOST في متغيرات البيئة.'
-              : 'Environment override active: REDIS_URL or REDIS_HOST detected in environment.'}
-          </div>
-        )}
-
-        {cacheStats && (
-          <div className={styles.metricStrip}>
-            <div className={styles.metricCell}>
-              <div className={styles.metricLabel}>{isAr ? 'الوضع النشط' : 'Active Backend'}</div>
-              <div className={styles.metricValue}>
-                {cacheStats.adapter}
-                {cacheStats.fallbackActive ? ' (fallback)' : ''}
-              </div>
-            </div>
-            <div className={styles.metricCell}>
-              <div className={styles.metricLabel}>{isAr ? 'إصابات (Hits)' : 'Hits'}</div>
-              <div className={styles.metricValue}>{cacheStats.hits}</div>
-            </div>
-            <div className={styles.metricCell}>
-              <div className={styles.metricLabel}>{isAr ? 'إخفاقات (Misses)' : 'Misses'}</div>
-              <div className={styles.metricValue}>{cacheStats.misses}</div>
-            </div>
-            <div className={styles.metricCell}>
-              <div className={styles.metricLabel}>{isAr ? 'معدل الإصابة' : 'Hit Rate'}</div>
-              <div className={styles.metricValue}>{cacheStats.hitRate}%</div>
-            </div>
-            <div className={styles.metricCell}>
-              <div className={styles.metricLabel}>{isAr ? 'الأخطاء' : 'Errors'}</div>
-              <div className={styles.metricValue}>{cacheStats.errors}</div>
-            </div>
-          </div>
-        )}
-
-        <label className={styles.checkboxRow} style={{ marginBottom: 12 }}>
-          <input
-            id="dc-redis-enabled"
-            type="checkbox"
-            checked={redisEnabled}
-            onChange={(e) => setRedisEnabled(e.target.checked)}
-          />
-          <span>{isAr ? 'تفعيل Redis (مع التراجع التلقائي للذاكرة عند الانقطاع)' : 'Enable Redis cache (automatic in-memory fallback if offline)'}</span>
-        </label>
-
-        <div className={styles.stack}>
-          <div>
-            <TextField
-              id="dc-redis-url"
-              type="password"
-              label={isAr ? 'رابط Redis (اختياري، سري)' : 'Redis URL (optional, secret)'}
-              value={redisUrl}
-              onChange={(e) => setRedisUrl(e.target.value)}
-              placeholder={cfg?.redisUrlMasked ? `Saved: ${cfg.redisUrlMasked}` : 'rediss://default:password@host:6379/0'}
-            />
-            {cfg?.redisHasUrl && !redisUrl && (
-              <div className={styles.secretHint}>
-                {isAr ? 'الرابط محفوظ مشفراً — اتركه فارغاً للإبقاء عليه.' : 'Encrypted URL saved — leave blank to keep existing.'}
               </div>
             )}
-          </div>
-          <div className={styles.fieldGrid}>
-            <TextField
-              id="dc-redis-host"
-              label={isAr ? 'المضيف (Host)' : 'Host'}
-              value={redisHost}
-              onChange={(e) => setRedisHost(e.target.value)}
-              placeholder="127.0.0.1"
-            />
-            <TextField
-              id="dc-redis-port"
-              type="number"
-              label={isAr ? 'المنفذ (Port)' : 'Port'}
-              value={redisPort}
-              onChange={(e) => setRedisPort(e.target.value)}
-            />
-            <TextField
-              id="dc-redis-db"
-              type="number"
-              label={isAr ? 'رقم قاعدة Redis (DB)' : 'DB Index'}
-              value={redisDb}
-              onChange={(e) => setRedisDb(e.target.value)}
-            />
-            <TextField
-              id="dc-redis-pwd"
-              type="password"
-              label={isAr ? 'كلمة المرور (سرية)' : 'Password (secret)'}
-              value={redisPassword}
-              onChange={(e) => setRedisPassword(e.target.value)}
-              placeholder={cfg?.redisHasPassword ? 'Saved encrypted — leave blank to keep' : ''}
-            />
-          </div>
-          <label className={styles.checkboxRow}>
-            <input
-              id="dc-redis-tls"
-              type="checkbox"
-              checked={redisTls}
-              onChange={(e) => setRedisTls(e.target.checked)}
-            />
-            <span>{isAr ? 'تفعيل اتصال TLS / SSL' : 'Require TLS / SSL'}</span>
-          </label>
-        </div>
 
-        <div className={styles.telemetryRow}>
-          <span>{isAr ? 'آخر اختبار:' : 'Last test:'}</span>
-          <span className={styles.mono}>{redisTelemetry?.testedAtUtc || (isAr ? 'لم يختبر بعد' : 'Never')}</span>
-          <span>·</span>
-          <span>{redisTelemetry?.message || cacheStats?.lastError || (isAr ? 'جاهز للاختبار' : 'Ready to test')}</span>
-        </div>
-
-        {redisFeedback && (
-          <div className={redisFeedback.ok ? styles.feedbackOk : styles.feedbackErr}>{redisFeedback.text}</div>
-        )}
-
-        <div className={styles.actionsRow}>
-          <Button type="button" disabled={redisBusy} onClick={() => void handleSaveRedis()}>
-            {isAr ? 'حفظ' : 'Save'}
-          </Button>
-          <Button type="button" variant="secondary" disabled={redisBusy} onClick={() => void handleTestRedis()}>
-            {isAr ? 'اختبار الاتصال' : 'Test connection'}
-          </Button>
-          <Button type="button" variant="secondary" disabled={redisBusy} onClick={() => void handleClearRedis()}>
-            {isAr ? 'مسح' : 'Clear'}
-          </Button>
-        </div>
-      </Card>
-
-      {/* Card 3: Google Sheets Mirror */}
-      <Card
-        title={isAr ? 'مرآة جداول بيانات Google (Google Sheets Mirror)' : 'Google Sheets Mirror'}
-        subtitle={
-          isAr
-            ? 'اتصال مزامنة احتياطية مجدولة للقراءة فقط مع تشفير مفتاح حساب الخدمة في الخادم.'
-            : 'Scheduled read-only backup mirror connection with encrypted Google Service Account credentials at rest.'
-        }
-        action={
-          <div className={styles.cardHeaderRight}>
-            {sheetsTelemetry?.latencyMs != null && (
-              <span className={styles.latencyText}>{sheetsTelemetry.latencyMs} ms</span>
+            {/* MySQL Form */}
+            {selectedItem === 'mysql' && (
+              <div className={styles.stack}>
+                <div className={styles.fieldGrid}>
+                  <TextField
+                    id="dc-mysql-host"
+                    label={isAr ? 'المضيف (Host)' : 'Host'}
+                    value={mysqlHost}
+                    onChange={(e) => setMysqlHost(e.target.value)}
+                  />
+                  <TextField
+                    id="dc-mysql-port"
+                    type="number"
+                    label={isAr ? 'المنفذ (Port)' : 'Port'}
+                    value={mysqlPort}
+                    onChange={(e) => setMysqlPort(e.target.value)}
+                  />
+                  <TextField
+                    id="dc-mysql-db"
+                    label={isAr ? 'اسم قاعدة البيانات' : 'MySQL Database'}
+                    value={mysqlDatabase}
+                    onChange={(e) => setMysqlDatabase(e.target.value)}
+                  />
+                  <TextField
+                    id="dc-mysql-user"
+                    label={isAr ? 'المستخدم (User)' : 'User'}
+                    value={mysqlUser}
+                    onChange={(e) => setMysqlUser(e.target.value)}
+                  />
+                  <TextField
+                    id="dc-mysql-pwd"
+                    type="password"
+                    label={isAr ? 'كلمة المرور (سرية)' : 'Password (secret)'}
+                    value={mysqlPassword}
+                    onChange={(e) => setMysqlPassword(e.target.value)}
+                    placeholder={cfg?.mysqlHasPassword ? 'Saved: ******** — Leave blank to keep existing' : ''}
+                  />
+                </div>
+                {cfg?.mysqlHasPassword && !mysqlPassword && (
+                  <div className={styles.secretHint}>
+                    {isAr ? 'كلمة المرور محفوظة مشفرة — اترك الحقل فارغاً للإبقاء على الموجود.' : 'Leave blank to keep existing password.'}
+                  </div>
+                )}
+                <label className={styles.checkboxRow}>
+                  <input
+                    id="dc-mysql-tls"
+                    type="checkbox"
+                    checked={mysqlTls}
+                    onChange={(e) => setMysqlTls(e.target.checked)}
+                  />
+                  <span>{isAr ? 'تفعيل اتصال TLS / SSL' : 'Require TLS / SSL'}</span>
+                </label>
+              </div>
             )}
-            <StatusText tone={statusToTone(sheetsStatus)} label={statusLabel(sheetsStatus, isAr)} />
+
+            {/* Memory (test only) Form */}
+            {selectedItem === 'memory' && (
+              <div className={styles.stack}>
+                <div className={styles.metricStrip}>
+                  <div className={styles.metricCell}>
+                    <div className={styles.metricLabel}>{isAr ? 'المحرك النشط حالياً' : 'Current Engine'}</div>
+                    <div className={styles.metricValue}>{activeDbAdapter}</div>
+                  </div>
+                  <div className={styles.metricCell}>
+                    <div className={styles.metricLabel}>{isAr ? 'الشركات' : 'Companies'}</div>
+                    <div className={styles.metricValue}>{data?.collectionCounts?.companies ?? '—'}</div>
+                  </div>
+                  <div className={styles.metricCell}>
+                    <div className={styles.metricLabel}>{isAr ? 'المستخدمون' : 'Users'}</div>
+                    <div className={styles.metricValue}>{data?.collectionCounts?.users ?? '—'}</div>
+                  </div>
+                  <div className={styles.metricCell}>
+                    <div className={styles.metricLabel}>{isAr ? 'سجلات الحضور' : 'Attendance'}</div>
+                    <div className={styles.metricValue}>{data?.collectionCounts?.attendance ?? '—'}</div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Redis Form */}
+            {selectedItem === 'redis' && (
+              <div className={styles.stack}>
+                {cacheStats && (
+                  <div className={styles.metricStrip}>
+                    <div className={styles.metricCell}>
+                      <div className={styles.metricLabel}>{isAr ? 'الوضع النشط' : 'Backend'}</div>
+                      <div className={styles.metricValue}>
+                        {!redisEnabled ? 'off' : cacheStats.adapter}
+                        {redisEnabled && cacheStats.fallbackActive ? ' (fallback)' : ''}
+                      </div>
+                    </div>
+                    <div className={styles.metricCell}>
+                      <div className={styles.metricLabel}>{isAr ? 'قاطع الدائرة' : 'Circuit Breaker'}</div>
+                      <div className={styles.metricValue}>
+                        {cacheStats.circuitOpen ? (isAr ? 'مفتوح (30ث)' : 'Open (30s)') : (isAr ? 'مغلق' : 'Closed')}
+                      </div>
+                    </div>
+                    <div className={styles.metricCell}>
+                      <div className={styles.metricLabel}>{isAr ? 'معدل الإصابة' : 'Hit Rate'}</div>
+                      <div className={styles.metricValue}>{cacheStats.hitRate}%</div>
+                    </div>
+                    <div className={styles.metricCell}>
+                      <div className={styles.metricLabel}>{isAr ? 'الإصابات / الإخفاقات' : 'Hits / Misses'}</div>
+                      <div className={styles.metricValue}>
+                        {cacheStats.hits} / {cacheStats.misses}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <TextField
+                    id="dc-redis-url"
+                    type="password"
+                    label={isAr ? 'رابط Redis (اختياري، سري — يدعم rediss:// مع TLS)' : 'Redis URL (optional, secret — rediss:// enforces TLS)'}
+                    value={redisUrl}
+                    onChange={(e) => setRedisUrl(e.target.value)}
+                    placeholder={cfg?.redisUrlMasked ? `Saved: ${cfg.redisUrlMasked}` : 'rediss://default:password@host:6379/0'}
+                  />
+                  {cfg?.redisHasUrl && !redisUrl && (
+                    <div className={styles.secretHint}>
+                      {isAr ? 'الرابط محفوظ مشفراً — اترك الحقل فارغاً للإبقاء على الموجود.' : 'Leave blank to keep existing encrypted URL.'}
+                    </div>
+                  )}
+                </div>
+
+                <div className={styles.fieldGrid}>
+                  <TextField
+                    id="dc-redis-host"
+                    label={isAr ? 'المضيف (Host)' : 'Host'}
+                    value={redisHost}
+                    onChange={(e) => setRedisHost(e.target.value)}
+                    placeholder="127.0.0.1"
+                  />
+                  <TextField
+                    id="dc-redis-port"
+                    type="number"
+                    label={isAr ? 'المنفذ (Port)' : 'Port'}
+                    value={redisPort}
+                    onChange={(e) => setRedisPort(e.target.value)}
+                  />
+                  <TextField
+                    id="dc-redis-db"
+                    type="number"
+                    label={isAr ? 'رقم قاعدة Redis (DB)' : 'DB Index'}
+                    value={redisDb}
+                    onChange={(e) => setRedisDb(e.target.value)}
+                  />
+                  <TextField
+                    id="dc-redis-pwd"
+                    type="password"
+                    label={isAr ? 'كلمة المرور (سرية)' : 'Password (secret)'}
+                    value={redisPassword}
+                    onChange={(e) => setRedisPassword(e.target.value)}
+                    placeholder={cfg?.redisHasPassword ? 'Saved: ******** — Leave blank to keep existing' : ''}
+                  />
+                </div>
+                {cfg?.redisHasPassword && !redisPassword && (
+                  <div className={styles.secretHint}>
+                    {isAr ? 'كلمة المرور محفوظة مشفرة — اترك الحقل فارغاً للإبقاء على الموجود.' : 'Leave blank to keep existing password.'}
+                  </div>
+                )}
+
+                <div className={styles.checkboxGroup}>
+                  <label className={styles.checkboxRow}>
+                    <input
+                      id="dc-redis-tls"
+                      type="checkbox"
+                      checked={redisTls}
+                      onChange={(e) => setRedisTls(e.target.checked)}
+                    />
+                    <span>{isAr ? 'تفعيل اتصال TLS / SSL' : 'Require TLS / SSL'}</span>
+                  </label>
+                  <label className={styles.checkboxRow}>
+                    <input
+                      id="dc-redis-self-signed"
+                      type="checkbox"
+                      checked={redisAllowSelfSigned}
+                      onChange={(e) => setRedisAllowSelfSigned(e.target.checked)}
+                    />
+                    <span>
+                      {isAr ? 'السماح بشهادة TLS موقعة ذاتياً (للمشرف فقط)' : 'Allow self-signed certificate (admin only)'}
+                    </span>
+                  </label>
+                </div>
+              </div>
+            )}
+
+            {/* Google Sheets Mirror Form */}
+            {selectedItem === 'google_sheets' && (
+              <div className={styles.stack}>
+                <label className={styles.checkboxRow}>
+                  <input
+                    id="dc-sheets-enabled"
+                    type="checkbox"
+                    checked={sheetsEnabled}
+                    onChange={(e) => setSheetsEnabled(e.target.checked)}
+                  />
+                  <span>{isAr ? 'تفعيل مرآة Google Sheets المجدولة' : 'Enable scheduled Google Sheets mirror'}</span>
+                </label>
+
+                <div className={styles.fieldGrid}>
+                  <TextField
+                    id="dc-sheets-id"
+                    label={isAr ? 'معرّف جدول البيانات (Spreadsheet ID)' : 'Spreadsheet ID'}
+                    value={sheetsSpreadsheetId}
+                    onChange={(e) => setSheetsSpreadsheetId(e.target.value)}
+                    placeholder="1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms"
+                  />
+                  <TextField
+                    id="dc-sheets-email"
+                    label={isAr ? 'بريد حساب الخدمة (Service Account Email)' : 'Service Account Email'}
+                    value={sheetsEmail}
+                    onChange={(e) => setSheetsEmail(e.target.value)}
+                    placeholder="mirror-sync@project-id.iam.gserviceaccount.com"
+                  />
+                  <TextField
+                    id="dc-sheets-prefix"
+                    label={isAr ? 'بادئة أوراق الجدول (Tab Prefix)' : 'Tab Prefix'}
+                    value={sheetsTabPrefix}
+                    onChange={(e) => setSheetsTabPrefix(e.target.value)}
+                  />
+                  <TextField
+                    id="dc-sheets-interval"
+                    type="number"
+                    label={isAr ? 'فاصل المزامنة (بالدقائق)' : 'Sync Interval (minutes)'}
+                    value={sheetsSyncInterval}
+                    onChange={(e) => setSheetsSyncInterval(e.target.value)}
+                  />
+                </div>
+
+                <div>
+                  <TextAreaField
+                    id="dc-sheets-key"
+                    label={isAr ? 'مفتاح حساب الخدمة JSON (سري)' : 'Service Account Private Key JSON (secret)'}
+                    value={sheetsPrivateKeyJson}
+                    onChange={(e) => setSheetsPrivateKeyJson(e.target.value)}
+                    placeholder={
+                      cfg?.sheetsHasPrivateKey
+                        ? 'Saved encrypted — leave blank to keep existing key'
+                        : '{"type": "service_account", "private_key": "-----BEGIN PRIVATE KEY-----..."}'
+                    }
+                  />
+                  {cfg?.sheetsHasPrivateKey && !sheetsPrivateKeyJson && (
+                    <div className={styles.secretHint}>
+                      {isAr ? 'المفتاح محفوظ مشفراً — اترك الحقل فارغاً للإبقاء على الموجود.' : 'Leave blank to keep existing private key.'}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Telemetry summary line */}
+            <div className={styles.telemetryRow}>
+              <span>{isAr ? 'آخر فحص:' : 'Last check:'}</span>
+              <span className={styles.mono}>{formatShortTime(itemTelemetry?.testedAtUtc)}</span>
+              <span>·</span>
+              <span>{itemTelemetry?.message || (isAr ? 'جاهز للاختبار' : 'Ready to test')}</span>
+            </div>
+
+            {selectedFeedback && (
+              <div className={selectedFeedback.ok ? styles.feedbackOk : styles.feedbackErr}>{selectedFeedback.text}</div>
+            )}
+
+            {(selectedErrorType || selectedAdvice) && (
+              <div className={styles.adviceBox}>
+                {selectedErrorType && (
+                  <div>
+                    <strong>{isAr ? 'نوع الخطأ:' : 'Failure type:'}</strong>{' '}
+                    <span className={styles.mono}>{selectedErrorType}</span>
+                  </div>
+                )}
+                {selectedAdvice && <div>{selectedAdvice}</div>}
+              </div>
+            )}
+
+            {renderStepsTable(selectedSteps)}
+
+            {isDbItem && switchVerification && (
+              <div className={styles.telemetryRow}>
+                <span>
+                  <strong>DEMO smoke test:</strong> {switchVerification.smokeTest.demo.ok ? 'PASS' : 'FAIL'} (
+                  {switchVerification.smokeTest.demo.durationMs}ms)
+                </span>
+                <span>·</span>
+                <span>
+                  <strong>TDC smoke test:</strong> {switchVerification.smokeTest.tdc.ok ? 'PASS' : 'FAIL'} (
+                  {switchVerification.smokeTest.tdc.durationMs}ms)
+                </span>
+              </div>
+            )}
+
+            {isDbItem && confirmSwitchOpen && (
+              <div className={styles.warningBanner}>
+                <div>
+                  {isAr
+                    ? `تأكيد التحقق وتبديل قاعدة البيانات النشطة من "${activeDbAdapter}" إلى "${selectedDbAdapter}"؟ سيتم ترحيل الجداول ونسخ السجلات الأساسية وتشغيل اختبار دخول DEMO و TDC قبل التبديل الفعلي.`
+                    : `Verify and switch live primary database from "${activeDbAdapter}" to "${selectedDbAdapter}"? Runs migrations, copies/seeds required records (companies, roles, users, menus, settings), smoke-tests DEMO & TDC logins, and keeps "${activeDbAdapter}" active if any step fails.`}
+                </div>
+                <div className={styles.actionsRow}>
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={dbBusy}
+                    onClick={() => void handleVerifyAndSwitchDatabase(selectedDbAdapter)}
+                  >
+                    {isAr ? 'بدء التحقق والتبديل' : 'Run Verify & Switch'}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    disabled={dbBusy}
+                    onClick={() => setConfirmSwitchOpen(false)}
+                  >
+                    {isAr ? 'إلغاء' : 'Cancel'}
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {/* Scoped Actions Row */}
+            {isDbItem && (
+              <div className={styles.actionsRow}>
+                {selectedItem !== 'memory' && (
+                  <Button
+                    type="button"
+                    disabled={dbBusy}
+                    onClick={() => void handleSaveDatabaseOnly(selectedDbAdapter)}
+                  >
+                    {isAr ? 'حفظ' : 'Save'}
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="secondary"
+                  disabled={dbBusy}
+                  onClick={() => void handleTestDatabase(selectedDbAdapter)}
+                >
+                  {isAr ? 'اختبار الاتصال' : 'Test connection'}
+                </Button>
+                <Button
+                  type="button"
+                  variant={selectedItem === 'memory' ? 'primary' : 'secondary'}
+                  disabled={dbBusy}
+                  onClick={() => setConfirmSwitchOpen(true)}
+                >
+                  {isAr ? 'التحقق والتبديل' : 'Verify and switch'}
+                </Button>
+                {previousAdapter && previousAdapter !== activeDbAdapter && (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    disabled={dbBusy}
+                    onClick={() => void handleSwitchBackDatabase(selectedDbAdapter)}
+                  >
+                    {isAr ? `العودة إلى ${previousAdapter}` : `Switch back to ${previousAdapter}`}
+                  </Button>
+                )}
+                {selectedItem !== 'memory' && (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    disabled={dbBusy}
+                    onClick={() => void handleClearDatabase(selectedDbAdapter)}
+                  >
+                    {isAr ? 'مسح' : 'Clear'}
+                  </Button>
+                )}
+              </div>
+            )}
+
+            {selectedItem === 'redis' && (
+              <div className={styles.actionsRow}>
+                <Button type="button" disabled={redisBusy} onClick={() => void handleSaveRedis()}>
+                  {isAr ? 'حفظ' : 'Save'}
+                </Button>
+                <Button type="button" variant="secondary" disabled={redisBusy} onClick={() => void handleTestRedis()}>
+                  {isAr ? 'اختبار الاتصال' : 'Test connection'}
+                </Button>
+                <Button type="button" variant="secondary" disabled={redisBusy} onClick={() => void handleClearRedis()}>
+                  {isAr ? 'مسح' : 'Clear'}
+                </Button>
+              </div>
+            )}
+
+            {selectedItem === 'google_sheets' && (
+              <div className={styles.actionsRow}>
+                <Button type="button" disabled={sheetsBusy} onClick={() => void handleSaveSheets()}>
+                  {isAr ? 'حفظ' : 'Save'}
+                </Button>
+                <Button type="button" variant="secondary" disabled={sheetsBusy} onClick={() => void handleTestSheets()}>
+                  {isAr ? 'اختبار الاتصال' : 'Test connection'}
+                </Button>
+                <Button type="button" variant="secondary" disabled={sheetsBusy} onClick={() => void handleClearSheets()}>
+                  {isAr ? 'مسح' : 'Clear'}
+                </Button>
+              </div>
+            )}
+
+            {/* MongoDB <-> PostgreSQL NDJSON Migration (shown cleanly on Mongo / Postgres) */}
+            {(selectedItem === 'mongo' || selectedItem === 'postgres') && (
+              <div className={styles.sectionBlock}>
+                <div className={styles.sectionHeader}>
+                  <div>
+                    <h3 className={styles.sectionTitle}>
+                      {isAr ? 'ترحيل البيانات MongoDB ↔ PostgreSQL (NDJSON)' : 'MongoDB ↔ PostgreSQL Migration (NDJSON)'}
+                    </h3>
+                    <p className={styles.sectionSub}>
+                      {isAr
+                        ? 'معاينة الأعداد وبصمة SHA-256 وخطة التراجع قبل تنفيذ الترحيل.'
+                        : 'Dry-run counts, SHA-256 checksums, and safe rollback plan before execution.'}
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => setMigOpen((prev) => !prev)}
+                  >
+                    {migOpen ? (isAr ? 'إخفاء' : 'Hide') : (isAr ? 'فتح أداة الترحيل' : 'Open Migration Tool')}
+                  </Button>
+                </div>
+
+                {migOpen && (
+                  <div className={styles.stack}>
+                    <div className={styles.fieldGrid}>
+                      <SelectField
+                        id="dc-mig-direction"
+                        label={isAr ? 'اتجاه الترحيل' : 'Migration Direction'}
+                        value={migDirection}
+                        onChange={(e) => setMigDirection(e.target.value as 'mongo_to_postgres' | 'postgres_to_mongo')}
+                      >
+                        <option value="mongo_to_postgres">MongoDB → PostgreSQL</option>
+                        <option value="postgres_to_mongo">PostgreSQL → MongoDB</option>
+                      </SelectField>
+                      <div style={{ alignSelf: 'end', paddingBottom: 8 }}>
+                        <label className={styles.checkboxRow}>
+                          <input
+                            id="dc-mig-active-source"
+                            type="checkbox"
+                            checked={migUseActive}
+                            onChange={(e) => setMigUseActive(e.target.checked)}
+                          />
+                          <span>
+                            {isAr
+                              ? 'في المعاينة التجريبية: استخدام المحرك النشط كمصدر'
+                              : 'For Dry Run: inspect active store as source'}
+                          </span>
+                        </label>
+                      </div>
+                    </div>
+
+                    <div className={styles.actionsRow}>
+                      <Button type="button" variant="secondary" disabled={migBusy} onClick={() => void handleDryRunMigration()}>
+                        {isAr ? 'معاينة تجريبية (Dry Run)' : 'Dry Run'}
+                      </Button>
+                      <Button
+                        type="button"
+                        disabled={migBusy}
+                        onClick={() => {
+                          setReauthError(null);
+                          setReauthPassword('');
+                          setReauthModalOpen(true);
+                        }}
+                      >
+                        {isAr ? 'تنفيذ الترحيل' : 'Execute Migration'}
+                      </Button>
+                    </div>
+
+                    {migError && <div className={styles.feedbackErr}>{migError}</div>}
+
+                    {migReport && (
+                      <div className={styles.stack}>
+                        <div className={styles.telemetryRow}>
+                          <strong>{migReport.dryRun ? 'DRY RUN' : 'EXECUTED'}</strong>
+                          <span>·</span>
+                          <span className={styles.mono}>{migReport.sourceAdapter} → {migReport.targetAdapter}</span>
+                          <span>·</span>
+                          <span className={styles.mono}>Records: {migReport.totalSourceRecords} → {migReport.totalTargetRecords}</span>
+                          <span>·</span>
+                          <span className={styles.mono}>SHA-256: {migReport.overallSha256.slice(0, 16)}…</span>
+                        </div>
+                        <div className={styles.tableWrap}>
+                          <table className={styles.table}>
+                            <thead>
+                              <tr>
+                                <th>{isAr ? 'المجموعة' : 'Collection'}</th>
+                                <th>{isAr ? 'المصدر' : 'Source'}</th>
+                                <th>{isAr ? 'الهدف' : 'Target'}</th>
+                                <th>{isAr ? 'متحقق' : 'Verified'}</th>
+                                <th>SHA-256</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {migReport.collections.map((c) => (
+                                <tr key={c.collection}>
+                                  <td className={styles.mono}>{c.collection}</td>
+                                  <td className={styles.mono}>{c.sourceCount}</td>
+                                  <td className={styles.mono}>{c.targetCount}</td>
+                                  <td>{c.verified ? (isAr ? 'نعم' : 'Yes') : (isAr ? 'اختلاف' : 'Mismatch')}</td>
+                                  <td className={styles.mono}>{c.sha256.slice(0, 14)}…</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                        {migReport.ndjsonPreviewSample && (
+                          <pre className={styles.previewPre}>{migReport.ndjsonPreviewSample}</pre>
+                        )}
+                        {migReport.rollbackPlan.length > 0 && (
+                          <ul className={styles.planList}>
+                            {migReport.rollbackPlan.map((step, idx) => (
+                              <li key={idx}>{step}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Compact Last 10 Checks History for Selected Item */}
+            {renderHistorySection(selectedItem)}
           </div>
-        }
-      >
-        {cfg?.envOverrides?.googleSheets && (
-          <div className={styles.envNotice}>
-            {isAr
-              ? 'ملاحظة: توجد متغيرات بيئة (ENV) لإعدادات Google Sheets.'
-              : 'Environment override active: GOOGLE_SHEETS_* variables detected in environment.'}
+
+          {/* Diagnostics & Login Timings Drawer Card */}
+          <div className={styles.detailCard}>
+            <div className={styles.sectionHeader}>
+              <div>
+                <h3 className={styles.sectionTitle}>
+                  {isAr ? 'تشخيص الاتصالات وتوقيت تسجيل الدخول' : 'Live Diagnostics & Login Timings'}
+                </h3>
+                <p className={styles.sectionSub}>
+                  {isAr
+                    ? 'تفاصيل خطوات الشبكة و TLS والمصادقة وتوقيت خطوات تسجيل الدخول الأخيرة.'
+                    : 'DNS/TCP/TLS/Auth step breakdown, PG pool config, circuit breaker state, and login step latencies.'}
+                </p>
+              </div>
+              <div className={styles.actionsRow}>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  disabled={diagBusy}
+                  onClick={() => {
+                    setDiagOpen(true);
+                    void handleRunDiagnostics();
+                  }}
+                >
+                  <Activity size={14} aria-hidden="true" />
+                  <span>{diagBusy ? (isAr ? 'جارٍ الفحص…' : 'Running…') : (isAr ? 'تشغيل التشخيص' : 'Run Diagnostics')}</span>
+                </Button>
+                {diagReport && (
+                  <Button type="button" size="sm" variant="secondary" onClick={() => setDiagOpen((p) => !p)}>
+                    {diagOpen ? (isAr ? 'طي' : 'Collapse') : (isAr ? 'عرض' : 'Expand')}
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            {diagError && <div className={styles.feedbackErr}>{diagError}</div>}
+
+            {diagOpen && diagReport && (
+              <div className={styles.stack}>
+                <div className={styles.telemetryRow}>
+                  <strong>{isAr ? 'تم الفحص:' : 'Diagnosed:'}</strong>
+                  <span className={styles.mono}>{formatShortTime(diagReport.diagnosedAtUtc)}</span>
+                  <span>·</span>
+                  <span>DB: {diagReport.database.ok ? 'OK' : diagReport.database.errorType || 'ERROR'}</span>
+                  <span>·</span>
+                  <span>
+                    Redis:{' '}
+                    {!diagReport.redis.configured
+                      ? 'Off / Not configured'
+                      : diagReport.redis.ok
+                        ? 'OK'
+                        : diagReport.redis.errorType || 'ERROR'}
+                  </span>
+                </div>
+
+                {diagReport.database.poolConfig && (
+                  <div className={styles.telemetryRow}>
+                    <span>
+                      Pool Max: <strong className={styles.mono}>{String(diagReport.database.poolConfig.maxConnections)}</strong>
+                    </span>
+                    <span>·</span>
+                    <span>
+                      Connect Timeout: <strong className={styles.mono}>{String(diagReport.database.poolConfig.connectionTimeoutMs)}ms</strong>
+                    </span>
+                    <span>·</span>
+                    <span>
+                      Statement Timeout: <strong className={styles.mono}>{String(diagReport.database.poolConfig.statementTimeoutMs)}ms</strong>
+                    </span>
+                    <span>·</span>
+                    <span>
+                      PgBouncer Safe: <strong className={styles.mono}>{String(diagReport.database.poolConfig.pgBouncerCompatible)}</strong>
+                    </span>
+                  </div>
+                )}
+
+                <div>
+                  <h4 className={styles.sectionTitle} style={{ marginBottom: 6 }}>
+                    {isAr ? 'خطوات فحص قاعدة البيانات' : 'Database Probe Steps'}
+                  </h4>
+                  {renderStepsTable(diagReport.database.steps)}
+                </div>
+
+                <div>
+                  <h4 className={styles.sectionTitle} style={{ marginBottom: 6 }}>
+                    {isAr ? 'خطوات فحص Redis' : 'Redis Probe Steps'}
+                  </h4>
+                  {renderStepsTable(diagReport.redis.steps)}
+                </div>
+
+                <div>
+                  <h4 className={styles.sectionTitle} style={{ marginBottom: 6 }}>
+                    {isAr ? 'أحدث قياسات تسجيل الدخول (ms)' : 'Recent Login Step Timings (ms)'}
+                  </h4>
+                  {diagReport.loginTimings.length === 0 ? (
+                    <div className={styles.secretHint}>
+                      {isAr ? 'لم يتم تسجيل محاولات دخول منذ بدء تشغيل الخادم.' : 'No login attempts recorded yet in this process.'}
+                    </div>
+                  ) : (
+                    <div className={styles.tableWrap}>
+                      <table className={styles.table}>
+                        <thead>
+                          <tr>
+                            <th>Route</th>
+                            <th>Outcome</th>
+                            <th>Total</th>
+                            <th>RateLimit</th>
+                            <th>Company</th>
+                            <th>User</th>
+                            <th>Pwd</th>
+                            <th>Session</th>
+                            <th>Audit</th>
+                            <th>Backend</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {diagReport.loginTimings.slice(0, 15).map((entry, idx) => (
+                            <tr key={`${entry.recordedAtUtc}-${idx}`}>
+                              <td className={styles.mono}>{entry.route}</td>
+                              <td className={styles.mono}>{entry.outcome}</td>
+                              <td className={styles.mono}>{entry.totalMs} ms</td>
+                              <td className={styles.mono}>{entry.steps.rateLimitMs} ms</td>
+                              <td className={styles.mono}>{entry.steps.companyLookupMs} ms</td>
+                              <td className={styles.mono}>{entry.steps.userQueryMs} ms</td>
+                              <td className={styles.mono}>{entry.steps.passwordCheckMs} ms</td>
+                              <td className={styles.mono}>{entry.steps.sessionCreateMs} ms</td>
+                              <td className={styles.mono}>{entry.steps.auditWriteMs} ms</td>
+                              <td className={styles.mono}>{entry.sessionBackend}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
-        )}
-
-        <label className={styles.checkboxRow} style={{ marginBottom: 12 }}>
-          <input
-            id="dc-sheets-enabled"
-            type="checkbox"
-            checked={sheetsEnabled}
-            onChange={(e) => setSheetsEnabled(e.target.checked)}
-          />
-          <span>{isAr ? 'تفعيل مرآة Google Sheets المجدولة' : 'Enable scheduled Google Sheets mirror'}</span>
-        </label>
-
-        <div className={styles.fieldGrid}>
-          <TextField
-            id="dc-sheets-id"
-            label={isAr ? 'معرّف جدول البيانات (Spreadsheet ID)' : 'Spreadsheet ID'}
-            value={sheetsSpreadsheetId}
-            onChange={(e) => setSheetsSpreadsheetId(e.target.value)}
-            placeholder="1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms"
-          />
-          <TextField
-            id="dc-sheets-email"
-            label={isAr ? 'بريد حساب الخدمة (Service Account Email)' : 'Service Account Email'}
-            value={sheetsEmail}
-            onChange={(e) => setSheetsEmail(e.target.value)}
-            placeholder="mirror-sync@project-id.iam.gserviceaccount.com"
-          />
-          <TextField
-            id="dc-sheets-prefix"
-            label={isAr ? 'بادئة أوراق الجدول (Tab Prefix)' : 'Tab Prefix'}
-            value={sheetsTabPrefix}
-            onChange={(e) => setSheetsTabPrefix(e.target.value)}
-          />
-          <TextField
-            id="dc-sheets-interval"
-            type="number"
-            label={isAr ? 'فاصل المزامنة (بالدقائق)' : 'Sync Interval (minutes)'}
-            value={sheetsSyncInterval}
-            onChange={(e) => setSheetsSyncInterval(e.target.value)}
-          />
         </div>
-
-        <div style={{ marginTop: 12 }}>
-          <TextAreaField
-            id="dc-sheets-key"
-            label={isAr ? 'مفتاح حساب الخدمة JSON (سري)' : 'Service Account Private Key JSON (secret)'}
-            value={sheetsPrivateKeyJson}
-            onChange={(e) => setSheetsPrivateKeyJson(e.target.value)}
-            placeholder={
-              cfg?.sheetsHasPrivateKey
-                ? 'Saved encrypted on server — leave blank to keep existing key'
-                : '{"type": "service_account", "private_key": "-----BEGIN PRIVATE KEY-----..."}'
-            }
-          />
-        </div>
-
-        <div className={styles.telemetryRow}>
-          <span>{isAr ? 'آخر اختبار:' : 'Last test:'}</span>
-          <span className={styles.mono}>{sheetsTelemetry?.testedAtUtc || (isAr ? 'لم يختبر بعد' : 'Never')}</span>
-          <span>·</span>
-          <span>{sheetsTelemetry?.message || (isAr ? 'جاهز للاختبار' : 'Ready to test')}</span>
-        </div>
-
-        {sheetsFeedback && (
-          <div className={sheetsFeedback.ok ? styles.feedbackOk : styles.feedbackErr}>{sheetsFeedback.text}</div>
-        )}
-
-        <div className={styles.actionsRow}>
-          <Button type="button" disabled={sheetsBusy} onClick={() => void handleSaveSheets()}>
-            {isAr ? 'حفظ' : 'Save'}
-          </Button>
-          <Button type="button" variant="secondary" disabled={sheetsBusy} onClick={() => void handleTestSheets()}>
-            {isAr ? 'اختبار الاتصال' : 'Test connection'}
-          </Button>
-          <Button type="button" variant="secondary" disabled={sheetsBusy} onClick={() => void handleClearSheets()}>
-            {isAr ? 'مسح' : 'Clear'}
-          </Button>
-        </div>
-      </Card>
+      </div>
 
       <Modal
         open={reauthModalOpen}

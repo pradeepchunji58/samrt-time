@@ -8,7 +8,8 @@ import { AttendanceEngineStore } from './modules/attendance_engine.ts';
 import { GeofenceStore } from './modules/geofence.ts';
 import { GeocodeRateLimiter, NominatimGeocoder, type Geocoder } from './modules/geocoder.ts';
 import { MonitoringStore } from './modules/monitoring.ts';
-import { RedisRealtimePublisher, ResilientCacheService } from './modules/cache.ts';
+import { RedisRealtimePublisher, ResilientCacheService, type RedisCallLog } from './modules/cache.ts';
+import { ConnectionHealthMonitor } from './modules/connection-health.ts';
 import type { ServerConfigStore } from './server-config.ts';
 import { MobileStore } from './modules/mobile.ts';
 import { ResilientImageProcessor, type ImageProcessor } from './modules/photo-pipeline.ts';
@@ -27,6 +28,23 @@ import {
   type ProjectLocation,
 } from './modules/assets.ts';
 import { seedTdcRakProjectData } from './modules/tdc_rak_seed.ts';
+
+export interface LoginDiagnosticEntry {
+  timestampUtc: string;
+  companyCode: string;
+  outcome: 'success' | 'failed' | 'blocked' | 'rate_limited' | 'error';
+  totalMs: number;
+  rateLimitMs: number;
+  companyLookupMs: number;
+  userQueryMs: number;
+  passwordCheckMs: number;
+  onboardingCheckMs: number;
+  sessionCreateMs: number;
+  auditWriteMs: number;
+  sessionBackend: 'redis' | 'database_fallback' | 'none';
+  redisCalls: RedisCallLog[];
+  note?: string;
+}
 
 export interface AppContext {
   getStore: () => DataStore;
@@ -51,7 +69,10 @@ export interface AppContext {
   documentVault: DocumentVaultService;
   cache: ResilientCacheService;
   realtimePublisher: RedisRealtimePublisher;
+  healthMonitor: ConnectionHealthMonitor;
   serverConfig?: ServerConfigStore;
+  recordLoginDiagnostic: (entry: LoginDiagnosticEntry) => void;
+  getLoginDiagnostics: () => LoginDiagnosticEntry[];
 }
 
 export function createAppContext(
@@ -82,6 +103,7 @@ export function createAppContext(
   const redisCfg = options?.serverConfig?.getDecryptedRedisConfig() ?? null;
   const cache = new ResilientCacheService(redisCfg);
   const realtimePublisher = new RedisRealtimePublisher(redisCfg);
+  sessions.setBackingStores({ cache, getStore });
   const monitoring = new MonitoringStore(realtimePublisher);
   const mobile = new MobileStore();
   const imageProcessor: ImageProcessor =
@@ -114,6 +136,13 @@ export function createAppContext(
     publicKeyPem: options?.releasePublicKeyPem,
     stagingDir: options?.stagingDir,
   });
+  const healthMonitor = new ConnectionHealthMonitor({
+    getStore,
+    cache,
+    migrations,
+    serverConfig: options?.serverConfig,
+  });
+  const loginDiagnostics: LoginDiagnosticEntry[] = [];
   const ctx: AppContext = {
     getStore,
     cipher,
@@ -137,7 +166,17 @@ export function createAppContext(
     documentVault: undefined as unknown as DocumentVaultService,
     cache,
     realtimePublisher,
+    healthMonitor,
     serverConfig: options?.serverConfig,
+    recordLoginDiagnostic(entry: LoginDiagnosticEntry) {
+      loginDiagnostics.unshift(entry);
+      if (loginDiagnostics.length > 50) {
+        loginDiagnostics.length = 50;
+      }
+    },
+    getLoginDiagnostics() {
+      return [...loginDiagnostics];
+    },
   };
   ctx.documentVault = new DocumentVaultService({
     getStore,

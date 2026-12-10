@@ -9,7 +9,6 @@ import { Card } from './components/ui/Card';
 import { translations, type Lang } from './i18n/translations';
 import { SetupOrLoginPage } from './pages/SetupOrLoginPage';
 import { PublicAssetQrPage } from './pages/assets/PublicAssetQrPage';
-import { EmployeeInformationPage } from './pages/EmployeeInformationPage';
 import { renderRegisteredPage, resolveClientLegacyRoute } from './routes/pageRegistry';
 import type {
   AttendanceRecord,
@@ -62,7 +61,6 @@ export default function App() {
   const [auditNextCursor, setAuditNextCursor] = useState<string | undefined>(undefined);
   const [loadingData, setLoadingData] = useState(false);
   const [securityOpen, setSecurityOpen] = useState(false);
-  const [activeEmployeeInfo, setActiveEmployeeInfo] = useState<EmployeeDTO | null>(null);
   const [photoModalTarget, setPhotoModalTarget] = useState<{
     userId: string | 'me';
     name: string;
@@ -414,7 +412,7 @@ export default function App() {
               onRefresh: (cid) => void loadWorkspaceData(cid || activeCompanyId, activePath),
               onSearchEmployees: (q) => void handleSearchEmployees(q),
               onLoadMoreAudit: () => void handleLoadMoreAudit(),
-              onOpenEmployeeInfo: (emp) => setActiveEmployeeInfo(emp),
+              onOpenEmployeeInfo: (emp) => navigate(`/teams/employees/${encodeURIComponent(emp.id)}`),
               onOpenPhoto: () =>
                 setPhotoModalTarget({
                   userId: 'me',
@@ -427,29 +425,6 @@ export default function App() {
           )
         )}
       </Layout>
-
-      {activeEmployeeInfo && (
-        <EmployeeInformationPage
-          employee={activeEmployeeInfo}
-          user={user}
-          lang={lang}
-          onClose={() => setActiveEmployeeInfo(null)}
-          onApprove={async (id, comment) => {
-            await api.approveEmployeePhoto(id, 'approve', comment);
-            setActiveEmployeeInfo(null);
-            void loadWorkspaceData(activeCompanyId, activePath);
-          }}
-          onReject={async (id, comment) => {
-            await api.approveEmployeePhoto(id, 'reject', comment);
-            setActiveEmployeeInfo(null);
-            void loadWorkspaceData(activeCompanyId, activePath);
-          }}
-          onUpdateEmployee={async (id, patch) => {
-            await api.updateEmployee(id, patch);
-            void loadWorkspaceData(activeCompanyId, activePath);
-          }}
-        />
-      )}
 
       <ForcePasswordChangeModal
         lang={lang}

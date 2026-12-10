@@ -11,6 +11,7 @@ import { Tabs } from '../components/ui/Tabs';
 import { translations, type Lang } from '../i18n/translations';
 import type {
   Company,
+  GeofenceZoneDTO,
   LiveDashboardSnapshotDTO,
   LiveEmployeeSnapshotDTO,
   MapProviderConfig,
@@ -35,6 +36,9 @@ export function MonitoringPage({ lang, user, company, workSites }: Props) {
   const [deptFilter, setDeptFilter] = useState('');
   const [snapshot, setSnapshot] = useState<LiveDashboardSnapshotDTO | null>(null);
   const [mapProvider, setMapProvider] = useState<MapProviderConfig | null>(null);
+  const [zones, setZones] = useState<GeofenceZoneDTO[]>([]);
+  const [locationTrackingEnabled, setLocationTrackingEnabled] = useState(true);
+  const [locationRetentionDays, setLocationRetentionDays] = useState(30);
   const [selectedEmp, setSelectedEmp] = useState<LiveEmployeeSnapshotDTO | null>(null);
   const [sseConnected, setSseConnected] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -48,6 +52,9 @@ export function MonitoringPage({ lang, user, company, workSites }: Props) {
       });
       setSnapshot(res.snapshot);
       setMapProvider(res.mapProvider);
+      setZones(res.zones ?? []);
+      setLocationTrackingEnabled(res.locationTrackingEnabled !== false);
+      setLocationRetentionDays(res.locationRetentionDays ?? 30);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not load monitoring snapshot');
     }
@@ -163,6 +170,19 @@ export function MonitoringPage({ lang, user, company, workSites }: Props) {
       ),
     },
     {
+      key: 'signalStatus',
+      header: 'Signal',
+      render: (r) => {
+        const status = r.signalStatus || (r.lastSignalUtc ? (r.stale ? 'stale' : 'live') : 'no_signal');
+        return (
+          <StatusText
+            tone={status === 'live' ? 'success' : status === 'stale' ? 'warning' : 'neutral'}
+            label={status === 'live' ? 'Live' : status === 'stale' ? 'Stale' : 'No signal'}
+          />
+        );
+      },
+    },
+    {
       key: 'sig',
       header: 'Last Signal (UTC)',
       numeric: true,
@@ -180,11 +200,24 @@ export function MonitoringPage({ lang, user, company, workSites }: Props) {
     .filter((e) => typeof e.latitude === 'number' && typeof e.longitude === 'number')
     .map((e) => ({
       id: e.employeeId,
-      label: e.employeeName.split(' ')[0],
+      label: `${e.employeeName.split(' ')[0]}${e.stale ? ' (stale)' : ''}`,
       lat: e.latitude!,
       lng: e.longitude!,
       accuracyMeters: e.accuracyMeters,
-      tone: e.outsideZone ? ('danger' as const) : e.state === 'on_break' ? ('warning' as const) : ('success' as const),
+      tone: e.outsideZone
+        ? ('danger' as const)
+        : e.stale || e.state === 'on_break'
+          ? ('warning' as const)
+          : ('success' as const),
+    }));
+
+  const mapPolylines = (snapshot?.employees ?? [])
+    .filter((e) => Array.isArray(e.trail) && e.trail.length >= 2)
+    .map((e) => ({
+      id: `trail-${e.employeeId}`,
+      label: `${e.employeeName} · Last ${e.trail!.length} GPS points`,
+      points: e.trail!.map((pt) => ({ lat: pt.latitude, lng: pt.longitude })),
+      tone: e.outsideZone ? ('danger' as const) : e.stale ? ('warning' as const) : ('primary' as const),
     }));
 
   return (
@@ -239,6 +272,11 @@ export function MonitoringPage({ lang, user, company, workSites }: Props) {
       >
         {error && <div className={pagesStyles.errorBox} style={{ marginBottom: 12 }}>{error}</div>}
         {notice && <div className={pagesStyles.successBox} style={{ marginBottom: 12 }}>{notice}</div>}
+        {!locationTrackingEnabled && (
+          <div className={pagesStyles.warningBannerBox} style={{ marginBottom: 12 }}>
+            Shift GPS location ping tracking is disabled in Company Settings (PDPL policy). Clock-in/out punches remain active, and stored GPS coordinates expire after {locationRetentionDays} day(s).
+          </div>
+        )}
 
         <div className={pagesStyles.toolbar}>
           <div className={pagesStyles.toolbarGroup}>
@@ -297,11 +335,13 @@ export function MonitoringPage({ lang, user, company, workSites }: Props) {
           <MapView
             fallbackCenter={{ lat: centerSite?.latitude || 24.7136, lng: centerSite?.longitude || 46.6753 }}
             defaultZoom={12}
+            zones={zones}
             markers={mapMarkers}
+            polylines={mapPolylines}
             attribution={mapProvider?.attribution}
             tileUrlTemplate={mapProvider?.tileUrlTemplate}
             maxZoom={mapProvider?.maxZoom}
-            height={360}
+            height={420}
             editable={false}
           />
         )}
@@ -339,13 +379,28 @@ export function MonitoringPage({ lang, user, company, workSites }: Props) {
           <div className={pagesStyles.modalForm}>
             <div><strong>{selectedEmp.employeeName}</strong> · {selectedEmp.department}</div>
             <div>Work Site: {selectedEmp.workSiteName}</div>
-            <div>Live State: {selectedEmp.state} (Late: {String(selectedEmp.isLate)}, Outside Zone: {String(selectedEmp.outsideZone)}, Stale: {String(selectedEmp.stale)})</div>
+            <div>
+              Live State: {selectedEmp.state} · Signal: {selectedEmp.signalStatus || (selectedEmp.stale ? 'stale' : selectedEmp.lastSignalUtc ? 'live' : 'no_signal')}
+              {' '}(Late: {String(selectedEmp.isLate)}, Outside Zone: {String(selectedEmp.outsideZone)})
+            </div>
             <div className={pagesStyles.monoCell}>Check-In UTC: {selectedEmp.checkInUtc || '—'}</div>
             <div className={pagesStyles.monoCell}>Last Signal UTC: {selectedEmp.lastSignalUtc || '—'}</div>
             <div className={pagesStyles.monoCell}>
               Coords: {selectedEmp.latitude ?? '—'}, {selectedEmp.longitude ?? '—'} (acc: {selectedEmp.accuracyMeters ?? '—'}m)
             </div>
             <div className={pagesStyles.monoCell}>Risk Flags: {selectedEmp.riskFlags.join(', ') || 'None'}</div>
+            {Array.isArray(selectedEmp.trail) && selectedEmp.trail.length > 0 && (
+              <div>
+                <div className={pagesStyles.sectionHeading}>Recent Shift Location Trail ({selectedEmp.trail.length} pts)</div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  {selectedEmp.trail.map((pt, idx) => (
+                    <div key={`${pt.recordedAtUtc}-${idx}`} className={pagesStyles.monoCell}>
+                      {idx + 1}. {pt.latitude.toFixed(5)}, {pt.longitude.toFixed(5)} · acc {pt.accuracyMeters ?? '—'}m · {formatUtcTimestamp(pt.recordedAtUtc)}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </Modal>

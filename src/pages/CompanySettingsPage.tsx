@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { Download, PackageCheck, Smartphone } from 'lucide-react';
 import { api } from '../api/client';
 import { CompanyLogo } from '../components/CompanyLogo';
 import { OnboardingWizard } from '../components/OnboardingWizard';
@@ -7,7 +8,18 @@ import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
 import { SelectField, TextField } from '../components/ui/Input';
 import { translations, type Lang } from '../i18n/translations';
-import type { Company, CompanyTemplate, DatabaseConfigState, DbAdapterKind, EarlyCheckoutReasonMode, ModuleDescriptor, Principal, PunchChannel, TestResult } from '../types/api';
+import type {
+  Company,
+  CompanyTemplate,
+  DatabaseConfigState,
+  DbAdapterKind,
+  EarlyCheckoutReasonMode,
+  MobileAppInfoDTO,
+  ModuleDescriptor,
+  Principal,
+  PunchChannel,
+  TestResult,
+} from '../types/api';
 import styles from './Pages.module.css';
 
 interface Props {
@@ -57,6 +69,9 @@ export function CompanySettingsPage({ lang, user, company, modules, section = 'p
   const [weekendDays, setWeekendDays] = useState<string[]>(company.weekendDays);
   const [retentionDays, setRetentionDays] = useState(String(company.retentionDays));
   const [locationRetentionDays, setLocationRetentionDays] = useState(String(company.locationRetentionDays ?? 30));
+  const [locationTrackingEnabled, setLocationTrackingEnabled] = useState<boolean>(
+    company.locationTrackingEnabled !== false,
+  );
   const [employeeIdFormat, setEmployeeIdFormat] = useState(company.onboardingConfig?.employeeIdFormat || 'EMP-{SEQ4}');
   const [onboardingSections, setOnboardingSections] = useState(
     company.onboardingConfig?.sections ?? DEFAULT_ONBOARDING_SECTIONS,
@@ -115,6 +130,14 @@ export function CompanySettingsPage({ lang, user, company, modules, section = 'p
   const [wizardOpen, setWizardOpen] = useState(false);
   const [qrCopied, setQrCopied] = useState(false);
 
+  // Mobile packaging & Hosted PUBLIC_APP_URL state (Task E1)
+  const [mobileInfo, setMobileInfo] = useState<MobileAppInfoDTO | null>(null);
+  const [publicUrlInput, setPublicUrlInput] = useState('');
+  const [buildingMobileZip, setBuildingMobileZip] = useState(false);
+  const [mobileBuildError, setMobileBuildError] = useState<string | null>(null);
+  const [mobileBuildNotice, setMobileBuildNotice] = useState<string | null>(null);
+  const [downloadUrlCopied, setDownloadUrlCopied] = useState(false);
+
   // SuperAdmin Database Engine & Connection state
   const [dbState, setDbState] = useState<DatabaseConfigState | null>(null);
   const [dbAdapter, setDbAdapter] = useState<DbAdapterKind>('mongo');
@@ -147,6 +170,7 @@ export function CompanySettingsPage({ lang, user, company, modules, section = 'p
     setWeekendDays(c.weekendDays);
     setRetentionDays(String(c.retentionDays));
     setLocationRetentionDays(String(c.locationRetentionDays ?? 30));
+    setLocationTrackingEnabled(c.locationTrackingEnabled !== false);
     setEmployeeIdFormat(c.onboardingConfig?.employeeIdFormat || 'EMP-{SEQ4}');
     setOnboardingSections(c.onboardingConfig?.sections ?? DEFAULT_ONBOARDING_SECTIONS);
     setEnabledModules(c.enabledModules);
@@ -190,6 +214,21 @@ export function CompanySettingsPage({ lang, user, company, modules, section = 'p
       })
       .catch(() => undefined);
   }, [user.role]);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .mobileAppInfo()
+      .then((res) => {
+        if (!active) return;
+        setMobileInfo(res);
+        setPublicUrlInput((prev) => prev || res.publicAppUrl || (typeof window !== 'undefined' ? window.location.origin : ''));
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     syncFormFromCompany(company);
@@ -351,6 +390,7 @@ export function CompanySettingsPage({ lang, user, company, modules, section = 'p
         weekendDays,
         retentionDays: Number(retentionDays),
         locationRetentionDays: Math.max(1, Number(locationRetentionDays) || 30),
+        locationTrackingEnabled,
         enabledModules,
         defaultShift: {
           startLocal: shiftStart,
@@ -515,8 +555,10 @@ export function CompanySettingsPage({ lang, user, company, modules, section = 'p
 
   const hasLogo = Boolean(logoPreviewUrl || company.logoUrl || company.logoDataUrl);
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const resolvedPublicBase = (mobileInfo?.publicAppUrl || publicUrlInput.trim() || origin).replace(/\/+$/, '');
   const codeParam = company.code || company.slug;
-  const mobileOnboardingUrl = `${origin}/api/v1/mobile/config${codeParam ? `?companyCode=${encodeURIComponent(codeParam)}` : ''}`;
+  const mobileOnboardingUrl = `${resolvedPublicBase}/api/v1/mobile/config${codeParam ? `?companyCode=${encodeURIComponent(codeParam)}` : ''}`;
+  const mobileDownloadFullUrl = `${resolvedPublicBase}${mobileInfo?.downloadUrl || '/api/v1/mobile/download'}`;
 
   async function handleCopyMobileUrl() {
     try {
@@ -525,6 +567,61 @@ export function CompanySettingsPage({ lang, user, company, modules, section = 'p
       setTimeout(() => setQrCopied(false), 2000);
     } catch {
       setNotice(mobileOnboardingUrl);
+    }
+  }
+
+  async function handleCopyDownloadUrl() {
+    try {
+      await navigator.clipboard.writeText(mobileDownloadFullUrl);
+      setDownloadUrlCopied(true);
+      setTimeout(() => setDownloadUrlCopied(false), 2000);
+    } catch {
+      setMobileBuildNotice(mobileDownloadFullUrl);
+    }
+  }
+
+  async function handleBuildMobilePackage() {
+    setMobileBuildError(null);
+    setMobileBuildNotice(null);
+    const trimmed = publicUrlInput.trim();
+    if (!trimmed) {
+      setMobileBuildError(
+        lang === 'ar'
+          ? 'يرجى إدخال عنوان الاستضافة العام (مثل https://attendance.company.com).'
+          : 'Please enter the hosted Public App URL (e.g. https://attendance.company.com).',
+      );
+      return;
+    }
+    setBuildingMobileZip(true);
+    try {
+      const built = await api.buildMobilePackage(trimmed);
+      const fresh = await api.mobileAppInfo().catch(() => null);
+      if (fresh) {
+        setMobileInfo(fresh);
+        setPublicUrlInput(fresh.publicAppUrl || built.publicAppUrl);
+      } else {
+        setMobileInfo((prev) => ({
+          appName: prev?.appName || 'Smart Attendance',
+          version: built.packageInfo.version,
+          buildNumber: built.packageInfo.buildNumber,
+          minimumAppVersion: built.packageInfo.minimumAppVersion,
+          minimumAndroidVersion: built.packageInfo.minimumAndroidVersion,
+          publicAppUrl: built.publicAppUrl,
+          downloadUrl: built.relativeDownloadUrl || '/api/v1/mobile/download',
+          packageReady: true,
+          packageInfo: built.packageInfo,
+        }));
+        setPublicUrlInput(built.publicAppUrl);
+      }
+      setMobileBuildNotice(
+        lang === 'ar'
+          ? `تم حفظ الرابط وبناء حزمة الأندرويد (${built.packageInfo.zipFileName}) بنجاح.`
+          : `Saved hosted URL and built ${built.packageInfo.zipFileName} (${Math.max(1, Math.round(built.packageInfo.sizeBytes / 1024))} KB). Ready for download.`,
+      );
+    } catch (err) {
+      setMobileBuildError(err instanceof Error ? err.message : 'Failed to build Android package');
+    } finally {
+      setBuildingMobileZip(false);
     }
   }
 
@@ -922,6 +1019,20 @@ export function CompanySettingsPage({ lang, user, company, modules, section = 'p
               onChange={(e) => setLocationRetentionDays(e.target.value)}
             />
           </div>
+          <label className={styles.checkboxRow} style={{ marginTop: 10 }}>
+            <input
+              id="comp-location-tracking-enabled"
+              type="checkbox"
+              checked={locationTrackingEnabled}
+              disabled={!canEditSettings}
+              onChange={(e) => setLocationTrackingEnabled(e.target.checked)}
+            />
+            <span>
+              {lang === 'ar'
+                ? 'تفعيل تتبع الموقع الدوري أثناء المناوبة فقط (PDPL؛ يتوقف أثناء الاستراحة وعند الانصراف)'
+                : 'Enable shift-only employee GPS location pings every 5 minutes (PDPL-compliant; paused on break and clock-out)'}
+            </span>
+          </label>
           <div className={styles.dayGrid} style={{ marginTop: 10 }}>
             {(
               [
@@ -1192,6 +1303,134 @@ export function CompanySettingsPage({ lang, user, company, modules, section = 'p
             </Button>
           </div>
         </div>
+      </div>
+
+      <div className={styles.dbSection} data-testid="mobile-package-builder">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <Smartphone size={16} aria-hidden="true" />
+          <p className={styles.sectionHeading} style={{ marginBottom: 0 }}>
+            {lang === 'ar'
+              ? 'عنوان الاستضافة العام وحزمة تطبيق الأندرويد (PUBLIC_APP_URL)'
+              : 'Hosted Production URL & Android App Package (PUBLIC_APP_URL)'}
+          </p>
+        </div>
+        <p className={styles.moduleMeta}>
+          {lang === 'ar'
+            ? 'أدخل عنوان الاستضافة النهائي للخادم ثم اضغط "حفظ وبناء الحزمة" لتحديث رموز QR وروابط التحميل وإعدادات التطبيق وتجهيز ملف ZIP.'
+            : 'Enter your hosted production URL and build the Android distribution ZIP. All QR codes, deep links, email links, and Flutter configuration update automatically.'}
+        </p>
+
+        {mobileBuildError && <div className={styles.errorBox}>{mobileBuildError}</div>}
+        {mobileBuildNotice && <div className={styles.successBox}>{mobileBuildNotice}</div>}
+
+        <div className={styles.urlReadonlyRow} style={{ alignItems: 'flex-end' }}>
+          <div style={{ flex: '1 1 300px', minWidth: 0 }}>
+            <TextField
+              id="mobile-public-app-url"
+              type="url"
+              label={lang === 'ar' ? 'رابط الإنتاج العام (PUBLIC_APP_URL)' : 'Hosted Production URL (PUBLIC_APP_URL)'}
+              value={publicUrlInput}
+              disabled={!canEditSettings || buildingMobileZip}
+              onChange={(e) => setPublicUrlInput(e.target.value)}
+              placeholder="https://attendance.yourcompany.com"
+            />
+          </div>
+          {canEditSettings && (
+            <Button
+              type="button"
+              disabled={buildingMobileZip}
+              onClick={() => void handleBuildMobilePackage()}
+            >
+              <PackageCheck size={15} aria-hidden="true" />
+              <span>
+                {buildingMobileZip
+                  ? lang === 'ar'
+                    ? 'جاري البناء...'
+                    : 'Building ZIP...'
+                  : lang === 'ar'
+                    ? 'حفظ الرابط وبناء حزمة الأندرويد'
+                    : 'Save URL & Build Android ZIP'}
+              </span>
+            </Button>
+          )}
+        </div>
+
+        {mobileInfo && (
+          <div className={styles.dbStatusRow}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>
+              <span className={styles.dbBadge}>
+                v{mobileInfo.version}+{mobileInfo.buildNumber}
+              </span>
+              <span className={styles.moduleMeta}>
+                Min Android: {mobileInfo.minimumAndroidVersion} · Min App: {mobileInfo.minimumAppVersion}
+              </span>
+              {mobileInfo.packageReady && mobileInfo.packageInfo ? (
+                <span className={`${styles.vaultBadge} ${styles.vaultBadgeConnected}`}>
+                  ZIP Ready · {Math.max(1, Math.round(mobileInfo.packageInfo.sizeBytes / 1024))} KB ·{' '}
+                  {mobileInfo.packageInfo.apkIncluded ? 'APK Embedded' : 'Config & Builder Bundle'}
+                </span>
+              ) : (
+                <span className={`${styles.vaultBadge} ${styles.vaultBadgeNeutral}`}>
+                  Not Built Yet
+                </span>
+              )}
+            </div>
+            <div className={styles.actionRow}>
+              <Button type="button" variant="secondary" size="sm" onClick={() => void handleCopyDownloadUrl()}>
+                {downloadUrlCopied ? t.copiedNotice : lang === 'ar' ? 'نسخ رابط التحميل' : 'Copy Download Link'}
+              </Button>
+              {mobileInfo.packageReady && (
+                <a
+                  href={api.mobileDownloadUrl()}
+                  download={mobileInfo.packageInfo?.zipFileName || `smart-attendance-android-v${mobileInfo.version}.zip`}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    padding: '6px 12px',
+                    borderRadius: 'var(--radius-md)',
+                    backgroundColor: 'var(--color-primary)',
+                    color: 'var(--color-primary-contrast, #fff)',
+                    fontSize: 12,
+                    fontWeight: 600,
+                    textDecoration: 'none',
+                  }}
+                >
+                  <Download size={14} aria-hidden="true" />
+                  <span>{lang === 'ar' ? 'تحميل ملف ZIP' : 'Download ZIP'}</span>
+                </a>
+              )}
+            </div>
+          </div>
+        )}
+
+        {mobileInfo?.packageReady && mobileInfo.packageInfo && (
+          <div className={styles.mobileQrSection} style={{ marginTop: 4 }}>
+            <QrCodeMatrix
+              value={mobileDownloadFullUrl}
+              size={140}
+              label="Android Package Download QR"
+            />
+            <div className={styles.mobileQrBody}>
+              <div className={styles.moduleMeta}>
+                <strong>{lang === 'ar' ? 'ملف الحزمة:' : 'Archive:'}</strong>{' '}
+                <span className={styles.monoCell}>{mobileInfo.packageInfo.zipFileName}</span>
+              </div>
+              <div className={styles.moduleMeta}>
+                <strong>SHA-256:</strong>{' '}
+                <span className={styles.monoCell} style={{ wordBreak: 'break-all' }}>
+                  {mobileInfo.packageInfo.sha256}
+                </span>
+              </div>
+              <div className={styles.moduleMeta}>
+                <strong>{lang === 'ar' ? 'تعليمات التثبيت:' : 'Install Steps:'}</strong>{' '}
+                {lang === 'ar'
+                  ? 'قم بتحميل الملف وفك الضغط، ثم ثبّت ملف APK على جهاز الأندرويد وأدخل رمز الشركة والرقم الوظيفي.'
+                  : 'Download & extract the ZIP archive, install the APK on Android (allow unknown sources if prompted), then sign in with Company Code, Employee ID, and Password.'}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
       {user.role === 'SuperAdmin' && (

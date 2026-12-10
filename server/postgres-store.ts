@@ -1,5 +1,16 @@
-import { Pool, type PoolConfig } from 'pg';
+import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+import fs from 'node:fs';
+import net from 'node:net';
+import tls from 'node:tls';
+import { Pool, type PoolClient, type PoolConfig } from 'pg';
 import { uuidv7 } from './crypto.ts';
+import {
+  classifyConnectionError,
+  withTimeout,
+  type ConnectionFailureType,
+  type ConnectionTestStep,
+} from './modules/cache.ts';
 import type {
   AssetActivityRecord,
   AssetAuditCycle,
@@ -28,6 +39,8 @@ import type {
   EmployeeRecord,
   ExportedCollectionMap,
   HelloGreeting,
+  LocationPingRecord,
+  PersistedSessionRecord,
   ProjectLocation,
   RefreshTokenRecord,
   SchemaMigrationRecord,
@@ -52,12 +65,130 @@ import { createSeedRolesForCompany } from './modules/rbac.ts';
 
 export interface PostgresConnectionConfig {
   uri?: string;
+  directUri?: string;
   host?: string;
   port?: number;
   database?: string;
   user?: string;
   password?: string;
   tls?: boolean;
+  allowSelfSigned?: boolean;
+  maxConnections?: number;
+}
+
+export interface ParsedPostgresOptions {
+  host: string;
+  port: number;
+  database: string;
+  user: string;
+  password?: string;
+  sslMode: string;
+  useTls: boolean;
+  allowSelfSigned: boolean;
+  sslOptions?: tls.ConnectionOptions;
+  connectionTimeoutMs: number;
+  idleTimeoutMs: number;
+  statementTimeoutMs: number;
+  maxConnections: number;
+}
+
+function loadOptionalPgCaCert(): string | undefined {
+  for (const envName of ['POSTGRES_CA_CERT', 'PG_CA_CERT', 'DATABASE_CA_CERT']) {
+    const raw = process.env[envName]?.trim();
+    if (!raw) continue;
+    if (raw.includes('-----BEGIN')) {
+      return raw.replace(/\\n/g, '\n');
+    }
+    try {
+      if (fs.existsSync(raw)) {
+        return fs.readFileSync(raw, 'utf8');
+      }
+    } catch {
+      // ignore unreadable path
+    }
+  }
+  return undefined;
+}
+
+export function parsePostgresConfig(cfg: PostgresConnectionConfig, useDirect = false): ParsedPostgresOptions {
+  const connectionTimeoutMs = Number(process.env.PG_TIMEOUT_MS || 5000) || 5000;
+  const idleTimeoutMs = Number(process.env.PG_IDLE_TIMEOUT_MS || 15_000) || 15_000;
+  const statementTimeoutMs = Number(process.env.PG_STATEMENT_TIMEOUT_MS || 8000) || 8000;
+  const maxConnections = Math.min(
+    50,
+    Math.max(1, Number(cfg.maxConnections || process.env.PG_POOL_MAX || 10) || 10),
+  );
+  const ca = loadOptionalPgCaCert();
+  const rawUri = useDirect ? cfg.directUri?.trim() : cfg.uri?.trim();
+
+  let host = cfg.host?.trim() || '127.0.0.1';
+  let port = Number(cfg.port) || 5432;
+  let database = cfg.database?.trim() || 'smart_attendance';
+  let user = cfg.user?.trim() || 'postgres';
+  let password = cfg.password || undefined;
+  let sslMode = '';
+
+  if (rawUri) {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUri);
+    } catch {
+      throw new Error('Invalid PostgreSQL URL format. Expected postgresql:// or postgres:// URI.');
+    }
+    if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
+      throw new Error(`Unsupported PostgreSQL URL scheme "${parsed.protocol}". Expected postgresql:// or postgres://.`);
+    }
+    if (parsed.hostname) host = parsed.hostname;
+    if (parsed.port) {
+      const p = Number(parsed.port);
+      if (Number.isInteger(p) && p > 0 && p <= 65535) port = p;
+    }
+    const dbFromPath = parsed.pathname.replace(/^\/+/, '');
+    if (dbFromPath) database = decodeURIComponent(dbFromPath);
+    if (parsed.username) user = decodeURIComponent(parsed.username);
+    if (parsed.password) password = decodeURIComponent(parsed.password);
+    sslMode = (parsed.searchParams.get('sslmode') || '').trim().toLowerCase();
+  }
+
+  // Respect explicit sslmode=disable unless cfg.tls forces TLS; support sslmode=require/verify-ca/verify-full
+  const tlsFromSslMode =
+    sslMode === 'require' ||
+    sslMode === 'verify-ca' ||
+    sslMode === 'verify-full' ||
+    sslMode === 'no-verify' ||
+    sslMode === 'prefer' ||
+    sslMode === 'allow';
+  const useTls = sslMode === 'disable' ? Boolean(cfg.tls) : Boolean(cfg.tls) || tlsFromSslMode;
+
+  // Off by default: rejectUnauthorized is true unless admin explicitly allows self-signed or sslmode=no-verify
+  const allowSelfSigned =
+    Boolean(cfg.allowSelfSigned) ||
+    process.env.POSTGRES_ALLOW_SELF_SIGNED === 'true' ||
+    sslMode === 'no-verify';
+
+  const sslOptions: tls.ConnectionOptions | undefined = useTls
+    ? {
+        ...(net.isIP(host) ? {} : { servername: host }),
+        rejectUnauthorized: !allowSelfSigned,
+        ...(ca ? { ca } : {}),
+      }
+    : undefined;
+
+  return {
+    host,
+    port,
+    database,
+    user,
+    password,
+    sslMode: sslMode || (useTls ? 'require' : 'disable'),
+    useTls,
+    allowSelfSigned,
+    sslOptions,
+    connectionTimeoutMs,
+    idleTimeoutMs,
+    statementTimeoutMs,
+    maxConnections,
+  };
 }
 
 const PG_SCHEMA_MIGRATIONS: Array<{ version: string; description: string; statements: string[] }> = [
@@ -174,6 +305,27 @@ const PG_SCHEMA_MIGRATIONS: Array<{ version: string; description: string; statem
       )`,
     ],
   },
+  {
+    version: '0002_location_pings',
+    description: 'Dedicated table for mobile shift location pings with 30-day retention index',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS location_pings (
+        id VARCHAR(64) PRIMARY KEY,
+        company_id VARCHAR(64) NOT NULL,
+        employee_id VARCHAR(64) NOT NULL,
+        user_id VARCHAR(64) NOT NULL,
+        work_site_id VARCHAR(64) NOT NULL,
+        latitude DOUBLE PRECISION NOT NULL,
+        longitude DOUBLE PRECISION NOT NULL,
+        accuracy_meters DOUBLE PRECISION NULL,
+        inside_zone BOOLEAN NULL,
+        captured_at_utc TIMESTAMPTZ NOT NULL,
+        received_at_utc TIMESTAMPTZ NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_location_pings_company_emp_time ON location_pings (company_id, employee_id, captured_at_utc DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_location_pings_retention ON location_pings (company_id, captured_at_utc)`,
+    ],
+  },
 ];
 
 export const ALL_EXPORTABLE_COLLECTIONS = [
@@ -208,30 +360,121 @@ export const ALL_EXPORTABLE_COLLECTIONS = [
   'asset_requests',
   'table_column_preferences',
   'attendance_appeals',
+  'location_pings',
 ] as const;
 
-export function buildPoolConfig(cfg: PostgresConnectionConfig): PoolConfig {
-  const timeoutMs = Number(process.env.PG_TIMEOUT_MS || 4000) || 4000;
-  if (cfg.uri && cfg.uri.trim()) {
-    return {
-      connectionString: cfg.uri.trim(),
-      connectionTimeoutMillis: timeoutMs,
-      idleTimeoutMillis: 15_000,
-      max: 10,
-      ...(cfg.tls ? { ssl: { rejectUnauthorized: false } } : {}),
-    };
-  }
+export function buildPoolConfig(cfg: PostgresConnectionConfig, useDirect = false): PoolConfig {
+  const parsed = parsePostgresConfig(cfg, useDirect);
   return {
-    host: cfg.host?.trim() || '127.0.0.1',
-    port: cfg.port || 5432,
-    database: cfg.database?.trim() || 'smart_attendance',
-    user: cfg.user?.trim() || 'postgres',
-    password: cfg.password || undefined,
-    connectionTimeoutMillis: timeoutMs,
-    idleTimeoutMillis: 15_000,
-    max: 10,
-    ...(cfg.tls ? { ssl: { rejectUnauthorized: false } } : {}),
+    host: parsed.host,
+    port: parsed.port,
+    database: parsed.database,
+    user: parsed.user,
+    password: parsed.password,
+    max: parsed.maxConnections,
+    idleTimeoutMillis: parsed.idleTimeoutMs,
+    connectionTimeoutMillis: parsed.connectionTimeoutMs,
+    statement_timeout: parsed.statementTimeoutMs,
+    query_timeout: parsed.statementTimeoutMs,
+    ...(parsed.sslOptions ? { ssl: parsed.sslOptions } : {}),
   };
+}
+
+export function createPgPool(cfg: PostgresConnectionConfig, useDirect = false): Pool {
+  const pool = new Pool(buildPoolConfig(cfg, useDirect));
+  pool.on('error', () => {
+    // Pool idle client errors are surfaced cleanly on active operations
+  });
+  return pool;
+}
+
+function testPgTcpConnect(host: string, port: number, timeoutMs: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host, port });
+    let done = false;
+    const finish = (err?: Error) => {
+      if (done) return;
+      done = true;
+      socket.destroy();
+      if (err) reject(err);
+      else resolve();
+    };
+    socket.setTimeout(timeoutMs, () => {
+      finish(
+        Object.assign(new Error(`TCP connection to ${host}:${port} timed out after ${timeoutMs}ms`), {
+          code: 'ETIMEDOUT',
+        }),
+      );
+    });
+    socket.once('connect', () => finish());
+    socket.once('error', (err) => finish(err));
+  });
+}
+
+function testPgSslRequestAndHandshake(
+  host: string,
+  port: number,
+  sslOptions: tls.ConnectionOptions,
+  timeoutMs: number,
+): Promise<{ supported: boolean }> {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host, port });
+    let tlsSocket: tls.TLSSocket | null = null;
+    let done = false;
+    const cleanup = () => {
+      if (tlsSocket && !tlsSocket.destroyed) tlsSocket.destroy();
+      if (!socket.destroyed) socket.destroy();
+    };
+    const finish = (err?: Error, res?: { supported: boolean }) => {
+      if (done) return;
+      done = true;
+      cleanup();
+      if (err) reject(err);
+      else resolve(res ?? { supported: true });
+    };
+    socket.setTimeout(timeoutMs, () => {
+      finish(
+        Object.assign(new Error(`PostgreSQL TLS handshake timed out after ${timeoutMs}ms`), {
+          code: 'ETIMEDOUT',
+        }),
+      );
+    });
+    socket.once('error', (err) => finish(err));
+    socket.once('connect', () => {
+      // Standard PostgreSQL SSLRequest startup packet: length=8, code=80877103
+      const sslReq = Buffer.from([0, 0, 0, 8, 4, 210, 22, 47]);
+      socket.write(sslReq);
+    });
+    socket.once('data', (chunk) => {
+      const reply = chunk.toString('ascii', 0, 1);
+      if (reply === 'N') {
+        finish(
+          Object.assign(new Error('PostgreSQL server/pooler does not support SSL/TLS (replied N)'), {
+            code: 'ERR_TLS_NOT_SUPPORTED',
+          }),
+        );
+        return;
+      }
+      if (reply !== 'S') {
+        finish(new Error(`Unexpected SSL negotiation byte from PostgreSQL server: ${JSON.stringify(reply)}`));
+        return;
+      }
+      socket.setTimeout(0);
+      tlsSocket = tls.connect({
+        socket,
+        ...sslOptions,
+      });
+      tlsSocket.setTimeout(timeoutMs, () => {
+        finish(
+          Object.assign(new Error(`PostgreSQL TLS handshake timed out after ${timeoutMs}ms`), {
+            code: 'ETIMEDOUT',
+          }),
+        );
+      });
+      tlsSocket.once('secureConnect', () => finish(undefined, { supported: true }));
+      tlsSocket.once('error', (err) => finish(err));
+    });
+  });
 }
 
 export async function testPostgresConnection(cfg: PostgresConnectionConfig): Promise<{
@@ -239,24 +482,273 @@ export async function testPostgresConnection(cfg: PostgresConnectionConfig): Pro
   latencyMs: number;
   serverVersion?: string;
   error?: string;
+  errorType?: ConnectionFailureType;
+  advice?: string;
+  steps: ConnectionTestStep[];
 }> {
-  const start = Date.now();
-  const pool = new Pool(buildPoolConfig(cfg));
+  const totalStart = Date.now();
+  const steps: ConnectionTestStep[] = [];
+  let parsed: ParsedPostgresOptions;
   try {
-    const res = await pool.query<{ ver: string }>('SELECT version() AS ver');
-    return {
-      ok: true,
-      latencyMs: Date.now() - start,
-      serverVersion: res.rows[0]?.ver?.split(' ').slice(0, 2).join(' '),
-    };
+    parsed = parsePostgresConfig(cfg, false);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const classified = classifyConnectionError(err, 'postgres');
     return {
       ok: false,
-      latencyMs: Date.now() - start,
-      error: msg.replace(/\/\/[^@/\s]+@/g, '//****:****@'),
+      latencyMs: Date.now() - totalStart,
+      error: classified.message,
+      errorType: classified.errorType,
+      advice: classified.advice,
+      steps: [
+        {
+          step: 'parse',
+          label: 'URL / option parse',
+          ok: false,
+          durationMs: Date.now() - totalStart,
+          detail: classified.message,
+          errorType: classified.errorType,
+        },
+      ],
+    };
+  }
+
+  // Step 1: DNS lookup
+  let resolvedHost = parsed.host;
+  const dnsStart = Date.now();
+  try {
+    if (net.isIP(parsed.host)) {
+      steps.push({
+        step: 'dns',
+        label: 'DNS lookup',
+        ok: true,
+        durationMs: Date.now() - dnsStart,
+        detail: `IP literal (${parsed.host})`,
+      });
+    } else {
+      const lookup = await withTimeout(dns.lookup(parsed.host), 2500, 'PostgreSQL DNS lookup');
+      resolvedHost = lookup.address;
+      steps.push({
+        step: 'dns',
+        label: 'DNS lookup',
+        ok: true,
+        durationMs: Date.now() - dnsStart,
+        detail: `${parsed.host} -> ${lookup.address}`,
+      });
+    }
+  } catch (err) {
+    const classified = classifyConnectionError(err, 'postgres');
+    steps.push({
+      step: 'dns',
+      label: 'DNS lookup',
+      ok: false,
+      durationMs: Date.now() - dnsStart,
+      detail: classified.message,
+      errorType: classified.errorType,
+    });
+    return {
+      ok: false,
+      latencyMs: Date.now() - totalStart,
+      error: classified.message,
+      errorType: classified.errorType,
+      advice: classified.advice,
+      steps,
+    };
+  }
+
+  // Step 2: TCP connect
+  const tcpStart = Date.now();
+  try {
+    await testPgTcpConnect(resolvedHost, parsed.port, parsed.connectionTimeoutMs);
+    steps.push({
+      step: 'tcp',
+      label: 'TCP connect',
+      ok: true,
+      durationMs: Date.now() - tcpStart,
+      detail: `${resolvedHost}:${parsed.port}`,
+    });
+  } catch (err) {
+    const classified = classifyConnectionError(err, 'postgres');
+    steps.push({
+      step: 'tcp',
+      label: 'TCP connect',
+      ok: false,
+      durationMs: Date.now() - tcpStart,
+      detail: classified.message,
+      errorType: classified.errorType,
+    });
+    return {
+      ok: false,
+      latencyMs: Date.now() - totalStart,
+      error: classified.message,
+      errorType: classified.errorType,
+      advice: classified.advice,
+      steps,
+    };
+  }
+
+  // Step 3: TLS handshake (SSLRequest + TLS negotiation)
+  if (parsed.useTls && parsed.sslOptions) {
+    const tlsStart = Date.now();
+    try {
+      await testPgSslRequestAndHandshake(resolvedHost, parsed.port, parsed.sslOptions, parsed.connectionTimeoutMs);
+      steps.push({
+        step: 'tls',
+        label: 'TLS handshake',
+        ok: true,
+        durationMs: Date.now() - tlsStart,
+        detail: `sslmode=${parsed.sslMode}, verify=${parsed.allowSelfSigned ? 'allow-self-signed' : 'strict'}`,
+      });
+    } catch (err) {
+      const classified = classifyConnectionError(err, 'postgres');
+      steps.push({
+        step: 'tls',
+        label: 'TLS handshake',
+        ok: false,
+        durationMs: Date.now() - tlsStart,
+        detail: classified.message,
+        errorType: classified.errorType,
+      });
+      return {
+        ok: false,
+        latencyMs: Date.now() - totalStart,
+        error: classified.message,
+        errorType: classified.errorType,
+        advice: classified.advice,
+        steps,
+      };
+    }
+  } else {
+    steps.push({
+      step: 'tls',
+      label: 'TLS handshake',
+      ok: true,
+      durationMs: 0,
+      detail: 'Skipped (TLS disabled)',
+    });
+  }
+
+  // Step 4-6: Runtime pg Pool factory -> Authentication, SELECT 1, Transaction write+rollback
+  const pool = createPgPool(cfg, false);
+  let client: PoolClient | null = null;
+  try {
+    const authStart = Date.now();
+    try {
+      client = await withTimeout(
+        pool.connect() as Promise<PoolClient>,
+        parsed.connectionTimeoutMs + 500,
+        'PostgreSQL connect/auth',
+      );
+      steps.push({
+        step: 'auth',
+        label: 'Authentication',
+        ok: true,
+        durationMs: Date.now() - authStart,
+        detail: `Authenticated as ${parsed.user} on ${parsed.database}`,
+      });
+    } catch (err) {
+      const classified = classifyConnectionError(err, 'postgres');
+      steps.push({
+        step: 'auth',
+        label: 'Authentication',
+        ok: false,
+        durationMs: Date.now() - authStart,
+        detail: classified.message,
+        errorType: classified.errorType,
+      });
+      return {
+        ok: false,
+        latencyMs: Date.now() - totalStart,
+        error: classified.message,
+        errorType: classified.errorType,
+        advice: classified.advice,
+        steps,
+      };
+    }
+
+    const selectStart = Date.now();
+    let serverVersion: string | undefined;
+    try {
+      const res = await withTimeout(
+        client.query<{ ok: number; ver: string }>('SELECT $1::int AS ok, version() AS ver', [1]),
+        parsed.statementTimeoutMs,
+        'PostgreSQL SELECT 1',
+      );
+      serverVersion = res.rows[0]?.ver?.split(' ').slice(0, 2).join(' ');
+      steps.push({
+        step: 'select_1',
+        label: 'SELECT 1 & parameterized query',
+        ok: true,
+        durationMs: Date.now() - selectStart,
+        detail: serverVersion || 'SELECT 1 OK',
+      });
+    } catch (err) {
+      const classified = classifyConnectionError(err, 'postgres');
+      steps.push({
+        step: 'select_1',
+        label: 'SELECT 1 & parameterized query',
+        ok: false,
+        durationMs: Date.now() - selectStart,
+        detail: classified.message,
+        errorType: classified.errorType,
+      });
+      return {
+        ok: false,
+        latencyMs: Date.now() - totalStart,
+        error: classified.message,
+        errorType: classified.errorType,
+        advice: classified.advice,
+        steps,
+      };
+    }
+
+    const txStart = Date.now();
+    try {
+      await withTimeout(
+        (async () => {
+          await client!.query('BEGIN');
+          await client!.query('CREATE TEMP TABLE _sa_tx_probe (k TEXT) ON COMMIT DROP');
+          await client!.query('INSERT INTO _sa_tx_probe (k) VALUES ($1)', [`probe:${crypto.randomUUID()}`]);
+          await client!.query('ROLLBACK');
+        })(),
+        parsed.statementTimeoutMs,
+        'PostgreSQL transaction write/rollback',
+      );
+      steps.push({
+        step: 'tx_write_rollback',
+        label: 'Transaction write + ROLLBACK',
+        ok: true,
+        durationMs: Date.now() - txStart,
+        detail: 'Write probe committed to temp table and cleanly rolled back',
+      });
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      const classified = classifyConnectionError(err, 'postgres');
+      steps.push({
+        step: 'tx_write_rollback',
+        label: 'Transaction write + ROLLBACK',
+        ok: false,
+        durationMs: Date.now() - txStart,
+        detail: classified.message,
+        errorType: classified.errorType,
+      });
+      return {
+        ok: false,
+        latencyMs: Date.now() - totalStart,
+        error: classified.message,
+        errorType: classified.errorType,
+        advice: classified.advice,
+        steps,
+      };
+    }
+
+    return {
+      ok: true,
+      latencyMs: Date.now() - totalStart,
+      serverVersion,
+      steps,
     };
   } finally {
+    if (client) client.release();
     await pool.end().catch(() => {});
   }
 }
@@ -264,25 +756,46 @@ export async function testPostgresConnection(cfg: PostgresConnectionConfig): Pro
 export class PostgresStore implements DataStore {
   readonly adapterName = 'postgres' as const;
   readonly databaseName: string;
+  schemaName = 'public';
+  serverVersion?: string;
   private readonly pool: Pool;
+  private readonly migrationPool: Pool;
+  private readonly hasSeparateDirectPool: boolean;
 
   constructor(cfg: PostgresConnectionConfig) {
-    this.databaseName = cfg.database?.trim() || 'smart_attendance';
-    this.pool = new Pool(buildPoolConfig(cfg));
-    this.pool.on('error', () => {
-      // Pool background idle client errors are surfaced on next query
-    });
+    const parsed = parsePostgresConfig(cfg, false);
+    this.databaseName = parsed.database;
+    this.pool = createPgPool(cfg, false);
+    if (cfg.directUri && cfg.directUri.trim()) {
+      this.migrationPool = createPgPool(cfg, true);
+      this.hasSeparateDirectPool = true;
+    } else {
+      this.migrationPool = this.pool;
+      this.hasSeparateDirectPool = false;
+    }
   }
 
   static async connect(cfg: PostgresConnectionConfig): Promise<PostgresStore> {
     const store = new PostgresStore(cfg);
-    await store.init();
-    return store;
+    try {
+      await store.init();
+      return store;
+    } catch (err) {
+      await store.close().catch(() => {});
+      throw err;
+    }
   }
 
   async init(): Promise<void> {
-    const client = await this.pool.connect();
+    const client = await this.migrationPool.connect();
     try {
+      const meta = await client.query<{ ver: string; sch: string }>('SELECT version() AS ver, current_schema() AS sch');
+      if (meta.rows[0]?.ver) {
+        this.serverVersion = meta.rows[0].ver.split(' ').slice(0, 2).join(' ');
+      }
+      if (meta.rows[0]?.sch) {
+        this.schemaName = meta.rows[0].sch;
+      }
       await client.query(`CREATE TABLE IF NOT EXISTS _pg_schema_migrations (
         version VARCHAR(64) PRIMARY KEY,
         description TEXT NOT NULL,
@@ -314,7 +827,17 @@ export class PostgresStore implements DataStore {
 
   async ping(): Promise<boolean> {
     try {
-      await this.pool.query('SELECT 1');
+      if (!this.serverVersion) {
+        const res = await this.pool.query<{ ver: string; sch: string }>('SELECT version() AS ver, current_schema() AS sch');
+        if (res.rows[0]?.ver) {
+          this.serverVersion = res.rows[0].ver.split(' ').slice(0, 2).join(' ');
+        }
+        if (res.rows[0]?.sch) {
+          this.schemaName = res.rows[0].sch;
+        }
+      } else {
+        await this.pool.query('SELECT 1');
+      }
       return true;
     } catch {
       return false;
@@ -323,6 +846,9 @@ export class PostgresStore implements DataStore {
 
   async close(): Promise<void> {
     await this.pool.end();
+    if (this.hasSeparateDirectPool) {
+      await this.migrationPool.end().catch(() => {});
+    }
   }
 
   private async kvList<T>(collectionName: string, companyId?: string): Promise<T[]> {
@@ -607,6 +1133,30 @@ export class PostgresStore implements DataStore {
     });
   }
 
+  async findEmployeeByUserId(companyId: string, userId: string): Promise<EmployeeRecord | null> {
+    const res = await this.pool.query<{ payload_json: EmployeeRecord }>(
+      'SELECT payload_json FROM employees WHERE company_id = $1 AND user_id = $2 LIMIT 1',
+      [companyId, userId],
+    );
+    return res.rows[0]?.payload_json ?? null;
+  }
+
+  async saveSessionRecord(rec: PersistedSessionRecord): Promise<void> {
+    await this.kvUpsert('server_sessions', '_sessions_', rec.tokenHash, rec);
+  }
+
+  async getSessionRecordByTokenHash(tokenHash: string): Promise<PersistedSessionRecord | null> {
+    return this.kvGet<PersistedSessionRecord>('server_sessions', '_sessions_', tokenHash);
+  }
+
+  async revokeSessionRecordByTokenHash(tokenHash: string): Promise<void> {
+    const existing = await this.getSessionRecordByTokenHash(tokenHash);
+    if (existing && !existing.revokedAtUtc) {
+      existing.revokedAtUtc = new Date().toISOString();
+      await this.saveSessionRecord(existing);
+    }
+  }
+
   async hasDuplicateEmployee(companyId: string, nationalIdHash: string, email: string): Promise<boolean> {
     const res = await this.pool.query<{ cnt: string }>(
       'SELECT COUNT(*)::text AS cnt FROM employees WHERE company_id = $1 AND (national_id_hash = $2 OR LOWER(email) = $3)',
@@ -829,7 +1379,7 @@ export class PostgresStore implements DataStore {
 
   async acquireMigrationLock(lockId: string, ownerId: string, ttlMs: number): Promise<boolean> {
     const expiresAt = new Date(Date.now() + Math.max(1000, ttlMs)).toISOString();
-    const res = await this.pool.query(
+    const res = await this.migrationPool.query(
       `INSERT INTO migration_locks (lock_id, owner_id, acquired_at_utc, expires_at_utc)
        VALUES ($1, $2, NOW(), $3)
        ON CONFLICT (lock_id) DO UPDATE SET
@@ -843,7 +1393,7 @@ export class PostgresStore implements DataStore {
   }
 
   async releaseMigrationLock(lockId: string, ownerId: string): Promise<void> {
-    await this.pool.query('DELETE FROM migration_locks WHERE lock_id = $1 AND owner_id = $2', [lockId, ownerId]);
+    await this.migrationPool.query('DELETE FROM migration_locks WHERE lock_id = $1 AND owner_id = $2', [lockId, ownerId]);
   }
 
   async getSystemSchemaState(): Promise<SystemSchemaState | null> {
@@ -1164,6 +1714,86 @@ export class PostgresStore implements DataStore {
     await this.kvUpsert('attendance_appeals', appeal.companyId, appeal.id, appeal);
   }
 
+  async saveLocationPing(ping: LocationPingRecord): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO location_pings (
+        id, company_id, employee_id, user_id, work_site_id, latitude, longitude,
+        accuracy_meters, inside_zone, captured_at_utc, received_at_utc
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+      ON CONFLICT (id) DO NOTHING`,
+      [
+        ping.id,
+        ping.companyId,
+        ping.employeeId,
+        ping.userId,
+        ping.workSiteId,
+        ping.latitude,
+        ping.longitude,
+        ping.accuracyMeters ?? null,
+        ping.insideZone ?? null,
+        ping.capturedAtUtc,
+        ping.receivedAtUtc,
+      ],
+    );
+  }
+
+  async listLocationPings(
+    companyId: string,
+    opts?: { employeeId?: string; sinceUtc?: string; limit?: number },
+  ): Promise<LocationPingRecord[]> {
+    const conds = ['company_id = $1'];
+    const args: unknown[] = [companyId];
+    if (opts?.employeeId) {
+      args.push(opts.employeeId);
+      conds.push(`(employee_id = $${args.length} OR user_id = $${args.length})`);
+    }
+    if (opts?.sinceUtc) {
+      args.push(opts.sinceUtc);
+      conds.push(`captured_at_utc >= $${args.length}`);
+    }
+    const limitClause = opts?.limit && opts.limit > 0 ? ` LIMIT ${Math.min(5000, Math.floor(opts.limit))}` : '';
+    const res = await this.pool.query<{
+      id: string;
+      company_id: string;
+      employee_id: string;
+      user_id: string;
+      work_site_id: string;
+      latitude: number;
+      longitude: number;
+      accuracy_meters: number | null;
+      inside_zone: boolean | null;
+      captured_at_utc: Date | string;
+      received_at_utc: Date | string;
+    }>(
+      `SELECT id, company_id, employee_id, user_id, work_site_id, latitude, longitude, accuracy_meters, inside_zone, captured_at_utc, received_at_utc
+       FROM location_pings
+       WHERE ${conds.join(' AND ')}
+       ORDER BY captured_at_utc DESC${limitClause}`,
+      args,
+    );
+    return res.rows.map((r) => ({
+      id: r.id,
+      companyId: r.company_id,
+      employeeId: r.employee_id,
+      userId: r.user_id,
+      workSiteId: r.work_site_id,
+      latitude: Number(r.latitude),
+      longitude: Number(r.longitude),
+      ...(r.accuracy_meters !== null && r.accuracy_meters !== undefined ? { accuracyMeters: Number(r.accuracy_meters) } : {}),
+      ...(r.inside_zone !== null && r.inside_zone !== undefined ? { insideZone: Boolean(r.inside_zone) } : {}),
+      capturedAtUtc: r.captured_at_utc instanceof Date ? r.captured_at_utc.toISOString() : String(r.captured_at_utc),
+      receivedAtUtc: r.received_at_utc instanceof Date ? r.received_at_utc.toISOString() : String(r.received_at_utc),
+    }));
+  }
+
+  async purgeLocationPingsBefore(companyId: string, cutoffUtc: string): Promise<number> {
+    const res = await this.pool.query(
+      'DELETE FROM location_pings WHERE company_id = $1 AND captured_at_utc < $2',
+      [companyId, cutoffUtc],
+    );
+    return res.rowCount ?? 0;
+  }
+
   async countCollections(): Promise<Record<string, number>> {
     const counts: Record<string, number> = {};
     const directTables = [
@@ -1174,6 +1804,7 @@ export class PostgresStore implements DataStore {
       ['employees', 'employees'],
       ['attendance', 'attendance'],
       ['audit_logs', 'audit_logs'],
+      ['location_pings', 'location_pings'],
     ] as const;
     for (const [key, table] of directTables) {
       const r = await this.pool.query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM ${table}`);
@@ -1205,12 +1836,42 @@ export class PostgresStore implements DataStore {
     out.employees = await queryDirect('employees');
     out.attendance = await queryDirect('attendance');
     out.audit_logs = await queryDirect('audit_logs');
+    const pingRes = companyIdFilter
+      ? await this.listLocationPings(companyIdFilter)
+      : (
+          await this.pool.query<{
+            id: string;
+            company_id: string;
+            employee_id: string;
+            user_id: string;
+            work_site_id: string;
+            latitude: number;
+            longitude: number;
+            accuracy_meters: number | null;
+            inside_zone: boolean | null;
+            captured_at_utc: Date | string;
+            received_at_utc: Date | string;
+          }>('SELECT id, company_id, employee_id, user_id, work_site_id, latitude, longitude, accuracy_meters, inside_zone, captured_at_utc, received_at_utc FROM location_pings')
+        ).rows.map((r) => ({
+          id: r.id,
+          companyId: r.company_id,
+          employeeId: r.employee_id,
+          userId: r.user_id,
+          workSiteId: r.work_site_id,
+          latitude: Number(r.latitude),
+          longitude: Number(r.longitude),
+          ...(r.accuracy_meters !== null && r.accuracy_meters !== undefined ? { accuracyMeters: Number(r.accuracy_meters) } : {}),
+          ...(r.inside_zone !== null && r.inside_zone !== undefined ? { insideZone: Boolean(r.inside_zone) } : {}),
+          capturedAtUtc: r.captured_at_utc instanceof Date ? r.captured_at_utc.toISOString() : String(r.captured_at_utc),
+          receivedAtUtc: r.received_at_utc instanceof Date ? r.received_at_utc.toISOString() : String(r.received_at_utc),
+        }));
+    out.location_pings = pingRes as unknown as Record<string, unknown>[];
 
     const schemaState = await this.getSystemSchemaState();
     out.schema_state = !companyIdFilter && schemaState ? [{ ...schemaState }] : [];
 
     const kvCollections = ALL_EXPORTABLE_COLLECTIONS.filter(
-      (c) => !['companies', 'users', 'worksites', 'employees', 'attendance', 'audit_logs', 'schema_state'].includes(c),
+      (c) => !['companies', 'users', 'worksites', 'employees', 'attendance', 'audit_logs', 'location_pings', 'schema_state'].includes(c),
     );
     for (const name of kvCollections) {
       if (companyIdFilter && (name === 'schema_migrations' || name === 'update_history')) {
@@ -1226,11 +1887,11 @@ export class PostgresStore implements DataStore {
     const cid = opts?.companyIdFilter;
     if (!cid) {
       await this.pool.query(
-        'TRUNCATE TABLE audit_logs, attendance, employees, worksites, refresh_tokens, users, companies, kv_collections, system_schema_state',
+        'TRUNCATE TABLE location_pings, audit_logs, attendance, employees, worksites, refresh_tokens, users, companies, kv_collections, system_schema_state',
       );
       return;
     }
-    for (const table of ['audit_logs', 'attendance', 'employees', 'worksites', 'refresh_tokens', 'users']) {
+    for (const table of ['location_pings', 'audit_logs', 'attendance', 'employees', 'worksites', 'refresh_tokens', 'users']) {
       await this.pool.query(`DELETE FROM ${table} WHERE company_id = $1`, [cid]);
     }
     await this.pool.query('DELETE FROM companies WHERE id = $1', [cid]);
@@ -1249,7 +1910,7 @@ export class PostgresStore implements DataStore {
     let imported = 0;
 
     if (opts?.mode === 'replace') {
-      if (['companies', 'users', 'worksites', 'employees', 'attendance', 'audit_logs'].includes(collectionName)) {
+      if (['companies', 'users', 'worksites', 'employees', 'attendance', 'audit_logs', 'location_pings'].includes(collectionName)) {
         if (cid) {
           const col = collectionName === 'companies' ? 'id' : 'company_id';
           await this.pool.query(`DELETE FROM ${collectionName} WHERE ${col} = $1`, [cid]);
@@ -1312,6 +1973,12 @@ export class PostgresStore implements DataStore {
           );
           imported++;
         }
+      } else if (collectionName === 'location_pings') {
+        const p = row as unknown as LocationPingRecord;
+        if (p.id && p.companyId) {
+          await this.saveLocationPing(p);
+          imported++;
+        }
       } else if (collectionName === 'schema_state') {
         const st = row as unknown as SystemSchemaState;
         await this.saveSystemSchemaState(st);
@@ -1344,8 +2011,10 @@ export function sanitizePgConfigPreview(cfg: PostgresConnectionConfig): Record<s
     database: cfg.database || '',
     user: cfg.user || '',
     tls: Boolean(cfg.tls),
+    allowSelfSigned: Boolean(cfg.allowSelfSigned),
     hasPassword: Boolean(cfg.password),
     hasUri: Boolean(cfg.uri),
+    hasDirectUri: Boolean(cfg.directUri),
   };
 }
 

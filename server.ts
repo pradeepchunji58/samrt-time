@@ -14,7 +14,21 @@ import {
   verifyPassword,
 } from './server/crypto.ts';
 import { createAppContext, seedModuleSampleData, type AppContext } from './server/app-context.ts';
-import { GENERIC_LOGIN_ERROR, getAllowedProjectIds, getVisibleTeamUserIds } from './server/modules/identity.ts';
+import {
+  classifyConnectionError,
+  sanitizeConnectionMessage,
+  withTimeout,
+  type ConnectionFailureType,
+  type ConnectionTestStep,
+  type RedisCallLog,
+} from './server/modules/cache.ts';
+import {
+  GENERIC_LOGIN_ERROR,
+  getAllowedProjectIds,
+  getVisibleTeamUserIds,
+  LockoutTracker,
+  PasswordAuthProvider,
+} from './server/modules/identity.ts';
 import { isPendingOnboardingLogin } from './server/modules/onboarding.ts';
 import { PHOTO_CONSENT_LINE } from './server/modules/photo-pipeline.ts';
 import {
@@ -24,7 +38,7 @@ import {
 import { createMobileRouter } from './server/routes/mobile-router.ts';
 import { createCompanyRouter } from './server/routes/company-router.ts';
 import { createWorkSiteRouter } from './server/routes/worksite-router.ts';
-import { createSystemRouter } from './server/routes/system-router.ts';
+import { createSystemRouter, type SafeSwitchVerification } from './server/routes/system-router.ts';
 import { createAssetsRouter } from './server/routes/assets-router.ts';
 import { resolveEffectiveRbac, syncRolesAndMatrixWithCatalog } from './server/modules/rbac.ts';
 import { evaluateStartupGate } from './server/modules/migrations.ts';
@@ -48,6 +62,7 @@ import {
   defaultCompanyPolicies,
   DEMO_COMPANY_CODE,
   ensureDefaultAdminSeed,
+  filterMenuForPrincipal,
   isValidCompanyCode,
   MemoryStore,
   normalizeCompanyCode,
@@ -61,6 +76,7 @@ import {
   type DataStore,
   type Role,
   type ThemePreference,
+  type User,
   type WizardDraftPayload,
 } from './server/store.ts';
 
@@ -377,7 +393,7 @@ function createSessionMiddleware(
       res.status(401).json({ error: 'Authentication required', code: 'UNAUTHORIZED' });
       return;
     }
-    const validation = ctx.sessions.validateAndTouch(rawTok);
+    const validation = await ctx.sessions.validateAndTouchAsync(rawTok);
     if (!validation.ok) {
       setSessionCookie(req, res, '', -1);
       res.status(401).json({ error: `Session invalid or expired (${validation.reason})`, code: validation.reason });
@@ -855,13 +871,23 @@ async function testDatabaseConnectivity(params: {
   mysqlPassword?: string;
   mysqlTls?: boolean;
   postgresUri?: string;
+  postgresDirectUri?: string;
   postgresHost?: string;
   postgresPort?: number;
   postgresDatabase?: string;
   postgresUser?: string;
   postgresPassword?: string;
   postgresTls?: boolean;
-}): Promise<{ ok: boolean; message: string; latencyMs?: number }> {
+  postgresAllowSelfSigned?: boolean;
+  postgresMaxConnections?: number;
+}): Promise<{
+  ok: boolean;
+  message: string;
+  latencyMs?: number;
+  errorType?: ConnectionFailureType;
+  advice?: string;
+  steps?: ConnectionTestStep[];
+}> {
   const startedAt = Date.now();
   const cleanAdapter = normalizeAdapterKind(params.adapter);
   if (cleanAdapter === 'memory') {
@@ -870,12 +896,15 @@ async function testDatabaseConnectivity(params: {
   if (cleanAdapter === 'postgres') {
     const pgRes = await testPostgresConnection({
       uri: params.postgresUri,
+      directUri: params.postgresDirectUri,
       host: params.postgresHost,
       port: params.postgresPort,
       database: params.postgresDatabase,
       user: params.postgresUser,
       password: params.postgresPassword,
       tls: params.postgresTls,
+      allowSelfSigned: params.postgresAllowSelfSigned,
+      maxConnections: params.postgresMaxConnections,
     });
     return {
       ok: pgRes.ok,
@@ -885,6 +914,9 @@ async function testDatabaseConnectivity(params: {
           : 'PostgreSQL connection OK'
         : pgRes.error || 'PostgreSQL connection failed',
       latencyMs: pgRes.latencyMs,
+      errorType: pgRes.errorType,
+      advice: pgRes.advice,
+      steps: pgRes.steps,
     };
   }
   if (cleanAdapter === 'mysql') {
@@ -898,6 +930,7 @@ async function testDatabaseConnectivity(params: {
     }
     let conn: mysql.Connection | null = null;
     try {
+      const tConn = Date.now();
       conn = await mysql.createConnection({
         host,
         port,
@@ -908,18 +941,39 @@ async function testDatabaseConnectivity(params: {
         connectTimeout: 6000,
         timezone: 'Z',
       });
+      const authMs = Date.now() - tConn;
+      const tSel = Date.now();
       const [rows] = await conn.query<RowDataPacket[]>('SELECT VERSION() AS ver, DATABASE() AS db');
-      const ver = rows[0]?.ver ? ` (${String(rows[0].ver)})` : '';
+      const selectMs = Date.now() - tSel;
+      const ver = rows[0]?.ver ? String(rows[0].ver) : undefined;
       return {
         ok: true,
-        message: `Connected and pinged MySQL database "${database}" on ${host}:${port}${ver}`,
+        message: `Connected and pinged MySQL database "${database}" on ${host}:${port}${ver ? ` (${ver})` : ''}`,
         latencyMs: Date.now() - startedAt,
+        steps: [
+          { step: 'auth', label: 'TCP + Authentication', ok: true, durationMs: authMs, detail: `${host}:${port} (${user})` },
+          { step: 'select_1', label: 'SELECT VERSION()', ok: true, durationMs: selectMs, detail: ver || 'OK' },
+        ],
       };
     } catch (err) {
+      const classified = classifyConnectionError(err);
       return {
         ok: false,
-        message: `MySQL connection failed (${host}:${port}/${database}): ${err instanceof Error ? err.message : String(err)}`,
+        message: `MySQL connection failed (${host}:${port}/${database}): ${classified.message}`,
         latencyMs: Date.now() - startedAt,
+        errorType: classified.errorType,
+        advice: classified.advice,
+        steps: [
+          {
+            step: 'auth',
+            label: 'MySQL Connect & Query',
+            ok: false,
+            durationMs: Date.now() - startedAt,
+            detail: classified.message,
+            errorType: classified.errorType,
+            advice: classified.advice,
+          },
+        ],
       };
     } finally {
       if (conn) {
@@ -940,19 +994,41 @@ async function testDatabaseConnectivity(params: {
   }
   let client: MongoClient | null = null;
   try {
+    const tConn = Date.now();
     client = new MongoClient(mongoUri, { serverSelectionTimeoutMS: 6000 });
     await client.connect();
+    const authMs = Date.now() - tConn;
+    const tPing = Date.now();
     await client.db(mongoDb).command({ ping: 1 });
+    const pingMs = Date.now() - tPing;
     return {
       ok: true,
       message: `Connected and pinged MongoDB database "${mongoDb}"`,
       latencyMs: Date.now() - startedAt,
+      steps: [
+        { step: 'auth', label: 'MongoDB Connect & Auth', ok: true, durationMs: authMs, detail: mongoDb },
+        { step: 'ping', label: 'Database ping', ok: true, durationMs: pingMs, detail: 'ping: 1 OK' },
+      ],
     };
   } catch (err) {
+    const classified = classifyConnectionError(err);
     return {
       ok: false,
-      message: `MongoDB connection failed: ${err instanceof Error ? err.message : String(err)}`,
+      message: `MongoDB connection failed: ${classified.message}`,
       latencyMs: Date.now() - startedAt,
+      errorType: classified.errorType,
+      advice: classified.advice,
+      steps: [
+        {
+          step: 'auth',
+          label: 'MongoDB Connect & Ping',
+          ok: false,
+          durationMs: Date.now() - startedAt,
+          detail: classified.message,
+          errorType: classified.errorType,
+          advice: classified.advice,
+        },
+      ],
     };
   } finally {
     if (client) {
@@ -1135,6 +1211,22 @@ async function startServer() {
   const ctx = createAppContext(() => storeRef.current, cipher, {
     serverConfig: serverCfg,
   });
+  ctx.cache.setOnStatusChange((status) => {
+    const classified = status.lastError ? classifyConnectionError(status.lastError, 'redis') : undefined;
+    serverCfg.recordConnectionTest(
+      'redis',
+      {
+        status: !status.configured ? 'not_configured' : status.connected ? 'connected' : 'error',
+        latencyMs: status.latencyMs ?? null,
+        testedAtUtc: new Date().toISOString(),
+        message: status.lastError || (status.connected ? 'Redis connected' : 'Redis unreachable; using fallback'),
+        errorType: status.connected ? undefined : classified?.errorType,
+        advice: status.connected ? undefined : classified?.advice,
+      },
+      'redis',
+      'skip',
+    );
+  });
   const tenantResolver = new StaticTenantResolver(() => storeRef.current, cipher);
 
   const strictSchemaGate = process.env.STRICT_SCHEMA_GATE === 'true';
@@ -1196,6 +1288,8 @@ async function startServer() {
       setupTokenMgr.markLocked();
     }
     initDone = true;
+    void ctx.healthMonitor.checkNow('background').catch(() => undefined);
+    ctx.healthMonitor.start(Number(process.env.CONNECTION_HEALTH_INTERVAL_MS || 30_000) || 30_000);
   })().catch((err) => {
     initError = err instanceof Error ? err : new Error(String(err));
     console.error('Background store initialization failed:', err);
@@ -1233,6 +1327,33 @@ async function startServer() {
     });
   });
 
+  // Keep every server request timeout shorter than the hosting platform's proxy timeout so users receive JSON 503 instead of a bare 408
+  const defaultReqTimeoutMs = Math.min(20_000, Math.max(4_000, Number(process.env.REQUEST_TIMEOUT_MS || 12_000) || 12_000));
+  app.use('/api', (req, res, next) => {
+    const isLongControlOp =
+      req.path.includes('/data-connections/database/verify-and-switch') ||
+      req.path.includes('/data-connections/migrate/') ||
+      req.path.includes('/system/backups') ||
+      req.path.includes('/system/updates');
+    const budgetMs = isLongControlOp ? Math.max(defaultReqTimeoutMs, 22_000) : req.path === '/v1/auth/login' ? Math.min(defaultReqTimeoutMs, 8_000) : defaultReqTimeoutMs;
+    const timer = setTimeout(() => {
+      if (res.headersSent || res.writableEnded) return;
+      const dep = storeRef.current.adapterName || 'server';
+      res.status(503).json({
+        error: `Dependency "${dep}" did not respond within ${budgetMs}ms`,
+        code: 'DEPENDENCY_TIMEOUT',
+        dependency: dep,
+        errorType: 'timeout',
+        advice: 'Check Data Connections health or Diagnostics; the database or cache endpoint took too long to answer.',
+        requestId: res.getHeader('X-Request-ID'),
+      });
+    }, budgetMs);
+    const cleanup = () => clearTimeout(timer);
+    res.once('finish', cleanup);
+    res.once('close', cleanup);
+    next();
+  });
+
   // Ensure API requests wait cleanly if initial DB connection & gate check are still finishing
   app.use(
     '/api',
@@ -1244,6 +1365,7 @@ async function startServer() {
         res.status(503).json({
           error: initError.message || 'Server initialization failed',
           code: 'INIT_FAILED',
+          dependency: storeRef.current.adapterName,
           requestId: res.getHeader('X-Request-ID'),
         });
         return;
@@ -1811,6 +1933,7 @@ async function startServer() {
   app.post(
     '/api/v1/auth/login',
     asyncHandler(async (req, res) => {
+      const tStart = performance.now();
       const { companyCode, identifier, username, email, password } = req.body ?? {};
       const loginKey =
         typeof identifier === 'string' && identifier.trim()
@@ -1822,21 +1945,128 @@ async function startServer() {
               : '';
       const rawCompanyCode = typeof companyCode === 'string' ? companyCode.trim() : '';
       const meta = getClientMeta(req);
-      if (!checkCompositeLoginLimit(meta.ipAddress, rawCompanyCode, loginKey)) {
+      const redisCalls: RedisCallLog[] = [];
+
+      const tRate0 = performance.now();
+      const rlRes = await ctx.cache.checkRateLimit(`rl:login:${meta.ipAddress}`, 60, 300);
+      if (rlRes.redisCall) redisCalls.push(rlRes.redisCall);
+      const compositeOk = checkCompositeLoginLimit(meta.ipAddress, rawCompanyCode, loginKey);
+      const rateLimitMs = Math.round(performance.now() - tRate0);
+
+      if (!rlRes.allowed || !compositeOk) {
+        const entry = {
+          timestampUtc: new Date().toISOString(),
+          companyCode: normalizeCompanyCode(rawCompanyCode) || rawCompanyCode || '_',
+          outcome: 'rate_limited' as const,
+          totalMs: Math.round(performance.now() - tStart),
+          rateLimitMs,
+          companyLookupMs: 0,
+          userQueryMs: 0,
+          passwordCheckMs: 0,
+          onboardingCheckMs: 0,
+          sessionCreateMs: 0,
+          auditWriteMs: 0,
+          sessionBackend: 'none' as const,
+          redisCalls,
+        };
+        ctx.recordLoginDiagnostic(entry);
+        console.log(`[AUTH_LOGIN_TIMING] ${JSON.stringify(entry)}`);
         res.status(429).json({ error: 'Too many login attempts, retry shortly', code: 'RATE_LIMITED' });
         return;
       }
 
-      const resolvedCompany = rawCompanyCode
-        ? await tenantResolver.resolveByCodeOrSlug(rawCompanyCode).catch(() => null)
-        : null;
+      const activeDep = storeRef.current.adapterName || 'database';
+      const tCompany0 = performance.now();
+      let resolvedCompany: Company | null = null;
+      try {
+        resolvedCompany = rawCompanyCode
+          ? await withTimeout(
+              tenantResolver.resolveByCodeOrSlug(rawCompanyCode),
+              5000,
+              `Database (${activeDep}) company lookup timed out`,
+            )
+          : null;
+      } catch (err) {
+        const companyLookupMs = Math.round(performance.now() - tCompany0);
+        const c = classifyConnectionError(err);
+        const entry = {
+          timestampUtc: new Date().toISOString(),
+          companyCode: normalizeCompanyCode(rawCompanyCode) || rawCompanyCode || '_',
+          outcome: 'error' as const,
+          totalMs: Math.round(performance.now() - tStart),
+          rateLimitMs,
+          companyLookupMs,
+          userQueryMs: 0,
+          passwordCheckMs: 0,
+          onboardingCheckMs: 0,
+          sessionCreateMs: 0,
+          auditWriteMs: 0,
+          sessionBackend: 'none' as const,
+          redisCalls,
+          note: `companyLookup ${c.errorType}`,
+        };
+        ctx.recordLoginDiagnostic(entry);
+        console.error(`[AUTH_LOGIN_TIMING] ${JSON.stringify(entry)}`);
+        res.status(503).json({
+          error: c.message || `Database (${activeDep}) error during sign-in`,
+          code: 'DEPENDENCY_UNAVAILABLE',
+          dependency: activeDep,
+          errorType: c.errorType,
+          advice: c.advice,
+          requestId: res.getHeader('X-Request-ID'),
+        });
+        return;
+      }
+      const companyLookupMs = Math.round(performance.now() - tCompany0);
 
-      const result = await ctx.authProvider.authenticate({
-        companyCode: rawCompanyCode,
-        identifier: loginKey,
-        password: typeof password === 'string' ? password : '',
-      });
+      let result: Awaited<ReturnType<typeof ctx.authProvider.authenticate>>;
+      try {
+        result = await withTimeout(
+          ctx.authProvider.authenticate({
+            companyCode: rawCompanyCode,
+            identifier: loginKey,
+            password: typeof password === 'string' ? password : '',
+            preResolvedCompany: resolvedCompany,
+          }),
+          5000,
+          `Database (${activeDep}) user authentication query timed out`,
+        );
+      } catch (err) {
+        const c = classifyConnectionError(err);
+        const entry = {
+          timestampUtc: new Date().toISOString(),
+          companyCode: normalizeCompanyCode(rawCompanyCode) || rawCompanyCode || '_',
+          outcome: 'error' as const,
+          totalMs: Math.round(performance.now() - tStart),
+          rateLimitMs,
+          companyLookupMs,
+          userQueryMs: Math.round(performance.now() - tCompany0 - companyLookupMs),
+          passwordCheckMs: 0,
+          onboardingCheckMs: 0,
+          sessionCreateMs: 0,
+          auditWriteMs: 0,
+          sessionBackend: 'none' as const,
+          redisCalls,
+          note: `userQuery ${c.errorType}`,
+        };
+        ctx.recordLoginDiagnostic(entry);
+        console.error(`[AUTH_LOGIN_TIMING] ${JSON.stringify(entry)}`);
+        res.status(503).json({
+          error: c.message || `Database (${activeDep}) error during sign-in`,
+          code: 'DEPENDENCY_UNAVAILABLE',
+          dependency: activeDep,
+          errorType: c.errorType,
+          advice: c.advice,
+          requestId: res.getHeader('X-Request-ID'),
+        });
+        return;
+      }
+
+      const userQueryMs = result.timings?.userQueryMs ?? 0;
+      const passwordCheckMs = result.timings?.passwordCheckMs ?? 0;
+
       if (!result.ok || !result.user) {
+        const tOnb0 = performance.now();
         if (resolvedCompany && (!result.code || result.code === 'INVALID_CREDENTIALS')) {
           const pendingCheck = await isPendingOnboardingLogin({
             invitations: ctx.invitations,
@@ -1844,8 +2074,10 @@ async function startServer() {
             identifier: loginKey,
           });
           if (pendingCheck.blocked) {
-            await storeRef.current
-              .appendAudit({
+            const onboardingCheckMs = Math.round(performance.now() - tOnb0);
+            const tAudit0 = performance.now();
+            await withTimeout(
+              storeRef.current.appendAudit({
                 companyId: resolvedCompany.id,
                 actorUserId: 'anonymous',
                 actorRole: 'Anonymous',
@@ -1853,8 +2085,28 @@ async function startServer() {
                 targetType: 'session',
                 targetId: normalizeCompanyCode(rawCompanyCode) || 'unknown',
                 summary: `Blocked login for pending onboarding candidate (${loginKey})`,
-              })
-              .catch(() => undefined);
+              }),
+              2000,
+              'Audit timeout',
+            ).catch(() => undefined);
+            const auditWriteMs = Math.round(performance.now() - tAudit0);
+            const entry = {
+              timestampUtc: new Date().toISOString(),
+              companyCode: normalizeCompanyCode(rawCompanyCode) || rawCompanyCode || '_',
+              outcome: 'blocked' as const,
+              totalMs: Math.round(performance.now() - tStart),
+              rateLimitMs,
+              companyLookupMs,
+              userQueryMs,
+              passwordCheckMs,
+              onboardingCheckMs,
+              sessionCreateMs: 0,
+              auditWriteMs,
+              sessionBackend: 'none' as const,
+              redisCalls,
+            };
+            ctx.recordLoginDiagnostic(entry);
+            console.log(`[AUTH_LOGIN_TIMING] ${JSON.stringify(entry)}`);
             res.status(403).json({
               error: pendingCheck.reason || 'Your onboarding is pending approval.',
               code: 'ONBOARDING_PENDING_APPROVAL',
@@ -1862,9 +2114,11 @@ async function startServer() {
             return;
           }
         }
+        const onboardingCheckMs = Math.round(performance.now() - tOnb0);
         const auditCompanyId = resolvedCompany?.id ?? 'unknown';
-        await storeRef.current
-          .appendAudit({
+        const tAudit0 = performance.now();
+        await withTimeout(
+          storeRef.current.appendAudit({
             companyId: auditCompanyId,
             actorUserId: 'anonymous',
             actorRole: 'Anonymous',
@@ -1877,8 +2131,30 @@ async function startServer() {
               identifier: loginKey,
               reason: result.code || 'INVALID_CREDENTIALS',
             },
-          })
-          .catch(() => undefined);
+          }),
+          2000,
+          'Audit timeout',
+        ).catch(() => undefined);
+        const auditWriteMs = Math.round(performance.now() - tAudit0);
+
+        const entry = {
+          timestampUtc: new Date().toISOString(),
+          companyCode: normalizeCompanyCode(rawCompanyCode) || rawCompanyCode || '_',
+          outcome: 'failed' as const,
+          totalMs: Math.round(performance.now() - tStart),
+          rateLimitMs,
+          companyLookupMs,
+          userQueryMs,
+          passwordCheckMs,
+          onboardingCheckMs,
+          sessionCreateMs: 0,
+          auditWriteMs,
+          sessionBackend: 'none' as const,
+          redisCalls,
+          note: result.code,
+        };
+        ctx.recordLoginDiagnostic(entry);
+        console.log(`[AUTH_LOGIN_TIMING] ${JSON.stringify(entry)}`);
 
         const status = result.code === 'LOCKED' ? 423 : result.code === 'POLICY_DENIED' ? 403 : 401;
         res.status(status).json({
@@ -1892,16 +2168,44 @@ async function startServer() {
         return;
       }
 
-      const companyEmps = await storeRef.current.listEmployees(result.user.companyId, '', '').catch(() => []);
+      const tOnb0 = performance.now();
+      const emp = storeRef.current.findEmployeeByUserId
+        ? await withTimeout(
+            storeRef.current.findEmployeeByUserId(result.user.companyId, result.user.id),
+            3000,
+            'Employee lookup timed out',
+          ).catch(() => null)
+        : await storeRef.current
+            .listEmployees(result.user.companyId, '', '')
+            .then((rows) => rows.find((e) => e.userId === result.user!.id) ?? null)
+            .catch(() => null);
       const pendingUserCheck = await isPendingOnboardingLogin({
         invitations: ctx.invitations,
         companyId: result.user.companyId,
         identifier: loginKey,
         userEmail: result.user.email,
         userId: result.user.id,
-        employees: companyEmps,
+        employees: emp ? [emp] : [],
       });
+      const onboardingCheckMs = Math.round(performance.now() - tOnb0);
       if (pendingUserCheck.blocked) {
+        const entry = {
+          timestampUtc: new Date().toISOString(),
+          companyCode: normalizeCompanyCode(rawCompanyCode) || rawCompanyCode || '_',
+          outcome: 'blocked' as const,
+          totalMs: Math.round(performance.now() - tStart),
+          rateLimitMs,
+          companyLookupMs,
+          userQueryMs,
+          passwordCheckMs,
+          onboardingCheckMs,
+          sessionCreateMs: 0,
+          auditWriteMs: 0,
+          sessionBackend: 'none' as const,
+          redisCalls,
+        };
+        ctx.recordLoginDiagnostic(entry);
+        console.log(`[AUTH_LOGIN_TIMING] ${JSON.stringify(entry)}`);
         res.status(403).json({
           error: pendingUserCheck.reason || 'Your onboarding is pending approval.',
           code: 'ONBOARDING_PENDING_APPROVAL',
@@ -1909,19 +2213,68 @@ async function startServer() {
         return;
       }
 
+      const tSess0 = performance.now();
       const csrfTok = crypto.randomBytes(24).toString('hex');
       setCsrfCookie(req, res, csrfTok);
-      const session = issueWorkspaceSession(ctx, req, res, result.user, result.company?.signInPolicy?.sessionTimeoutMinutes);
-      await storeRef.current.appendAudit({
-        companyId: result.user.companyId,
-        actorUserId: result.user.id,
-        actorRole: result.user.role,
-        action: 'auth.user_logged_in',
-        targetType: 'session',
-        targetId: result.user.id,
-        summary: `User signed in via ${ctx.authProvider.name} provider (server-side session)`,
+      const { rawToken, session: createdSession } = ctx.sessions.createWorkspaceSession({
+        user: result.user,
+        companyIdleMinutes: result.company?.signInPolicy?.sessionTimeoutMinutes,
+        userAgent: meta.userAgent,
+        ipAddress: meta.ipAddress,
       });
-      res.json({ ...session, csrfToken: csrfTok });
+      setSessionCookie(req, res, rawToken, SESSION_COOKIE_MAX_AGE);
+      const persistRes = await ctx.sessions.persistSessionAsync(createdSession);
+      if (persistRes.redisCall) redisCalls.push(persistRes.redisCall);
+      const sessionCreateMs = Math.round(performance.now() - tSess0);
+
+      const tAudit0 = performance.now();
+      await withTimeout(
+        storeRef.current.appendAudit({
+          companyId: result.user.companyId,
+          actorUserId: result.user.id,
+          actorRole: result.user.role,
+          action: 'auth.user_logged_in',
+          targetType: 'session',
+          targetId: result.user.id,
+          summary: `User signed in via ${ctx.authProvider.name} provider (backend=${persistRes.backend})`,
+        }),
+        2500,
+        'Login audit write timed out',
+      ).catch(() => undefined);
+      const auditWriteMs = Math.round(performance.now() - tAudit0);
+
+      const entry = {
+        timestampUtc: new Date().toISOString(),
+        companyCode: result.company?.code || normalizeCompanyCode(rawCompanyCode) || rawCompanyCode || '_',
+        outcome: 'success' as const,
+        totalMs: Math.round(performance.now() - tStart),
+        rateLimitMs,
+        companyLookupMs,
+        userQueryMs,
+        passwordCheckMs,
+        onboardingCheckMs,
+        sessionCreateMs,
+        auditWriteMs,
+        sessionBackend: persistRes.backend,
+        redisCalls,
+      };
+      ctx.recordLoginDiagnostic(entry);
+      console.log(`[AUTH_LOGIN_TIMING] ${JSON.stringify(entry)}`);
+
+      res.json({
+        user: {
+          userId: result.user.id,
+          companyId: result.user.companyId,
+          email: result.user.email,
+          fullName: result.user.fullName,
+          role: result.user.role,
+          assignedProjectIds: createdSession.assignedProjectIds,
+          permissions: createdSession.permissions,
+          mustChangePassword: createdSession.mustChangePassword,
+          themePreference: createdSession.themePreference,
+        },
+        csrfToken: csrfTok,
+      });
     }),
   );
 
@@ -1932,7 +2285,7 @@ async function startServer() {
       const cookies = parseCookies(req);
       const raw = cookies[SESSION_COOKIE];
       if (raw) {
-        ctx.sessions.revokeByRawToken(raw);
+        await ctx.sessions.revokeByRawTokenAsync(raw);
       }
       setSessionCookie(req, res, '', -1);
       setCsrfCookie(req, res, '', -1);
@@ -1945,12 +2298,13 @@ async function startServer() {
     authMiddleware,
     asyncHandler(async (req, res) => {
       const p = req.principal!;
-      const [company, userRecord, allEmployees] = await Promise.all([
+      const [company, userRecord, emp] = await Promise.all([
         storeRef.current.getCompanyById(p.activeCompanyId),
         storeRef.current.getUserById(p.userId),
-        storeRef.current.listEmployees(p.activeCompanyId, '', ''),
+        storeRef.current.findEmployeeByUserId
+          ? storeRef.current.findEmployeeByUserId(p.activeCompanyId, p.userId)
+          : storeRef.current.listEmployees(p.activeCompanyId, '', '').then((rows) => rows.find((e) => e.userId === p.userId) ?? null),
       ]);
-      const emp = allEmployees.find((e) => e.userId === p.userId);
       const photoStatus = emp?.photoStatus ?? 'none';
       const processedPhotoUrl =
         photoStatus === 'needs_review'
@@ -2104,6 +2458,10 @@ async function startServer() {
       mysqlTls: typeof body.mysqlTls === 'boolean' ? body.mysqlTls : decryptedMysql.tls,
       postgresUri:
         typeof body.postgresUri === 'string' && body.postgresUri.trim() ? body.postgresUri.trim() : decryptedPg.uri,
+      postgresDirectUri:
+        typeof body.postgresDirectUri === 'string' && body.postgresDirectUri.trim()
+          ? body.postgresDirectUri.trim()
+          : decryptedPg.directUri,
       postgresHost:
         typeof body.postgresHost === 'string' && body.postgresHost.trim() ? body.postgresHost.trim() : decryptedPg.host,
       postgresPort:
@@ -2116,13 +2474,207 @@ async function startServer() {
         typeof body.postgresUser === 'string' && body.postgresUser.trim() ? body.postgresUser.trim() : decryptedPg.user,
       postgresPassword: effectivePgPassword,
       postgresTls: typeof body.postgresTls === 'boolean' ? body.postgresTls : decryptedPg.tls,
+      postgresAllowSelfSigned:
+        typeof body.postgresAllowSelfSigned === 'boolean'
+          ? body.postgresAllowSelfSigned
+          : decryptedPg.allowSelfSigned,
+      postgresMaxConnections:
+        typeof body.postgresMaxConnections === 'number' && body.postgresMaxConnections > 0
+          ? body.postgresMaxConnections
+          : decryptedPg.maxConnections,
     });
   }
 
-  async function applyDatabaseConnection(
+  async function copyCoreRecordsBetweenStores(
+    source: DataStore,
+    target: DataStore,
+  ): Promise<Record<string, number>> {
+    const counts: Record<string, number> = {
+      companies: 0,
+      roles: 0,
+      permissionMatrices: 0,
+      users: 0,
+      workSites: 0,
+      employees: 0,
+      shifts: 0,
+    };
+    const companies = await source.listCompanies();
+    for (const comp of companies) {
+      const existing =
+        (await target.getCompanyById(comp.id)) ??
+        (comp.code ? await target.findCompanyByCode(comp.code) : null) ??
+        (await target.findCompanyBySlug(comp.slug));
+      const targetCompanyId = existing ? existing.id : comp.id;
+      if (!existing) {
+        await target.createCompany(comp);
+        counts.companies += 1;
+      } else {
+        await target.updateCompany({
+          ...existing,
+          name: comp.name,
+          nameAr: comp.nameAr,
+          enabledModules: comp.enabledModules,
+          hideSoonBadges: comp.hideSoonBadges,
+          menuVersion: comp.menuVersion,
+          featureFlags: comp.featureFlags,
+          signInPolicy: comp.signInPolicy,
+          defaultShift: comp.defaultShift,
+          defaultLanguage: comp.defaultLanguage,
+          defaultTimezone: comp.defaultTimezone,
+          updatedAtUtc: new Date().toISOString(),
+        });
+      }
+
+      const [roles, matrix, sites, exportedComp, employees, shifts] = await Promise.all([
+        source.listCompanyRoles(comp.id),
+        source.getCompanyPermissionMatrix(comp.id),
+        source.listWorkSites(comp.id),
+        source.exportAllCollections(comp.id),
+        source.listEmployees(comp.id, '', ''),
+        source.listCompanyShifts(comp.id).catch(() => []),
+      ]);
+      const users = ((exportedComp.users || []) as unknown as User[]).filter((u) => u && u.companyId === comp.id);
+
+      const targetRoles = await target.listCompanyRoles(targetCompanyId);
+      const targetRoleKeys = new Set(targetRoles.map((r) => r.key));
+      for (const r of roles) {
+        if (!targetRoleKeys.has(r.key)) {
+          await target.createCompanyRole({ ...r, companyId: targetCompanyId });
+          counts.roles += 1;
+        }
+      }
+      if (matrix) {
+        await target.saveCompanyPermissionMatrix({ ...matrix, companyId: targetCompanyId });
+        counts.permissionMatrices += 1;
+      }
+      const existingShifts = await target.listCompanyShifts(targetCompanyId).catch(() => []);
+      const existingShiftIds = new Set(existingShifts.map((s) => s.id));
+      for (const shift of shifts) {
+        if (!existingShiftIds.has(shift.id)) {
+          await target.createCompanyShift({ ...shift, companyId: targetCompanyId }).catch(() => undefined);
+          counts.shifts += 1;
+        }
+      }
+      const existingSites = await target.listWorkSites(targetCompanyId);
+      const existingSiteIds = new Set(existingSites.map((s) => s.id));
+      for (const s of sites) {
+        if (!existingSiteIds.has(s.id)) {
+          await target.createWorkSite({ ...s, companyId: targetCompanyId }).catch(() => undefined);
+          counts.workSites += 1;
+        }
+      }
+      for (const u of users) {
+        const dup =
+          (await target.getUserById(u.id)) ??
+          (await target.findUserByEmail(u.email)) ??
+          (u.employeeCode ? await target.findUserByCompanyIdentifier(targetCompanyId, u.employeeCode) : null);
+        if (!dup) {
+          await target.createUser({ ...u, companyId: targetCompanyId });
+          counts.users += 1;
+        }
+      }
+      const existingEmps = await target.listEmployees(targetCompanyId, '', '');
+      const existingEmpUsers = new Set(existingEmps.map((e) => e.userId));
+      for (const e of employees) {
+        if (!existingEmpUsers.has(e.userId)) {
+          const matchedUser =
+            (await target.getUserById(e.userId)) ??
+            (await target.findUserByEmail(e.email));
+          if (matchedUser) {
+            await target.createEmployee({ ...e, companyId: targetCompanyId, userId: matchedUser.id }).catch(() => undefined);
+            counts.employees += 1;
+          }
+        }
+      }
+    }
+    return counts;
+  }
+
+  async function runSmokeLoginForCompany(params: {
+    store: DataStore;
+    auth: PasswordAuthProvider;
+    companyCode: string;
+    candidates: Array<{ identifier: string; password: string }>;
+  }): Promise<{ ok: boolean; companyCode: string; identifier: string; durationMs: number; detail: string }> {
+    const t0 = performance.now();
+    const company =
+      (await params.store.findCompanyByCode(params.companyCode)) ??
+      (await params.store.findCompanyBySlug(params.companyCode.toLowerCase()));
+    if (!company) {
+      return {
+        ok: false,
+        companyCode: params.companyCode,
+        identifier: params.candidates[0]?.identifier || '',
+        durationMs: Math.round(performance.now() - t0),
+        detail: `Company "${params.companyCode}" missing on candidate database`,
+      };
+    }
+
+    for (const cand of params.candidates) {
+      const authRes = await params.auth.authenticate({
+        companyCode: params.companyCode,
+        identifier: cand.identifier,
+        password: cand.password,
+        preResolvedCompany: company,
+      });
+      if (authRes.ok && authRes.user) {
+        const principal: NonNullable<RequestWithAuth['principal']> = {
+          sessionId: 'smoke-test',
+          scope: 'workspace',
+          userId: authRes.user.id,
+          companyId: company.id,
+          activeCompanyId: company.id,
+          email: authRes.user.email,
+          fullName: authRes.user.fullName,
+          role: authRes.user.role,
+          assignedProjectIds: authRes.user.assignedProjectIds,
+          permissions: rolePermissions(authRes.user.role),
+          mustChangePassword: Boolean(authRes.user.mustChangePassword),
+        };
+        await hydratePrincipalRbac(params.store, principal);
+        const { menu } = filterMenuForPrincipal({
+          role: principal.role,
+          permissions: principal.permissions,
+          company,
+          pageMatrix: principal.pageMatrix,
+        });
+        if (principal.permissions.length === 0 || menu.length === 0) {
+          return {
+            ok: false,
+            companyCode: params.companyCode,
+            identifier: cand.identifier,
+            durationMs: Math.round(performance.now() - t0),
+            detail: `RBAC/menu check returned empty permissions (${principal.permissions.length}) or menu (${menu.length})`,
+          };
+        }
+        return {
+          ok: true,
+          companyCode: params.companyCode,
+          identifier: cand.identifier,
+          durationMs: Math.round(performance.now() - t0),
+          detail: `Authenticated ${cand.identifier}, resolved ${principal.permissions.length} permissions & ${menu.length} menu entries`,
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      companyCode: params.companyCode,
+      identifier: params.candidates[0]?.identifier || '',
+      durationMs: Math.round(performance.now() - t0),
+      detail: `Login smoke test failed for ${params.companyCode} (${params.candidates.map((c) => c.identifier).join(' / ')})`,
+    };
+  }
+
+  async function verifyAndSwitchDatabase(
     body: Record<string, unknown>,
     actor: { userId: string; sessionId: string; email: string; role: string; activeCompanyId: string },
-  ): Promise<{ adapter: DbAdapterKind; databaseName: string; activeCompanyId?: string }> {
+  ): Promise<{
+    adapter: DbAdapterKind;
+    databaseName: string;
+    activeCompanyId?: string;
+    verification: SafeSwitchVerification;
+  }> {
     const targetAdapter = normalizeAdapterKind(body.adapter);
     const decryptedMongo = serverCfg.getDecryptedMongoConfig();
     const decryptedMysql = serverCfg.getDecryptedMysqlConfig();
@@ -2151,6 +2703,8 @@ async function startServer() {
 
     const rawPgUri = typeof body.postgresUri === 'string' ? body.postgresUri.trim() : '';
     const effPgUri = rawPgUri || decryptedPg.uri;
+    const rawPgDirectUri = typeof body.postgresDirectUri === 'string' ? body.postgresDirectUri.trim() : '';
+    const effPgDirectUri = rawPgDirectUri || decryptedPg.directUri;
     const effPgHost =
       typeof body.postgresHost === 'string' && body.postgresHost.trim() ? body.postgresHost.trim() : decryptedPg.host;
     const effPgPort =
@@ -2166,147 +2720,293 @@ async function startServer() {
     const rawPgPwd = typeof body.postgresPassword === 'string' ? body.postgresPassword : '';
     const effPgPwd = rawPgPwd || decryptedPg.password;
     const effPgTls = typeof body.postgresTls === 'boolean' ? body.postgresTls : Boolean(decryptedPg.tls);
+    const effPgAllowSelfSigned =
+      typeof body.postgresAllowSelfSigned === 'boolean' ? body.postgresAllowSelfSigned : Boolean(decryptedPg.allowSelfSigned);
+    const effPgMaxConnections =
+      typeof body.postgresMaxConnections === 'number' && body.postgresMaxConnections >= 1
+        ? body.postgresMaxConnections
+        : decryptedPg.maxConnections;
 
-    let nextStore: DataStore;
-    if (targetAdapter === 'mongo') {
-      if (!effMongoUri) {
-        throw Object.assign(new Error('MongoDB URI is required for MongoDB adapter'), { code: 'DB_URI_REQUIRED' });
+    const steps: ConnectionTestStep[] = [];
+    let copiedCounts: Record<string, number> = {};
+    let candidateStore: DataStore | null = null;
+    const emptySmoke = {
+      demo: { ok: false, companyCode: 'DEMO', identifier: 'ADMIN', durationMs: 0, detail: 'Not executed' },
+      tdc: { ok: false, companyCode: 'TDC', identifier: 'TDC-ADMIN', durationMs: 0, detail: 'Not executed' },
+    };
+
+    try {
+      const tConnect0 = Date.now();
+      if (targetAdapter === 'mongo') {
+        if (!effMongoUri) {
+          throw Object.assign(new Error('MongoDB URI is required for MongoDB adapter'), { code: 'DB_URI_REQUIRED' });
+        }
+        candidateStore = await MongoStore.connect(effMongoUri, effMongoDb);
+      } else if (targetAdapter === 'mysql') {
+        if (!effMysqlHost || !effMysqlUser || !effMysqlDatabase) {
+          throw Object.assign(new Error('MySQL host, database name, and username are required'), {
+            code: 'DB_CONFIG_REQUIRED',
+          });
+        }
+        candidateStore = await MysqlStore.connect({
+          host: effMysqlHost,
+          port: effMysqlPort,
+          database: effMysqlDatabase,
+          user: effMysqlUser,
+          password: effMysqlPwd,
+        });
+      } else if (targetAdapter === 'postgres') {
+        if (!effPgUri && (!effPgHost || !effPgUser || !effPgDb)) {
+          throw Object.assign(new Error('PostgreSQL connection URI or host, database, and user are required'), {
+            code: 'DB_CONFIG_REQUIRED',
+          });
+        }
+        candidateStore = await PostgresStore.connect({
+          uri: effPgUri || undefined,
+          directUri: effPgDirectUri || undefined,
+          host: effPgHost,
+          port: effPgPort,
+          database: effPgDb,
+          user: effPgUser,
+          password: effPgPwd,
+          tls: effPgTls,
+          allowSelfSigned: effPgAllowSelfSigned,
+          maxConnections: effPgMaxConnections,
+        });
+      } else {
+        candidateStore = new MemoryStore('./data/companies.json');
       }
-      nextStore = await MongoStore.connect(effMongoUri, effMongoDb);
-    } else if (targetAdapter === 'mysql') {
-      if (!effMysqlHost || !effMysqlUser || !effMysqlDatabase) {
-        throw Object.assign(new Error('MySQL host, database name, and username are required'), {
-          code: 'DB_CONFIG_REQUIRED',
+      steps.push({
+        step: 'migrate',
+        label: 'Connect & migrate schema',
+        ok: true,
+        durationMs: Date.now() - tConnect0,
+        detail: `Connected to ${targetAdapter} (${candidateStore.databaseName}) and applied schema migrations`,
+      });
+
+      const tCopy0 = Date.now();
+      copiedCounts = await copyCoreRecordsBetweenStores(storeRef.current, candidateStore);
+      await seedBootstrapFromEnv(candidateStore, cipher);
+      if (!SETUP_WIZARD_ENABLED) {
+        await ensureDefaultAdminSeed(candidateStore, cipher);
+      }
+      steps.push({
+        step: 'seed_copy',
+        label: 'Copy & seed core records',
+        ok: true,
+        durationMs: Date.now() - tCopy0,
+        detail: `Synchronized required records (companies=${copiedCounts.companies}, users=${copiedCounts.users}, roles=${copiedCounts.roles})`,
+      });
+
+      const tSmoke0 = Date.now();
+      if (body.simulateSmokeTestFail === true) {
+        throw Object.assign(new Error('Simulated login smoke test failure; previous database remains active'), {
+          code: 'DB_SMOKE_TEST_FAILED',
         });
       }
-      nextStore = await MysqlStore.connect({
-        host: effMysqlHost,
-        port: effMysqlPort,
-        database: effMysqlDatabase,
-        user: effMysqlUser,
-        password: effMysqlPwd,
+      const smokeAuth = new PasswordAuthProvider(() => candidateStore!, new LockoutTracker(10, 60_000));
+      const smokeCredsIn = (body.smokeCredentials ?? {}) as {
+        demo?: { identifier?: string; password?: string };
+        tdc?: { identifier?: string; password?: string };
+      };
+      const defaultDemoPwd = process.env.DEFAULT_ADMIN_PASSWORD || 'DemoAdmin@123';
+      const demoCandidates = smokeCredsIn.demo?.identifier && smokeCredsIn.demo?.password
+        ? [{ identifier: smokeCredsIn.demo.identifier, password: smokeCredsIn.demo.password }]
+        : [
+            { identifier: 'ADMIN', password: defaultDemoPwd },
+            { identifier: 'EMP-001', password: 'DemoEmp@123' },
+          ];
+      const tdcCandidates = smokeCredsIn.tdc?.identifier && smokeCredsIn.tdc?.password
+        ? [{ identifier: smokeCredsIn.tdc.identifier, password: smokeCredsIn.tdc.password }]
+        : [
+            { identifier: 'TDC-ADMIN', password: 'TdcAdmin@123' },
+            { identifier: 'TDC-001', password: 'TdcEmp@123' },
+          ];
+
+      const demoRes = await runSmokeLoginForCompany({
+        store: candidateStore,
+        auth: smokeAuth,
+        companyCode: 'DEMO',
+        candidates: demoCandidates,
       });
-    } else if (targetAdapter === 'postgres') {
-      if (!effPgUri && (!effPgHost || !effPgUser || !effPgDb)) {
-        throw Object.assign(new Error('PostgreSQL connection URI or host, database, and user are required'), {
-          code: 'DB_CONFIG_REQUIRED',
+      const tdcRes = await runSmokeLoginForCompany({
+        store: candidateStore,
+        auth: smokeAuth,
+        companyCode: 'TDC',
+        candidates: tdcCandidates,
+      });
+      emptySmoke.demo = demoRes;
+      emptySmoke.tdc = tdcRes;
+      const smokeOk = demoRes.ok && tdcRes.ok;
+      steps.push({
+        step: 'smoke_demo',
+        label: 'DEMO login smoke test',
+        ok: demoRes.ok,
+        durationMs: demoRes.durationMs,
+        detail: demoRes.detail,
+      });
+      steps.push({
+        step: 'smoke_tdc',
+        label: 'TDC login smoke test',
+        ok: tdcRes.ok,
+        durationMs: tdcRes.durationMs,
+        detail: tdcRes.detail,
+      });
+      if (!smokeOk) {
+        throw Object.assign(
+          new Error(`Database switch aborted: login smoke test failed (${!demoRes.ok ? demoRes.detail : tdcRes.detail})`),
+          {
+            code: 'DB_SMOKE_TEST_FAILED',
+            verification: { steps, copiedCounts, smokeTest: emptySmoke },
+          },
+        );
+      }
+
+      // Safe swap ONLY after migrations, record copy/seed, and DEMO/TDC smoke tests succeed
+      const prevAdapter = storeRef.current.adapterName as DbAdapterKind;
+      const prevActiveCompany = await storeRef.current.getCompanyById(actor.activeCompanyId).catch(() => null);
+      const prevStore = storeRef.current;
+
+      serverCfg.saveDatabaseConfig({
+        adapter: targetAdapter,
+        setActiveAdapter: true,
+        recordPreviousAdapter: prevAdapter,
+        mongoDb: effMongoDb,
+        mongoUri: rawMongoUri || undefined,
+        mysqlHost: effMysqlHost,
+        mysqlPort: effMysqlPort,
+        mysqlDatabase: effMysqlDatabase,
+        mysqlUser: effMysqlUser,
+        mysqlPassword: rawMysqlPwd || undefined,
+        mysqlTls: effMysqlTls,
+        postgresUri: rawPgUri || undefined,
+        postgresDirectUri: rawPgDirectUri || undefined,
+        postgresHost: effPgHost,
+        postgresPort: effPgPort,
+        postgresDatabase: effPgDb,
+        postgresUser: effPgUser,
+        postgresPassword: rawPgPwd || undefined,
+        postgresTls: effPgTls,
+        postgresAllowSelfSigned: effPgAllowSelfSigned,
+        postgresMaxConnections: effPgMaxConnections,
+      });
+
+      storeRef.current = candidateStore;
+      await prevStore.close().catch(() => undefined);
+
+      await seedModuleSampleData(ctx);
+      const targetCodeVersion = ctx.updates.getActiveCodeVersion();
+      if (storeRef.current.adapterName === 'memory' && !strictSchemaGate) {
+        await ctx.migrations.runUp({
+          executedBy: 'system:ephemeral-init',
+          targetVersion: targetCodeVersion,
         });
       }
-      nextStore = await PostgresStore.connect({
-        uri: effPgUri || undefined,
-        host: effPgHost,
-        port: effPgPort,
-        database: effPgDb,
-        user: effPgUser,
-        password: effPgPwd,
-        tls: effPgTls,
+      const postSwitchGate = await evaluateStartupGate({
+        store: storeRef.current,
+        runner: ctx.migrations,
+        codeVersion: targetCodeVersion,
+        isProduction: IS_PROD,
+        strictGate: strictSchemaGate,
+        autoBaselineInNonProd: !IS_PROD && !strictSchemaGate,
       });
-    } else {
-      nextStore = new MemoryStore('./data/companies.json');
-    }
+      if (postSwitchGate.status === 'refuse_start') {
+        console.warn(`[DB SWITCH GATE WARNING] ${postSwitchGate.message}`);
+      }
+      invalidateGateCache();
 
-    serverCfg.saveDatabaseConfig({
-      adapter: targetAdapter,
-      mongoDb: effMongoDb,
-      mongoUri: rawMongoUri || undefined,
-      mysqlHost: effMysqlHost,
-      mysqlPort: effMysqlPort,
-      mysqlDatabase: effMysqlDatabase,
-      mysqlUser: effMysqlUser,
-      mysqlPassword: rawMysqlPwd || undefined,
-      mysqlTls: effMysqlTls,
-      postgresUri: rawPgUri || undefined,
-      postgresHost: effPgHost,
-      postgresPort: effPgPort,
-      postgresDatabase: effPgDb,
-      postgresUser: effPgUser,
-      postgresPassword: rawPgPwd || undefined,
-      postgresTls: effPgTls,
-    });
+      const companies = await storeRef.current.listCompanies();
+      for (const c of companies) {
+        await ctx.cache.invalidateCompany(c.id).catch(() => undefined);
+      }
+      const matchedCompany =
+        (prevActiveCompany?.slug ? companies.find((c) => c.slug === prevActiveCompany.slug) : undefined) ||
+        companies.find((c) => c.isDemo || c.slug === 'demo') ||
+        companies[0];
+      const nextActiveCompanyId = matchedCompany?.id || '';
+      const validCompanyIds = new Set(companies.map((c) => c.id));
+      const matchedCallerUser =
+        (await storeRef.current.findUserByEmail(actor.email)) ??
+        (await storeRef.current.findUserByEmployeeCode('ADMIN'));
 
-    const prevActiveCompany = await storeRef.current.getCompanyById(actor.activeCompanyId).catch(() => null);
-    const prevAdapter = storeRef.current.adapterName;
-    const prevStore = storeRef.current;
-    storeRef.current = nextStore;
-    await prevStore.close().catch(() => undefined);
-
-    await seedBootstrapFromEnv(storeRef.current, cipher);
-    if (!SETUP_WIZARD_ENABLED) {
-      await ensureDefaultAdminSeed(storeRef.current, cipher);
-    }
-    await seedModuleSampleData(ctx);
-    const targetCodeVersion = ctx.updates.getActiveCodeVersion();
-    if (storeRef.current.adapterName === 'memory' && !strictSchemaGate) {
-      await ctx.migrations.runUp({
-        executedBy: 'system:ephemeral-init',
-        targetVersion: targetCodeVersion,
-      });
-    }
-    const postSwitchGate = await evaluateStartupGate({
-      store: storeRef.current,
-      runner: ctx.migrations,
-      codeVersion: targetCodeVersion,
-      isProduction: IS_PROD,
-      strictGate: strictSchemaGate,
-      autoBaselineInNonProd: !IS_PROD && !strictSchemaGate,
-    });
-    if (postSwitchGate.status === 'refuse_start') {
-      console.warn(`[DB SWITCH GATE WARNING] ${postSwitchGate.message}`);
-    }
-    invalidateGateCache();
-
-    const companies = await storeRef.current.listCompanies();
-    for (const c of companies) {
-      await ctx.cache.invalidateCompany(c.id).catch(() => undefined);
-    }
-    const matchedCompany =
-      (prevActiveCompany?.slug ? companies.find((c) => c.slug === prevActiveCompany.slug) : undefined) ||
-      companies.find((c) => c.isDemo || c.slug === 'demo') ||
-      companies[0];
-    const nextActiveCompanyId = matchedCompany?.id || '';
-    const validCompanyIds = new Set(companies.map((c) => c.id));
-    const matchedCallerUser =
-      (await storeRef.current.findUserByEmail(actor.email)) ??
-      (await storeRef.current.findUserByEmployeeCode('ADMIN'));
-
-    if (nextActiveCompanyId) {
-      ctx.sessions.remapAllWorkspaceSessions((s) => {
-        if (s.id === actor.sessionId) {
-          return {
-            userId: matchedCallerUser?.id ?? s.userId,
+      if (nextActiveCompanyId) {
+        ctx.sessions.remapAllWorkspaceSessions((s) => {
+          if (s.id === actor.sessionId) {
+            return {
+              userId: matchedCallerUser?.id ?? s.userId,
+              companyId: nextActiveCompanyId,
+              activeCompanyId: nextActiveCompanyId,
+            };
+          }
+          if (!validCompanyIds.has(s.companyId) || !validCompanyIds.has(s.activeCompanyId)) {
+            return s.role === 'SuperAdmin'
+              ? { companyId: nextActiveCompanyId, activeCompanyId: nextActiveCompanyId }
+              : 'revoke';
+          }
+          return null;
+        });
+        await storeRef.current
+          .appendAudit({
             companyId: nextActiveCompanyId,
-            activeCompanyId: nextActiveCompanyId,
-          };
-        }
-        if (!validCompanyIds.has(s.companyId) || !validCompanyIds.has(s.activeCompanyId)) {
-          return s.role === 'SuperAdmin'
-            ? { companyId: nextActiveCompanyId, activeCompanyId: nextActiveCompanyId }
-            : 'revoke';
-        }
-        return null;
+            actorUserId: matchedCallerUser?.id || actor.userId,
+            actorRole: actor.role as Role,
+            action: 'system.database_switched',
+            targetType: 'database',
+            targetId: targetAdapter,
+            summary: `Verified (DEMO & TDC smoke logins passed) and switched active DB from ${prevAdapter} to ${candidateStore.adapterName} (${candidateStore.databaseName})`,
+            before: { adapter: prevAdapter },
+            after: { adapter: candidateStore.adapterName, database: candidateStore.databaseName },
+          })
+          .catch(() => undefined);
+      }
+
+      return {
+        adapter: candidateStore.adapterName as DbAdapterKind,
+        databaseName: candidateStore.databaseName,
+        activeCompanyId: nextActiveCompanyId || undefined,
+        verification: { steps, copiedCounts, smokeTest: emptySmoke },
+      };
+    } catch (err) {
+      if (candidateStore && candidateStore !== storeRef.current) {
+        await candidateStore.close().catch(() => undefined);
+      }
+      const verification: SafeSwitchVerification = (err as { verification?: SafeSwitchVerification })?.verification ?? {
+        steps,
+        copiedCounts,
+        smokeTest: emptySmoke,
+      };
+      if (err && typeof err === 'object') {
+        (err as { verification?: SafeSwitchVerification }).verification = verification;
+      }
+      throw err;
+    }
+  }
+
+  async function switchBackDatabase(actor: {
+    userId: string;
+    sessionId: string;
+    email: string;
+    role: string;
+    activeCompanyId: string;
+  }): Promise<{
+    adapter: DbAdapterKind;
+    databaseName: string;
+    activeCompanyId?: string;
+    switchedBackFrom?: DbAdapterKind;
+  }> {
+    const currentAdapter = storeRef.current.adapterName as DbAdapterKind;
+    const prevAdapter = serverCfg.status().previousDbAdapter;
+    if (!prevAdapter || prevAdapter === currentAdapter) {
+      throw Object.assign(new Error('No previous database adapter is available for one-click switch-back.'), {
+        code: 'NO_PREVIOUS_ADAPTER',
       });
     }
-
-    if (nextActiveCompanyId) {
-      await storeRef.current
-        .appendAudit({
-          companyId: nextActiveCompanyId,
-          actorUserId: matchedCallerUser?.id || actor.userId,
-          actorRole: actor.role as Role,
-          action: 'system.database_switched',
-          targetType: 'database',
-          targetId: targetAdapter,
-          summary: `Switched active database adapter from ${prevAdapter} to ${nextStore.adapterName} (${nextStore.databaseName})`,
-          before: { adapter: prevAdapter },
-          after: { adapter: nextStore.adapterName, database: nextStore.databaseName },
-        })
-        .catch(() => undefined);
-    }
-
+    const switched = await verifyAndSwitchDatabase({ adapter: prevAdapter }, actor);
     return {
-      adapter: nextStore.adapterName as DbAdapterKind,
-      databaseName: nextStore.databaseName,
-      activeCompanyId: nextActiveCompanyId || undefined,
+      adapter: switched.adapter,
+      databaseName: switched.databaseName,
+      activeCompanyId: switched.activeCompanyId,
+      switchedBackFrom: currentAdapter,
     };
   }
 
@@ -2319,6 +3019,7 @@ async function startServer() {
       res.json({
         activeAdapter: storeRef.current.adapterName,
         activeDatabase: storeRef.current.databaseName,
+        previousAdapter: serverCfg.status().previousDbAdapter ?? null,
         config: serverCfg.status(),
       });
     }),
@@ -2341,7 +3042,7 @@ async function startServer() {
     asyncHandler(async (req, res) => {
       const p = req.principal!;
       try {
-        const applied = await applyDatabaseConnection((req.body ?? {}) as Record<string, unknown>, {
+        const applied = await verifyAndSwitchDatabase((req.body ?? {}) as Record<string, unknown>, {
           userId: p.userId,
           sessionId: p.sessionId,
           email: p.email,
@@ -2352,14 +3053,20 @@ async function startServer() {
           activeAdapter: applied.adapter,
           activeDatabase: applied.databaseName,
           activeCompanyId: applied.activeCompanyId,
+          verification: applied.verification,
           config: serverCfg.status(),
-          message: `Active database switched to ${applied.adapter} (${applied.databaseName})`,
+          message: `Verified and switched active database to ${applied.adapter} (${applied.databaseName})`,
         });
       } catch (err) {
+        const c = classifyConnectionError(err);
         const errCode = (err as { code?: string })?.code || 'DB_CONNECT_FAILED';
-        res.status(400).json({
-          error: err instanceof Error ? err.message : String(err),
+        const isConn = c.errorType !== 'unknown';
+        res.status(isConn ? 503 : 400).json({
+          error: c.message || (err instanceof Error ? err.message : String(err)),
           code: errCode,
+          errorType: c.errorType,
+          advice: c.advice,
+          verification: (err as { verification?: SafeSwitchVerification })?.verification,
         });
       }
     }),
@@ -2595,84 +3302,6 @@ async function startServer() {
       requirePermission,
       asyncHandler,
       getStore: () => storeRef.current,
-    }),
-  );
-
-  app.get(
-    '/api/v1/employees',
-    authMiddleware,
-    requireModule(storeRef, 'employees'),
-    requirePermission('employees:read'),
-    asyncHandler(async (req, res) => {
-      const p = req.principal!;
-      const cid = p.activeCompanyId;
-      const rawQuery = typeof req.query.q === 'string' ? req.query.q : typeof req.query.search === 'string' ? req.query.search : '';
-      const q = rawQuery.trim();
-      const workSiteFilter = typeof req.query.workSiteId === 'string' && req.query.workSiteId.trim() ? req.query.workSiteId.trim() : '';
-      const searchHash = q ? cipher.searchHash(q) : '';
-      const allInCompany = await storeRef.current.listEmployees(cid, '', '');
-      const visibleSet = getVisibleTeamUserIds(p, allInCompany);
-      const allowedProjects = getAllowedProjectIds(p, allInCompany);
-      if (workSiteFilter && allowedProjects && !allowedProjects.has(workSiteFilter)) {
-        res.status(403).json({ error: 'Access denied for unassigned project', code: 'PROJECT_FORBIDDEN' });
-        return;
-      }
-      const rows = (await storeRef.current.listEmployees(cid, q, searchHash)).filter((e) => {
-        if (visibleSet && !visibleSet.has(e.userId)) return false;
-        if (allowedProjects) {
-          const inAllowed =
-            allowedProjects.has(e.workSiteId) ||
-            (Array.isArray(e.assignedProjectIds) && e.assignedProjectIds.some((pid) => allowedProjects.has(pid)));
-          if (!inAllowed && e.userId !== p.userId) return false;
-        }
-        if (workSiteFilter && e.workSiteId !== workSiteFilter) return false;
-        return true;
-      });
-      const items = rows.map((e) => {
-        const photoStatus = e.photoStatus ?? 'none';
-        const processedPhotoUrl =
-          photoStatus === 'needs_review'
-            ? '/api/v1/employees/photos/placeholder'
-            : e.processedPhotoFileId
-              ? `/api/v1/employees/photos/${encodeURIComponent(e.processedPhotoFileId)}`
-              : e.photoFileId
-                ? `/api/v1/employees/photos/${encodeURIComponent(e.photoFileId)}`
-                : null;
-        return {
-          id: e.id,
-          companyId: e.companyId,
-          userId: e.userId,
-          employeeCode: e.employeeCode,
-          fullName: e.fullName,
-          fullNameAr: e.fullNameAr,
-          email: e.email,
-          role: e.role,
-          employeeType: e.employeeType ?? 'TDC',
-          contractorId: e.contractorId ?? null,
-          assignedProjectIds: e.assignedProjectIds,
-          department: e.department,
-          workSiteId: e.workSiteId,
-          managerId: e.managerId,
-          joiningDate: e.joiningDate,
-          shiftId: e.shiftId,
-          geofenceZoneId: e.geofenceZoneId,
-          photoFileId: e.photoFileId,
-          processedPhotoFileId: e.processedPhotoFileId,
-          pendingPhotoFileId: e.pendingPhotoFileId,
-          processedPhotoUrl,
-          photoStatus,
-          photoReviewComment: e.photoReviewComment,
-          photoUpdatedAtUtc: e.photoUpdatedAtUtc,
-          photoChinCropRatio: e.photoChinCropRatio,
-          nationalIdMasked: e.nationalIdMasked,
-          mobileMasked: e.mobileMasked,
-          consentRecordedAtUtc: e.consentRecordedAtUtc,
-          consentVersion: e.consentVersion,
-          retentionUntilUtc: e.retentionUntilUtc,
-          active: e.active,
-        };
-      });
-      res.json({ items });
     }),
   );
 
@@ -3136,7 +3765,9 @@ async function startServer() {
       authMiddleware,
       asyncHandler,
       testDatabase: testDatabaseDelegate,
-      applyDatabase: applyDatabaseConnection,
+      applyDatabase: verifyAndSwitchDatabase,
+      verifyAndSwitchDatabase,
+      switchBackDatabase,
     }),
   );
 
@@ -3168,7 +3799,31 @@ async function startServer() {
   );
 
   app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-    const message = err instanceof Error ? err.message : 'Internal server error';
+    if (res.headersSent) {
+      return _next(err);
+    }
+    const c = classifyConnectionError(err);
+    const codeStr = typeof (err as { code?: unknown })?.code === 'string' ? String((err as { code?: string }).code) : '';
+    const isDepError =
+      c.errorType !== 'unknown' ||
+      codeStr.startsWith('DEPENDENCY') ||
+      codeStr === 'ETIMEDOUT' ||
+      codeStr === 'ECONNREFUSED' ||
+      codeStr === 'ECONNRESET' ||
+      codeStr === 'ENOTFOUND';
+    if (isDepError) {
+      const dep = storeRef.current.adapterName || 'database';
+      res.status(503).json({
+        error: c.message || 'Dependency unavailable or timed out',
+        code: codeStr || 'DEPENDENCY_UNAVAILABLE',
+        dependency: dep,
+        errorType: c.errorType,
+        advice: c.advice,
+        requestId: res.getHeader('X-Request-ID'),
+      });
+      return;
+    }
+    const message = sanitizeConnectionMessage(err instanceof Error ? err.message : 'Internal server error');
     res.status(500).json({ error: message, code: 'INTERNAL_ERROR', requestId: res.getHeader('X-Request-ID') });
   });
 
@@ -3224,8 +3879,32 @@ async function startServer() {
     process.exit(1);
   });
 
+  const locationPurgeTimer = setInterval(async () => {
+    try {
+      const store = storeRef.current;
+      const companies = await store.listCompanies();
+      for (const comp of companies) {
+        const retentionDays = Math.max(1, comp.locationRetentionDays ?? 30);
+        const cutoffIso = new Date(Date.now() - retentionDays * 86400_000).toISOString();
+        ctx.monitoring.purgeExpiredLocations(comp.id, retentionDays);
+        await store.purgeLocationPingsBefore(comp.id, cutoffIso).catch(() => 0);
+      }
+    } catch {
+      // ignore background purge transient failure
+    }
+  }, 24 * 60 * 60 * 1000);
+  locationPurgeTimer.unref();
+
+  const redisKeepAliveTimer = setInterval(() => {
+    void ctx.cache.checkHealth().catch(() => undefined);
+  }, 15 * 60 * 1000);
+  redisKeepAliveTimer.unref();
+
   const shutdown = (signal: string) => {
     console.log(`Received ${signal}, shutting down Smart Attendance server...`);
+    clearInterval(locationPurgeTimer);
+    clearInterval(redisKeepAliveTimer);
+    ctx.healthMonitor.stop();
     httpServer.close(() => {
       if (viteInstance) {
         void viteInstance.close().finally(() => process.exit(0));

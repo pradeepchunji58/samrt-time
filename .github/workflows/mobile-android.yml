@@ -1,0 +1,105 @@
+name: Build & Package Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      public_app_url:
+        description: "Hosted Website URL (PUBLIC_APP_URL / API_BASE_URL)"
+        required: true
+        type: string
+  push:
+    tags:
+      - "mobile-v*"
+
+jobs:
+  android_release:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.24.0"
+          channel: stable
+
+      - name: Resolve Version & Hosted URL
+        id: meta
+        shell: bash
+        run: |
+          PUBSPEC_VER=$(grep -E '^version:' pubspec.yaml | head -n1 | awk '{print $2}')
+          VERSION="${PUBSPEC_VER%%+*}"
+          BUILD_NUM="${PUBSPEC_VER#*+}"
+          if [ "$BUILD_NUM" = "$PUBSPEC_VER" ]; then BUILD_NUM="1"; fi
+          PUBLIC_URL="${{ inputs.public_app_url }}"
+          if [ -z "$PUBLIC_URL" ]; then PUBLIC_URL="${{ vars.PUBLIC_APP_URL }}"; fi
+          if [ -z "$PUBLIC_URL" ]; then PUBLIC_URL="https://attendance.example.com"; fi
+          PUBLIC_URL="${PUBLIC_URL%/}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD_NUM" >> "$GITHUB_OUTPUT"
+          echo "public_url=$PUBLIC_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Configure Android Keystore (if secret provided)
+        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        shell: bash
+        run: |
+          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > android/app/release-key.jks
+          cat <<EOF > android/key.properties
+          storePassword=${{ secrets.ANDROID_STORE_PASSWORD }}
+          keyPassword=${{ secrets.ANDROID_KEY_PASSWORD }}
+          keyAlias=${{ secrets.ANDROID_KEY_ALIAS }}
+          storeFile=release-key.jks
+          EOF
+
+      - name: Build Signed Release APK
+        run: |
+          flutter clean
+          flutter pub get
+          flutter build apk --release --dart-define=API_BASE_URL="${{ steps.meta.outputs.public_url }}"
+
+      - name: Package ZIP with Checksum & Metadata
+        shell: bash
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          BUILD="${{ steps.meta.outputs.build }}"
+          URL="${{ steps.meta.outputs.public_url }}"
+          APK_NAME="smart-attendance-v${VER}.apk"
+          ZIP_NAME="smart-attendance-android-v${VER}.zip"
+          mkdir -p dist/_stage
+          cp build/app/outputs/flutter-apk/app-release.apk "dist/_stage/${APK_NAME}"
+          APK_SHA=$(sha256sum "dist/_stage/${APK_NAME}" | awk '{print $1}')
+          echo "${APK_SHA}  ${APK_NAME}" > dist/_stage/SHA256SUMS.txt
+          cat <<EOF > dist/_stage/version.json
+          {
+            "appName": "Smart Attendance",
+            "version": "${VER}",
+            "buildNumber": ${BUILD},
+            "builtAtUtc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+            "minimumAndroidVersion": "6.0 (API 23)",
+            "minimumAppVersion": "${VER}",
+            "publicAppUrl": "${URL}",
+            "apiBaseUrl": "${URL}",
+            "apkFileName": "${APK_NAME}",
+            "apkIncluded": true,
+            "apkSha256": "${APK_SHA}"
+          }
+          EOF
+          (cd dist/_stage && zip -r "../${ZIP_NAME}" .)
+          rm -rf dist/_stage
+
+      - name: Upload Android Distribution ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: smart-attendance-android-v${{ steps.meta.outputs.version }}
+          path: mobile/dist/smart-attendance-android-v*.zip

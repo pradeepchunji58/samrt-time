@@ -1,6 +1,7 @@
 import { generateOpaqueToken, sha256Hex, uuidv7, verifyPassword } from '../crypto.ts';
-import type { Company, DataStore, EmployeeRecord, Role, ThemePreference, User } from '../store.ts';
+import type { Company, DataStore, EmployeeRecord, PersistedSessionRecord, Role, ThemePreference, User } from '../store.ts';
 import { normalizeCompanyCode, rolePermissions } from '../store.ts';
+import type { RedisCallLog, ResilientCacheService } from './cache.ts';
 
 export const GENERIC_LOGIN_ERROR = 'Invalid company code, identifier, or password';
 
@@ -9,6 +10,13 @@ export interface PasswordCredentials {
   identifier: string;
   password: string;
   nowMs?: number;
+  preResolvedCompany?: Company | null;
+}
+
+export interface AuthStepTimings {
+  companyLookupMs: number;
+  userQueryMs: number;
+  passwordCheckMs: number;
 }
 
 export interface AuthResult {
@@ -18,6 +26,7 @@ export interface AuthResult {
   code?: 'INVALID_CREDENTIALS' | 'LOCKED' | 'COMPANY_NOT_FOUND' | 'POLICY_DENIED' | 'TENANT_FORBIDDEN' | 'USER_INACTIVE';
   error?: string;
   retryAfterSeconds?: number;
+  timings?: AuthStepTimings;
 }
 
 /**
@@ -161,10 +170,15 @@ export class ServerSessionStore {
   private readonly idByTokenHash = new Map<string, string>();
   private readonly defaultIdleMs: number;
   private readonly defaultAbsoluteMs: number;
+  private backing?: { cache: ResilientCacheService; getStore: () => DataStore };
 
   constructor(defaultIdleMs = 30 * 60 * 1000, defaultAbsoluteMs = 12 * 60 * 60 * 1000) {
     this.defaultIdleMs = defaultIdleMs;
     this.defaultAbsoluteMs = defaultAbsoluteMs;
+  }
+
+  setBackingStores(backing: { cache: ResilientCacheService; getStore: () => DataStore }): void {
+    this.backing = backing;
   }
 
   createWorkspaceSession(params: {
@@ -342,6 +356,92 @@ export class ServerSessionStore {
     return { ok: true, session };
   }
 
+  async persistSessionAsync(
+    session: ServerSession,
+  ): Promise<{ backend: 'redis' | 'database_fallback'; redisCall?: RedisCallLog }> {
+    const ttlSeconds = Math.max(60, Math.ceil((session.absoluteExpiresAtMs - Date.now()) / 1000));
+    let redisCall: RedisCallLog | undefined;
+    let savedToRedis = false;
+
+    if (this.backing?.cache?.isConfigured()) {
+      const setRes = await this.backing.cache.setSession(session.tokenHash, session, ttlSeconds);
+      savedToRedis = setRes.ok;
+      redisCall = setRes.redisCall;
+    }
+
+    if (!savedToRedis) {
+      const store = this.backing?.getStore();
+      if (store?.saveSessionRecord) {
+        const rec: PersistedSessionRecord = {
+          id: session.id,
+          tokenHash: session.tokenHash,
+          scope: session.scope,
+          sessionKind: session.sessionKind,
+          userId: session.userId,
+          companyId: session.companyId,
+          activeCompanyId: session.activeCompanyId,
+          invitationId: session.invitationId,
+          email: session.email,
+          fullName: session.fullName,
+          role: session.role,
+          projectScope: session.projectScope,
+          assignedProjectIds: session.assignedProjectIds,
+          permissions: session.permissions,
+          mustChangePassword: session.mustChangePassword,
+          themePreference: session.themePreference,
+          languagePreference: session.languagePreference,
+          deviceLabel: session.deviceLabel,
+          deviceId: session.deviceId,
+          platform: session.platform,
+          appVersion: session.appVersion,
+          pushToken: session.pushToken,
+          userAgent: session.userAgent,
+          ipAddress: session.ipAddress,
+          createdAtMs: session.createdAtMs,
+          lastSeenAtMs: session.lastSeenAtMs,
+          idleExpiresAtMs: session.idleExpiresAtMs,
+          absoluteExpiresAtMs: session.absoluteExpiresAtMs,
+          customIdleMs: session.customIdleMs,
+          revokedAtUtc: session.revokedAtUtc,
+        };
+        await store.saveSessionRecord(rec).catch(() => undefined);
+      }
+      return { backend: 'database_fallback', ...(redisCall ? { redisCall } : {}) };
+    }
+
+    return { backend: 'redis', ...(redisCall ? { redisCall } : {}) };
+  }
+
+  async validateAndTouchAsync(
+    rawToken: string,
+    nowMs = Date.now(),
+    idleMinutesOverride?: number,
+  ): Promise<{ ok: true; session: ServerSession } | { ok: false; reason: 'NOT_FOUND' | 'REVOKED' | 'IDLE_EXPIRED' | 'ABSOLUTE_EXPIRED' }> {
+    if (!rawToken) return { ok: false, reason: 'NOT_FOUND' };
+    const tokenHash = sha256Hex(rawToken);
+    if (!this.idByTokenHash.has(tokenHash) && this.backing) {
+      let hydrated: ServerSession | null = null;
+      if (this.backing.cache.isConfigured()) {
+        const res = await this.backing.cache.getSession<ServerSession>(tokenHash).catch(() => ({ value: null }));
+        if (res.value && typeof res.value === 'object') {
+          hydrated = res.value;
+        }
+      }
+      if (!hydrated) {
+        const store = this.backing.getStore();
+        const dbRec = await store.getSessionRecordByTokenHash?.(tokenHash).catch(() => null);
+        if (dbRec && dbRec.id && dbRec.tokenHash) {
+          hydrated = { ...dbRec };
+        }
+      }
+      if (hydrated && hydrated.id && hydrated.tokenHash) {
+        this.byId.set(hydrated.id, hydrated);
+        this.idByTokenHash.set(hydrated.tokenHash, hydrated.id);
+      }
+    }
+    return this.validateAndTouch(rawToken, nowMs, idleMinutesOverride);
+  }
+
   setMustChangePassword(userId: string, mustChange: boolean): void {
     for (const s of this.byId.values()) {
       if (s.userId === userId && !s.revokedAtUtc) {
@@ -413,10 +513,21 @@ export class ServerSessionStore {
 
   revokeByRawToken(rawToken: string): void {
     if (!rawToken) return;
-    const id = this.idByTokenHash.get(sha256Hex(rawToken));
+    const tokenHash = sha256Hex(rawToken);
+    const id = this.idByTokenHash.get(tokenHash);
     if (id) {
       const s = this.byId.get(id);
       if (s && !s.revokedAtUtc) s.revokedAtUtc = new Date().toISOString();
+    }
+  }
+
+  async revokeByRawTokenAsync(rawToken: string): Promise<void> {
+    if (!rawToken) return;
+    this.revokeByRawToken(rawToken);
+    const tokenHash = sha256Hex(rawToken);
+    if (this.backing) {
+      await this.backing.cache.deleteSession(tokenHash).catch(() => false);
+      await this.backing.getStore().revokeSessionRecordByTokenHash?.(tokenHash).catch(() => undefined);
     }
   }
 
@@ -506,20 +617,27 @@ export class PasswordAuthProvider implements AuthProvider {
         ok: false,
         code: 'INVALID_CREDENTIALS',
         error: GENERIC_LOGIN_ERROR,
+        timings: { companyLookupMs: 0, userQueryMs: 0, passwordCheckMs: 0 },
       };
     }
 
-    const normCode = normalizeCompanyCode(rawCompanyCode);
-    const targetCompany =
-      (await store.findCompanyByCode(normCode)) ??
-      (await store.findCompanyBySlug(rawCompanyCode.toLowerCase())) ??
-      (await store.getCompanyById(rawCompanyCode));
+    const tCompany0 = performance.now();
+    let targetCompany = creds.preResolvedCompany ?? null;
+    if (!targetCompany) {
+      const normCode = normalizeCompanyCode(rawCompanyCode);
+      targetCompany =
+        (await store.findCompanyByCode(normCode)) ??
+        (await store.findCompanyBySlug(rawCompanyCode.toLowerCase())) ??
+        (await store.getCompanyById(rawCompanyCode));
+    }
+    const companyLookupMs = Math.round(performance.now() - tCompany0);
 
     if (!targetCompany) {
       return {
         ok: false,
         code: 'INVALID_CREDENTIALS',
         error: GENERIC_LOGIN_ERROR,
+        timings: { companyLookupMs, userQueryMs: 0, passwordCheckMs: 0 },
       };
     }
 
@@ -531,13 +649,22 @@ export class PasswordAuthProvider implements AuthProvider {
         code: 'LOCKED',
         error: `Account temporarily locked after too many failed attempts. Retry in ${lockState.retryAfterSeconds}s.`,
         retryAfterSeconds: lockState.retryAfterSeconds,
+        timings: { companyLookupMs, userQueryMs: 0, passwordCheckMs: 0 },
       };
     }
 
     const looksLikeEmail = rawIdentifier.includes('@');
+    const tUser0 = performance.now();
     const user = await store.findUserByCompanyIdentifier(targetCompany.id, rawIdentifier);
+    const userQueryMs = Math.round(performance.now() - tUser0);
 
-    if (!user || user.companyId !== targetCompany.id || !verifyPassword(creds.password, user.passwordHash)) {
+    const tPwd0 = performance.now();
+    const passwordMatches =
+      Boolean(user && user.companyId === targetCompany.id && verifyPassword(creds.password, user.passwordHash));
+    const passwordCheckMs = Math.round(performance.now() - tPwd0);
+    const timings: AuthStepTimings = { companyLookupMs, userQueryMs, passwordCheckMs };
+
+    if (!user || user.companyId !== targetCompany.id || !passwordMatches) {
       const fail = this.lockouts.recordFailure(lockoutScope, rawIdentifier, nowMs);
       if (fail.locked) {
         return {
@@ -545,13 +672,14 @@ export class PasswordAuthProvider implements AuthProvider {
           code: 'LOCKED',
           error: `Account temporarily locked after too many failed attempts. Retry in ${fail.retryAfterSeconds}s.`,
           retryAfterSeconds: fail.retryAfterSeconds,
+          timings,
         };
       }
-      return { ok: false, code: 'INVALID_CREDENTIALS', error: GENERIC_LOGIN_ERROR };
+      return { ok: false, code: 'INVALID_CREDENTIALS', error: GENERIC_LOGIN_ERROR, timings };
     }
 
     if (!user.active) {
-      return { ok: false, code: 'INVALID_CREDENTIALS', error: GENERIC_LOGIN_ERROR };
+      return { ok: false, code: 'INVALID_CREDENTIALS', error: GENERIC_LOGIN_ERROR, timings };
     }
 
     if (targetCompany.signInPolicy) {
@@ -560,6 +688,7 @@ export class PasswordAuthProvider implements AuthProvider {
           ok: false,
           code: 'POLICY_DENIED',
           error: 'Email sign-in is disabled by company policy; sign in with Employee ID',
+          timings,
         };
       }
       if (!looksLikeEmail && !targetCompany.signInPolicy.allowEmployeeId) {
@@ -567,12 +696,13 @@ export class PasswordAuthProvider implements AuthProvider {
           ok: false,
           code: 'POLICY_DENIED',
           error: 'Employee ID sign-in is disabled by company policy; sign in with Email',
+          timings,
         };
       }
     }
 
     this.lockouts.clear(lockoutScope, rawIdentifier);
-    return { ok: true, user, company: targetCompany };
+    return { ok: true, user, company: targetCompany, timings };
   }
 }
 

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../state/app_controller.dart';
@@ -17,6 +19,7 @@ class _LoginScreenState extends State<LoginScreen> {
   final TextEditingController _employeeIdCtrl = TextEditingController();
   final TextEditingController _passwordCtrl = TextEditingController();
 
+  Timer? _companyDebounce;
   bool _obscurePassword = true;
   bool _submitting = false;
   String? _error;
@@ -29,17 +32,30 @@ class _LoginScreenState extends State<LoginScreen> {
 
   @override
   void dispose() {
+    _companyDebounce?.cancel();
     _companyCodeCtrl.dispose();
     _employeeIdCtrl.dispose();
     _passwordCtrl.dispose();
     super.dispose();
   }
 
+  void _onCompanyCodeChanged(String value) {
+    _companyDebounce?.cancel();
+    final trimmed = value.trim();
+    if (trimmed.isEmpty) return;
+    _companyDebounce = Timer(const Duration(milliseconds: 350), () {
+      if (mounted) {
+        widget.controller.previewCompanyByCode(trimmed);
+      }
+    });
+  }
+
   Future<void> _submit() async {
+    final code = _companyCodeCtrl.text.trim();
     final empId = _employeeIdCtrl.text.trim();
     final pwd = _passwordCtrl.text;
     if (empId.isEmpty || pwd.isEmpty) {
-      setState(() => _error = 'Enter your Employee ID and password.');
+      setState(() => _error = 'Enter your Employee ID (or username/email) and password.');
       return;
     }
     setState(() {
@@ -47,8 +63,14 @@ class _LoginScreenState extends State<LoginScreen> {
       _error = null;
     });
     try {
+      if (code.isNotEmpty) {
+        await widget.controller.previewCompanyByCode(code);
+        if (widget.controller.stage == AppRouteStage.updateRequired) {
+          return;
+        }
+      }
       await widget.controller.login(
-        companyCodeOverride: _companyCodeCtrl.text.trim(),
+        companyCodeOverride: code,
         employeeId: empId,
         password: pwd,
       );
@@ -68,7 +90,8 @@ class _LoginScreenState extends State<LoginScreen> {
     final cfg = widget.controller.verifiedConfig;
     final companyTitle = cfg != null
         ? (widget.controller.isRtl ? cfg.companyNameAr : cfg.companyName)
-        : (widget.controller.serverBaseUrl ?? s.get('appTitle'));
+        : s.get('appTitle');
+    final logoUrl = widget.controller.api.resolveUrl(cfg?.logoUrl);
 
     return Scaffold(
       body: SafeArea(
@@ -78,13 +101,8 @@ class _LoginScreenState extends State<LoginScreen> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                mainAxisAlignment: MainAxisAlignment.end,
                 children: [
-                  TextButton.icon(
-                    onPressed: widget.controller.resetServerConfiguration,
-                    icon: const Icon(Icons.swap_horiz_rounded, size: 18),
-                    label: Text(s.get('changeServerBtn')),
-                  ),
                   SegmentedButton<String>(
                     segments: [
                       ButtonSegment(value: 'en', label: Text(s.get('english'))),
@@ -99,22 +117,29 @@ class _LoginScreenState extends State<LoginScreen> {
                   ),
                 ],
               ),
-              const SizedBox(height: 22),
+              const SizedBox(height: 18),
+              Center(
+                child: _LoginCompanyLogo(
+                  logoUrl: logoUrl,
+                  companyName: companyTitle,
+                ),
+              ),
+              const SizedBox(height: 12),
               Text(
                 companyTitle,
                 textAlign: TextAlign.center,
                 style: const TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w600,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
                   color: AppColors.checkInBlue,
                 ),
               ),
-              const SizedBox(height: 6),
+              const SizedBox(height: 4),
               Text(
                 s.get('loginTitle'),
                 textAlign: TextAlign.center,
                 style: const TextStyle(
-                  fontSize: 25,
+                  fontSize: 24,
                   fontWeight: FontWeight.w700,
                   color: AppColors.textPrimary,
                 ),
@@ -148,6 +173,15 @@ class _LoginScreenState extends State<LoginScreen> {
                         controller: _companyCodeCtrl,
                         textCapitalization: TextCapitalization.characters,
                         autocorrect: false,
+                        textInputAction: TextInputAction.next,
+                        onChanged: _onCompanyCodeChanged,
+                        onEditingComplete: () {
+                          final code = _companyCodeCtrl.text.trim();
+                          if (code.isNotEmpty) {
+                            widget.controller.previewCompanyByCode(code);
+                          }
+                          FocusScope.of(context).nextFocus();
+                        },
                         decoration: InputDecoration(
                           labelText: s.get('companyCodeLabel'),
                           prefixIcon: const Icon(Icons.apartment_rounded),
@@ -222,6 +256,58 @@ class _LoginScreenState extends State<LoginScreen> {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _LoginCompanyLogo extends StatelessWidget {
+  final String logoUrl;
+  final String companyName;
+
+  const _LoginCompanyLogo({
+    required this.logoUrl,
+    required this.companyName,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final initial = companyName.trim().isNotEmpty
+        ? companyName.trim()[0].toUpperCase()
+        : 'S';
+    return Container(
+      width: 64,
+      height: 64,
+      decoration: BoxDecoration(
+        color: AppColors.checkInBlueSoft,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: AppColors.border),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: logoUrl.isNotEmpty
+          ? Image.network(
+              logoUrl,
+              fit: BoxFit.cover,
+              errorBuilder: (_, __, ___) => Center(
+                child: Text(
+                  initial,
+                  style: const TextStyle(
+                    fontSize: 24,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.checkInBlue,
+                  ),
+                ),
+              ),
+            )
+          : Center(
+              child: Text(
+                initial,
+                style: const TextStyle(
+                  fontSize: 24,
+                  fontWeight: FontWeight.w700,
+                  color: AppColors.checkInBlue,
+                ),
+              ),
+            ),
     );
   }
 }

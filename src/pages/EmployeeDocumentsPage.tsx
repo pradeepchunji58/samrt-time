@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Eye, FileSearch } from 'lucide-react';
 import { api } from '../api/client';
 import {
   DocumentSplitPreviewPane,
@@ -22,10 +23,11 @@ interface Props {
   lang: Lang;
   user: Principal;
   workSites: WorkSite[];
+  onNavigate?: (path: string) => void;
   onOpenEmployeeInfo?: (employee: EmployeeDTO) => void;
 }
 
-export function EmployeeDocumentsPage({ lang, user, workSites, onOpenEmployeeInfo }: Props) {
+export function EmployeeDocumentsPage({ lang, user, workSites, onNavigate, onOpenEmployeeInfo }: Props) {
   const t = translations[lang];
   const [items, setItems] = useState<EmployeeDocumentOverviewItemDTO[]>([]);
   const [loading, setLoading] = useState(false);
@@ -129,33 +131,25 @@ export function EmployeeDocumentsPage({ lang, user, workSites, onOpenEmployeeInf
       header: t.employee,
       render: (r) => (
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          {onOpenEmployeeInfo && (
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() =>
+          <button
+            type="button"
+            className={styles.iconActionBtn}
+            title={lang === 'ar' ? 'عرض ملف الموظف' : 'View employee profile'}
+            aria-label={lang === 'ar' ? 'عرض ملف الموظف' : 'View employee profile'}
+            onClick={() => {
+              if (onNavigate) {
+                onNavigate(`/teams/employees/${encodeURIComponent(r.employeeId)}`);
+              } else if (onOpenEmployeeInfo) {
                 onOpenEmployeeInfo({
                   id: r.employeeId,
                   fullName: r.employeeName,
                   employeeCode: r.employeeCode,
-                  email: '',
-                  role: 'Employee',
-                  department: '',
-                  workSiteId: '',
-                  workSiteName: r.workSiteName,
-                  active: true,
-                  consentRecordedAtUtc: '',
-                  consentVersion: '',
-                  retentionUntilUtc: '',
-                  nationalIdMasked: '',
-                  mobileMasked: '',
-                } as any)
+                } as EmployeeDTO);
               }
-              title="Employee Information"
-            >
-              i
-            </Button>
-          )}
+            }}
+          >
+            <Eye size={15} aria-hidden="true" />
+          </button>
           <div>
             <div style={{ fontWeight: 600 }}>{r.employeeName}</div>
             <div className={styles.moduleMeta}>
@@ -202,13 +196,15 @@ export function EmployeeDocumentsPage({ lang, user, workSites, onOpenEmployeeInf
       key: 'act',
       header: t.actions,
       render: (r) => (
-        <Button
-          size="sm"
-          variant={selectedDocId === r.id ? 'primary' : 'secondary'}
+        <button
+          type="button"
+          className={`${styles.iconActionBtn} ${selectedDocId === r.id ? styles.iconActionBtnActive : ''}`}
+          title={selectedDocId === r.id ? (lang === 'ar' ? 'محدد للمعاينة' : 'Selected for preview') : lang === 'ar' ? 'معاينة المستند' : 'Preview document'}
+          aria-label={lang === 'ar' ? 'معاينة المستند' : 'Preview document'}
           onClick={() => setSelectedDocId(r.id)}
         >
-          {selectedDocId === r.id ? 'Selected' : 'Preview'}
-        </Button>
+          <FileSearch size={15} aria-hidden="true" />
+        </button>
       ),
     },
   ];

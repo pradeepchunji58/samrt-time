@@ -212,6 +212,7 @@ export interface Company {
   weekendDays: string[];
   retentionDays: number;
   locationRetentionDays?: number;
+  locationTrackingEnabled?: boolean;
   enabledModules: string[];
   departments: string[];
   defaultShift: ShiftConfig;
@@ -319,6 +320,7 @@ export function withCompanyLogoUrl(c: Company): Company {
       Array.isArray(c.allowedPunchSources) && c.allowedPunchSources.length > 0
         ? c.allowedPunchSources
         : ['web', 'mobile', 'qr'],
+    locationTrackingEnabled: c.locationTrackingEnabled !== false,
     menuVersion: c.menuVersion,
   };
   if (c.logoFileId) {
@@ -561,6 +563,7 @@ export function defaultCompanyPolicies(): Pick<
   | 'photoSettings'
   | 'attendanceWorkflow'
   | 'featureFlags'
+  | 'locationTrackingEnabled'
 > {
   return {
     defaultLanguage: 'en',
@@ -587,6 +590,7 @@ export function defaultCompanyPolicies(): Pick<
     },
     onboardingConfig: defaultOnboardingConfig(),
     locationRetentionDays: 30,
+    locationTrackingEnabled: true,
     photoSettings: defaultPhotoSettings(),
     attendanceWorkflow: defaultAttendanceWorkflow(),
     featureFlags: defaultFeatureFlagsMap(),
@@ -749,6 +753,53 @@ export interface AuditPage {
   hasMore: boolean;
 }
 
+export interface PersistedSessionRecord {
+  id: string;
+  tokenHash: string;
+  scope: 'workspace' | 'onboarding';
+  sessionKind: 'web' | 'mobile';
+  userId: string;
+  companyId: string;
+  activeCompanyId: string;
+  invitationId?: string;
+  email: string;
+  fullName: string;
+  role: Role;
+  projectScope?: 'all' | 'assigned';
+  assignedProjectIds?: string[];
+  permissions: string[];
+  mustChangePassword: boolean;
+  themePreference: ThemePreference;
+  languagePreference?: 'en' | 'ar';
+  deviceLabel: string;
+  deviceId?: string;
+  platform?: string;
+  appVersion?: string;
+  pushToken?: string;
+  userAgent: string;
+  ipAddress: string;
+  createdAtMs: number;
+  lastSeenAtMs: number;
+  idleExpiresAtMs: number;
+  absoluteExpiresAtMs: number;
+  customIdleMs?: number;
+  revokedAtUtc: string | null;
+}
+
+export interface LocationPingRecord {
+  id: string;
+  companyId: string;
+  employeeId: string;
+  userId: string;
+  workSiteId: string;
+  latitude: number;
+  longitude: number;
+  accuracyMeters?: number;
+  insideZone?: boolean;
+  capturedAtUtc: string;
+  receivedAtUtc: string;
+}
+
 export interface DataStore {
   readonly adapterName: 'memory' | 'mongo' | 'mysql' | 'postgres';
   readonly databaseName: string;
@@ -784,6 +835,7 @@ export interface DataStore {
   deleteWorkSite(companyId: string, workSiteId: string): Promise<boolean>;
 
   listEmployees(companyId: string, query: string, searchHash: string): Promise<EmployeeRecord[]>;
+  findEmployeeByUserId?(companyId: string, userId: string): Promise<EmployeeRecord | null>;
   hasDuplicateEmployee(companyId: string, nationalIdHash: string, email: string): Promise<boolean>;
   createEmployee(emp: EmployeeRecord): Promise<void>;
   updateEmployeeProfile(
@@ -942,6 +994,17 @@ export interface DataStore {
   upsertAttendanceAppeal(appeal: AttendanceAppealRecord): Promise<void>;
 
   clearCollections(opts?: { companyIdFilter?: string }): Promise<void>;
+
+  saveLocationPing(ping: LocationPingRecord): Promise<void>;
+  listLocationPings(
+    companyId: string,
+    opts?: { employeeId?: string; sinceUtc?: string; limit?: number },
+  ): Promise<LocationPingRecord[]>;
+  purgeLocationPingsBefore(companyId: string, cutoffUtc: string): Promise<number>;
+
+  saveSessionRecord?(rec: PersistedSessionRecord): Promise<void>;
+  getSessionRecordByTokenHash?(tokenHash: string): Promise<PersistedSessionRecord | null>;
+  revokeSessionRecordByTokenHash?(tokenHash: string): Promise<void>;
 }
 
 export interface MenuEntryDescriptor {
@@ -2653,6 +2716,21 @@ export function authorizeMenuRoute(params: {
     }
   }
 
+  // Dynamic detail & transfer routes inside Teams > Employees
+  if (
+    !matched &&
+    canonicalPath.startsWith('/teams/employees/') &&
+    canonicalPath !== '/teams/employees/documents' &&
+    canonicalPath !== '/teams/employees/profile-updates' &&
+    /^\/teams\/employees\/[^/]+(\/transfer)?$/.test(canonicalPath)
+  ) {
+    const empMod = REGISTERED_MODULES.find((m) => m.id === 'employees');
+    const regEntry = empMod?.menuEntries.find((e) => e.id === 'teams-employees-all');
+    if (regEntry) {
+      matched = { entry: { ...regEntry, moduleId: 'employees' }, moduleId: 'employees' };
+    }
+  }
+
   if (!matched) {
     return {
       allowed: false,
@@ -2772,6 +2850,7 @@ export class MemoryStore implements DataStore {
   companies = new Map<string, Company>();
   users = new Map<string, User>();
   refreshTokens = new Map<string, RefreshTokenRecord>();
+  serverSessions = new Map<string, PersistedSessionRecord>();
   worksites = new Map<string, WorkSite>();
   employees = new Map<string, EmployeeRecord>();
   attendance: AttendanceRecord[] = [];
@@ -2805,6 +2884,7 @@ export class MemoryStore implements DataStore {
   assetRequests = new Map<string, AssetRequestRecord[]>();
   tableColumnPreferences = new Map<string, TableColumnPreference>();
   attendanceAppeals = new Map<string, AttendanceAppealRecord[]>();
+  locationPings = new Map<string, LocationPingRecord[]>();
 
   async listCompanyRoles(companyId: string): Promise<CompanyRole[]> {
     const cid = assertCompanyId(companyId);
@@ -3275,6 +3355,32 @@ export class MemoryStore implements DataStore {
       });
   }
 
+  async findEmployeeByUserId(companyId: string, userId: string): Promise<EmployeeRecord | null> {
+    const cid = assertCompanyId(companyId);
+    for (const emp of this.employees.values()) {
+      if (emp.companyId === cid && emp.userId === userId) {
+        return emp;
+      }
+    }
+    return null;
+  }
+
+  async saveSessionRecord(rec: PersistedSessionRecord): Promise<void> {
+    this.serverSessions.set(rec.tokenHash, { ...rec });
+  }
+
+  async getSessionRecordByTokenHash(tokenHash: string): Promise<PersistedSessionRecord | null> {
+    const found = this.serverSessions.get(tokenHash);
+    return found ? { ...found } : null;
+  }
+
+  async revokeSessionRecordByTokenHash(tokenHash: string): Promise<void> {
+    const found = this.serverSessions.get(tokenHash);
+    if (found && !found.revokedAtUtc) {
+      found.revokedAtUtc = new Date().toISOString();
+    }
+  }
+
   async hasDuplicateEmployee(companyId: string, nationalIdHash: string, email: string): Promise<boolean> {
     const cid = assertCompanyId(companyId);
     const cleanEmail = email.trim().toLowerCase();
@@ -3553,6 +3659,7 @@ export class MemoryStore implements DataStore {
       asset_requests: countMapLists(this.assetRequests),
       table_column_preferences: this.tableColumnPreferences.size,
       attendance_appeals: countMapLists(this.attendanceAppeals),
+      location_pings: countMapLists(this.locationPings),
     };
   }
 
@@ -3615,6 +3722,7 @@ export class MemoryStore implements DataStore {
         .filter((p) => matchCompany(p.companyId))
         .map((p) => ({ ...p })),
       attendance_appeals: flattenMapLists(this.attendanceAppeals),
+      location_pings: flattenMapLists(this.locationPings),
     };
   }
 
@@ -3646,6 +3754,7 @@ export class MemoryStore implements DataStore {
       this.assetRequests.clear();
       this.tableColumnPreferences.clear();
       this.attendanceAppeals.clear();
+      this.locationPings.clear();
       return;
     }
     this.companies.delete(cid);
@@ -3683,6 +3792,7 @@ export class MemoryStore implements DataStore {
       if (v.companyId === cid) this.tableColumnPreferences.delete(k);
     }
     this.attendanceAppeals.delete(cid);
+    this.locationPings.delete(cid);
   }
 
   async importCollectionRecords(
@@ -3919,6 +4029,16 @@ export class MemoryStore implements DataStore {
           const app = row as unknown as AttendanceAppealRecord;
           if (app.companyId && app.id) {
             await this.upsertAttendanceAppeal(app);
+            imported++;
+          }
+        }
+        break;
+      }
+      case 'location_pings': {
+        for (const row of filtered) {
+          const ping = row as unknown as LocationPingRecord;
+          if (ping.companyId && ping.id) {
+            await this.saveLocationPing(ping);
             imported++;
           }
         }
@@ -4175,6 +4295,44 @@ export class MemoryStore implements DataStore {
 
   async upsertAttendanceAppeal(appeal: AttendanceAppealRecord): Promise<void> {
     this.upsertInList(this.attendanceAppeals, appeal);
+  }
+
+  async saveLocationPing(ping: LocationPingRecord): Promise<void> {
+    const cid = assertCompanyId(ping.companyId);
+    const list = this.locationPings.get(cid) ?? [];
+    const idx = list.findIndex((p) => p.id === ping.id);
+    if (idx >= 0) list[idx] = { ...ping };
+    else list.unshift({ ...ping });
+    if (list.length > 5000) list.length = 5000;
+    this.locationPings.set(cid, list);
+  }
+
+  async listLocationPings(
+    companyId: string,
+    opts?: { employeeId?: string; sinceUtc?: string; limit?: number },
+  ): Promise<LocationPingRecord[]> {
+    const cid = assertCompanyId(companyId);
+    let rows = [...(this.locationPings.get(cid) ?? [])];
+    if (opts?.employeeId) {
+      rows = rows.filter((p) => p.employeeId === opts.employeeId || p.userId === opts.employeeId);
+    }
+    if (opts?.sinceUtc) {
+      rows = rows.filter((p) => p.capturedAtUtc >= opts.sinceUtc!);
+    }
+    rows.sort((a, b) => b.capturedAtUtc.localeCompare(a.capturedAtUtc));
+    if (opts?.limit && opts.limit > 0) {
+      rows = rows.slice(0, opts.limit);
+    }
+    return rows;
+  }
+
+  async purgeLocationPingsBefore(companyId: string, cutoffUtc: string): Promise<number> {
+    const cid = assertCompanyId(companyId);
+    const existing = this.locationPings.get(cid) ?? [];
+    const kept = existing.filter((p) => p.capturedAtUtc >= cutoffUtc);
+    const purged = existing.length - kept.length;
+    this.locationPings.set(cid, kept);
+    return purged;
   }
 }
 

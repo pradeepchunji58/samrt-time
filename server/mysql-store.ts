@@ -26,6 +26,7 @@ import {
   type EmployeeRecord,
   type ExportedCollectionMap,
   type HelloGreeting,
+  type LocationPingRecord,
   type PunchChannel,
   type RefreshTokenRecord,
   type Role,
@@ -546,6 +547,22 @@ export class MysqlStore implements DataStore {
         KEY idx_aapp_comp_emp_date (company_id, employee_id, work_date_local),
         KEY idx_aapp_comp_status (company_id, status)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+      `CREATE TABLE IF NOT EXISTS location_pings (
+        id VARCHAR(64) NOT NULL PRIMARY KEY,
+        company_id VARCHAR(64) NOT NULL,
+        employee_id VARCHAR(64) NOT NULL,
+        user_id VARCHAR(64) NOT NULL,
+        work_site_id VARCHAR(64) NOT NULL,
+        latitude DOUBLE NOT NULL,
+        longitude DOUBLE NOT NULL,
+        accuracy_meters DOUBLE NULL,
+        inside_zone TINYINT(1) NULL,
+        captured_at_utc DATETIME(3) NOT NULL,
+        received_at_utc DATETIME(3) NOT NULL,
+        KEY idx_lp_comp_emp_time (company_id, employee_id, captured_at_utc),
+        KEY idx_lp_retention (company_id, captured_at_utc)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
     ];
 
     for (const sql of statements) {
@@ -792,6 +809,7 @@ export class MysqlStore implements DataStore {
       appealMaxDaysBack: company.appealMaxDaysBack,
       appealTwoStageApproval: company.appealTwoStageApproval,
       allowedPunchSources: company.allowedPunchSources,
+      locationTrackingEnabled: company.locationTrackingEnabled !== false,
       menuVersion: company.menuVersion,
     };
     await this.pool.query(
@@ -847,6 +865,7 @@ export class MysqlStore implements DataStore {
       appealMaxDaysBack: company.appealMaxDaysBack,
       appealTwoStageApproval: company.appealTwoStageApproval,
       allowedPunchSources: company.allowedPunchSources,
+      locationTrackingEnabled: company.locationTrackingEnabled !== false,
       menuVersion: company.menuVersion,
     };
     await this.pool.query(
@@ -1574,6 +1593,7 @@ export class MysqlStore implements DataStore {
       ['asset_requests', 'asset_requests'],
       ['table_column_preferences', 'table_column_preferences'],
       ['attendance_appeals', 'attendance_appeals'],
+      ['location_pings', 'location_pings'],
     ];
     const out: Record<string, number> = {};
     for (const [key, tbl] of tables) {
@@ -1671,12 +1691,31 @@ export class MysqlStore implements DataStore {
         updatedAtUtc: toIsoUtc(r.updated_at_utc),
       })),
       attendance_appeals: await readAssetTbl('attendance_appeals'),
+      location_pings: (
+        await this.pool.query<RowDataPacket[]>(
+          companyIdFilter ? 'SELECT * FROM location_pings WHERE company_id = ?' : 'SELECT * FROM location_pings',
+          companyIdFilter ? [companyIdFilter] : [],
+        )
+      )[0].map((r) => ({
+        id: String(r.id),
+        companyId: String(r.company_id),
+        employeeId: String(r.employee_id),
+        userId: String(r.user_id),
+        workSiteId: String(r.work_site_id),
+        latitude: Number(r.latitude),
+        longitude: Number(r.longitude),
+        ...(r.accuracy_meters !== null && r.accuracy_meters !== undefined ? { accuracyMeters: Number(r.accuracy_meters) } : {}),
+        ...(r.inside_zone !== null && r.inside_zone !== undefined ? { insideZone: Boolean(r.inside_zone) } : {}),
+        capturedAtUtc: toIsoUtc(r.captured_at_utc),
+        receivedAtUtc: toIsoUtc(r.received_at_utc),
+      })),
     };
   }
 
   async clearCollections(opts?: { companyIdFilter?: string }): Promise<void> {
     const cid = opts?.companyIdFilter;
     const pairs: Array<[string, string]> = [
+      ['location_pings', 'company_id'],
       ['attendance_appeals', 'company_id'],
       ['table_column_preferences', 'company_id'],
       ['asset_requests', 'company_id'],
@@ -2041,6 +2080,9 @@ export class MysqlStore implements DataStore {
         count++;
       } else if (collectionName === 'attendance_appeals') {
         await this.upsertAttendanceAppeal(r as unknown as AttendanceAppealRecord);
+        count++;
+      } else if (collectionName === 'location_pings') {
+        await this.saveLocationPing(r as unknown as LocationPingRecord);
         count++;
       }
     }
@@ -2473,6 +2515,76 @@ export class MysqlStore implements DataStore {
       ],
     );
   }
+
+  async saveLocationPing(ping: LocationPingRecord): Promise<void> {
+    const cid = assertCompanyId(ping.companyId);
+    await this.pool.query(
+      `INSERT INTO location_pings (
+        id, company_id, employee_id, user_id, work_site_id, latitude, longitude,
+        accuracy_meters, inside_zone, captured_at_utc, received_at_utc
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON DUPLICATE KEY UPDATE
+        latitude = VALUES(latitude),
+        longitude = VALUES(longitude)`,
+      [
+        ping.id,
+        cid,
+        ping.employeeId,
+        ping.userId,
+        ping.workSiteId,
+        ping.latitude,
+        ping.longitude,
+        ping.accuracyMeters ?? null,
+        ping.insideZone === undefined ? null : ping.insideZone ? 1 : 0,
+        toMysqlUtc(ping.capturedAtUtc),
+        toMysqlUtc(ping.receivedAtUtc),
+      ],
+    );
+  }
+
+  async listLocationPings(
+    companyId: string,
+    opts?: { employeeId?: string; sinceUtc?: string; limit?: number },
+  ): Promise<LocationPingRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const conds = ['company_id = ?'];
+    const args: unknown[] = [cid];
+    if (opts?.employeeId) {
+      conds.push('(employee_id = ? OR user_id = ?)');
+      args.push(opts.employeeId, opts.employeeId);
+    }
+    if (opts?.sinceUtc) {
+      conds.push('captured_at_utc >= ?');
+      args.push(toMysqlUtc(opts.sinceUtc));
+    }
+    const limitSql = opts?.limit && opts.limit > 0 ? ` LIMIT ${Math.min(5000, Math.floor(opts.limit))}` : '';
+    const [rows] = await this.pool.query<RowDataPacket[]>(
+      `SELECT * FROM location_pings WHERE ${conds.join(' AND ')} ORDER BY captured_at_utc DESC${limitSql}`,
+      args,
+    );
+    return rows.map((r) => ({
+      id: String(r.id),
+      companyId: String(r.company_id),
+      employeeId: String(r.employee_id),
+      userId: String(r.user_id),
+      workSiteId: String(r.work_site_id),
+      latitude: Number(r.latitude),
+      longitude: Number(r.longitude),
+      ...(r.accuracy_meters !== null && r.accuracy_meters !== undefined ? { accuracyMeters: Number(r.accuracy_meters) } : {}),
+      ...(r.inside_zone !== null && r.inside_zone !== undefined ? { insideZone: Boolean(r.inside_zone) } : {}),
+      capturedAtUtc: toIsoUtc(r.captured_at_utc),
+      receivedAtUtc: toIsoUtc(r.received_at_utc),
+    }));
+  }
+
+  async purgeLocationPingsBefore(companyId: string, cutoffUtc: string): Promise<number> {
+    const cid = assertCompanyId(companyId);
+    const [res] = await this.pool.query<mysql.ResultSetHeader>(
+      'DELETE FROM location_pings WHERE company_id = ? AND captured_at_utc < ?',
+      [cid, toMysqlUtc(cutoffUtc)],
+    );
+    return res.affectedRows ?? 0;
+  }
 }
 
 function toUser(r: RowDataPacket): User {
@@ -2603,6 +2715,7 @@ function toCompany(r: RowDataPacket): Company {
       Array.isArray(rawProfile.allowedPunchSources) && rawProfile.allowedPunchSources.length > 0
         ? (rawProfile.allowedPunchSources as PunchChannel[])
         : ['web', 'mobile', 'qr'],
+    locationTrackingEnabled: rawProfile.locationTrackingEnabled !== false,
     ...(typeof rawProfile.menuVersion === 'string' && rawProfile.menuVersion ? { menuVersion: rawProfile.menuVersion } : {}),
     createdAtUtc: toIsoUtc(r.created_at_utc),
     updatedAtUtc: toIsoUtc(r.updated_at_utc),

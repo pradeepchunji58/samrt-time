@@ -11,6 +11,7 @@ import {
 import { AuditLogPage } from '../pages/AuditLogPage';
 import { CompanySettingsPage } from '../pages/CompanySettingsPage';
 import { DashboardPage } from '../pages/DashboardPage';
+import { EmployeeInformationPage } from '../pages/EmployeeInformationPage';
 import { EmployeesPage } from '../pages/EmployeesPage';
 import { EmployeeDocumentsPage } from '../pages/EmployeeDocumentsPage';
 import { HelloPage } from '../pages/HelloPage';
@@ -118,6 +119,7 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
         initialTab="directory"
         onSearch={ctx.onSearchEmployees}
         onRefresh={() => ctx.onRefresh(ctx.activeCompanyId)}
+        onNavigate={ctx.onNavigate}
         onOpenEmployeeInfo={ctx.onOpenEmployeeInfo}
       />
     </RouteGuard>
@@ -128,6 +130,7 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
         lang={ctx.lang}
         user={ctx.user}
         workSites={ctx.workSites}
+        onNavigate={ctx.onNavigate}
         onOpenEmployeeInfo={ctx.onOpenEmployeeInfo}
       />
     </RouteGuard>
@@ -143,6 +146,7 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
         initialTab="reviews"
         onSearch={ctx.onSearchEmployees}
         onRefresh={() => ctx.onRefresh(ctx.activeCompanyId)}
+        onNavigate={ctx.onNavigate}
         onOpenEmployeeInfo={ctx.onOpenEmployeeInfo}
       />
     </RouteGuard>
@@ -479,6 +483,7 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
       <DataConnectionsPage
         lang={ctx.lang}
         user={ctx.user}
+        onNavigate={ctx.onNavigate}
         onRefreshWorkspace={async () => {
           ctx.onRefresh(ctx.activeCompanyId);
         }}
@@ -640,6 +645,31 @@ export function renderRegisteredPage(
         />
       </RouteGuard>
     );
+  }
+  if (
+    path.startsWith('/teams/employees/') &&
+    path !== '/teams/employees/documents' &&
+    path !== '/teams/employees/profile-updates'
+  ) {
+    const rest = path.slice('/teams/employees/'.length);
+    const parts = rest.split('/').filter(Boolean);
+    const employeeId = decodeURIComponent(parts[0] || '');
+    const initialSection = parts[1] === 'transfer' ? 'transfer' : 'overview';
+    if (employeeId) {
+      return (
+        <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="employees" permission="employees:read">
+          <EmployeeInformationPage
+            employeeId={employeeId}
+            initialSection={initialSection}
+            lang={ctx.lang}
+            user={ctx.user}
+            workSites={ctx.workSites}
+            onNavigate={ctx.onNavigate}
+            onRefresh={() => ctx.onRefresh(ctx.activeCompanyId)}
+          />
+        </RouteGuard>
+      );
+    }
   }
   const entry = matchedEntry || ctx.menu.find((m) => m.path === path);
   const handler = BUILT_PAGE_HANDLERS[path];

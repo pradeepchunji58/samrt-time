@@ -110,19 +110,52 @@ void main() {
   });
 
   group('RTL & Screen rendering', () {
-    testWidgets('ServerUrlScreen switches to Arabic RTL cleanly', (tester) async {
+    test('isVersionBelowMinimum compares semantic versions accurately', () {
+      expect(AppController.isVersionBelowMinimum('1.0.0', '1.0.0'), isFalse);
+      expect(AppController.isVersionBelowMinimum('1.0.0', '1.2.0'), isTrue);
+      expect(AppController.isVersionBelowMinimum('1.3.0', '1.2.9'), isFalse);
+      expect(AppController.isVersionBelowMinimum('0.9.5', '1.0.0'), isTrue);
+    });
+
+    testWidgets('LoginScreen switches to Arabic RTL cleanly without Server URL gate', (tester) async {
       final ctrl = AppController();
-      ctrl.stage = AppRouteStage.serverUrl;
+      ctrl.stage = AppRouteStage.login;
       ctrl.language = 'ar';
 
       await tester.pumpWidget(SmartAttendanceMobileApp(controllerOverride: ctrl));
       await tester.pumpAndSettle();
 
-      expect(find.text('الربط بخادم الشركة'), findsOneWidget);
+      expect(find.text('تسجيل دخول الموظف'), findsOneWidget);
       final dir = Directionality.of(
-        tester.element(find.text('الربط بخادم الشركة')),
+        tester.element(find.text('تسجيل دخول الموظف')),
       );
       expect(dir, TextDirection.rtl);
+    });
+
+    testWidgets('UpdateRequiredScreen displays required version and download link', (tester) async {
+      final ctrl = AppController();
+      ctrl.stage = AppRouteStage.updateRequired;
+      ctrl.language = 'en';
+      ctrl.serverBaseUrl = 'https://attendance.company.com';
+      ctrl.api.configure(baseUrl: 'https://attendance.company.com');
+      ctrl.verifiedConfig = const ServerConfig(
+        companyId: 'c1',
+        companyCode: 'ACME',
+        companySlug: 'acme',
+        companyName: 'Acme Corp',
+        companyNameAr: 'أكمي',
+        appName: 'Smart Attendance',
+        logoUrl: null,
+        supportedLanguages: ['en', 'ar'],
+        defaultLanguage: 'en',
+        minimumAppVersion: '2.0.0',
+      );
+
+      await tester.pumpWidget(SmartAttendanceMobileApp(controllerOverride: ctrl));
+      await tester.pumpAndSettle();
+
+      expect(find.text('App Update Required'), findsOneWidget);
+      expect(find.textContaining('https://attendance.company.com/api/v1/mobile/download'), findsOneWidget);
     });
 
     testWidgets('HomeScreen renders Today highlight and red Check Out button when checked in',
@@ -135,6 +168,11 @@ void main() {
         employeeId: 'EMP-001',
         employeeRecordId: 'e1',
         photoUrl: null,
+        processedPhotoUrl: null,
+        photoStatus: 'none',
+        photoReviewComment: null,
+        photoConsentLine: null,
+        photoChinCropRatio: 0.70,
         nameEn: 'Faisal Al-Harbi',
         nameAr: 'فيصل الحربي',
         designation: 'Field Engineer',

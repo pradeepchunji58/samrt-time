@@ -6,5 +6,13 @@ coverage/
 *.log
 .env*
 !.env.example
+mobile/app.env
+!mobile/app.env.example
+mobile/**/key.properties
+mobile/**/*.jks
+mobile/**/*.keystore
+mobile/build/
+mobile/dist/*.apk
+server/downloads/*.zip
 .smart-attendance*
 data/

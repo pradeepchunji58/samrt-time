@@ -1,15 +1,17 @@
 import { useEffect, useState, type FormEvent } from 'react';
+import { Download, Smartphone } from 'lucide-react';
 import { api } from '../api/client';
 import { ActivationPortalPage } from '../components/ActivationPortalPage';
 import { ArabesqueBackground } from '../components/ArabesqueBackground';
 import { CompanyLogo } from '../components/CompanyLogo';
 import { OnboardingWizard } from '../components/OnboardingWizard';
+import { QrCodeMatrix } from '../components/QrCodeMatrix';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { Button } from '../components/ui/Button';
 import { TextField } from '../components/ui/Input';
 import { Tabs } from '../components/ui/Tabs';
 import { translations, type Lang } from '../i18n/translations';
-import type { Principal, PublicCompanyBrandingDTO, ThemeMode } from '../types/api';
+import type { MobileAppInfoDTO, Principal, PublicCompanyBrandingDTO, ThemeMode } from '../types/api';
 import { DEMO_CODE, getInitialLoginCompanyCode, saveLastRealCompanyCode } from '../utils/theme';
 import styles from './SetupOrLoginPage.module.css';
 
@@ -46,8 +48,22 @@ export function SetupOrLoginPage({
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [branding, setBranding] = useState<PublicCompanyBrandingDTO | null>(null);
+  const [mobileInfo, setMobileInfo] = useState<MobileAppInfoDTO | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .mobileAppInfo()
+      .then((info) => {
+        if (active) setMobileInfo(info);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -286,6 +302,55 @@ export function SetupOrLoginPage({
           )}
         </form>
       </div>
+
+      {mobileInfo?.packageReady && (
+        <section className={styles.mobileDownloadCard} aria-label="Download Android App">
+          <div className={styles.mobileDownloadHeader}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <Smartphone size={16} aria-hidden="true" />
+              <span>{lang === 'ar' ? 'تحميل تطبيق الأندرويد' : 'Download Android App'}</span>
+            </span>
+            <span style={{ fontFamily: 'var(--font-mono)', fontSize: 12, color: 'var(--color-text-muted)' }}>
+              v{mobileInfo.version}+{mobileInfo.buildNumber}
+            </span>
+          </div>
+          <div className={styles.mobileDownloadBody}>
+            <QrCodeMatrix
+              value={`${(mobileInfo.publicAppUrl || (typeof window !== 'undefined' ? window.location.origin : '')).replace(/\/+$/, '')}${mobileInfo.downloadUrl}`}
+              size={104}
+              label="Android App Download QR"
+            />
+            <div className={styles.mobileDownloadMeta}>
+              <div>
+                {lang === 'ar'
+                  ? `أندرويد ${mobileInfo.minimumAndroidVersion} أو أحدث`
+                  : `Android ${mobileInfo.minimumAndroidVersion}+`}
+              </div>
+              {mobileInfo.packageInfo?.sha256 && (
+                <div
+                  style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--color-text-muted)' }}
+                  title={mobileInfo.packageInfo.sha256}
+                >
+                  SHA-256: {mobileInfo.packageInfo.sha256.slice(0, 16)}…
+                </div>
+              )}
+              <div>
+                {lang === 'ar'
+                  ? 'فك الضغط، ثبّت الـ APK، وسجّل برمز الشركة والرقم الوظيفي.'
+                  : 'Extract ZIP, install the APK, then enter Company Code & Employee ID.'}
+              </div>
+              <a
+                href={api.mobileDownloadUrl()}
+                download={mobileInfo.packageInfo?.zipFileName || `smart-attendance-android-v${mobileInfo.version}.zip`}
+                className={styles.mobileDownloadBtn}
+              >
+                <Download size={14} aria-hidden="true" />
+                <span>{lang === 'ar' ? 'تحميل ملف ZIP' : 'Download ZIP'}</span>
+              </a>
+            </div>
+          </div>
+        </section>
+      )}
     </div>
   );
 }

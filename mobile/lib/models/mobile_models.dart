@@ -9,6 +9,7 @@ class ServerConfig {
   final List<String> supportedLanguages;
   final String defaultLanguage;
   final String minimumAppVersion;
+  final String downloadUrl;
 
   const ServerConfig({
     required this.companyId,
@@ -21,6 +22,7 @@ class ServerConfig {
     required this.supportedLanguages,
     required this.defaultLanguage,
     required this.minimumAppVersion,
+    this.downloadUrl = '/api/v1/mobile/download',
   });
 
   factory ServerConfig.fromJson(Map<String, dynamic> json) {
@@ -38,6 +40,7 @@ class ServerConfig {
           const ['en', 'ar'],
       defaultLanguage: (json['defaultLanguage'] ?? 'en').toString(),
       minimumAppVersion: (json['minimumAppVersion'] ?? '1.0.0').toString(),
+      downloadUrl: (json['downloadUrl'] ?? '/api/v1/mobile/download').toString(),
     );
   }
 }

@@ -45,6 +45,13 @@ export interface MapMarker {
   tone?: 'primary' | 'success' | 'warning' | 'danger';
 }
 
+export interface MapPolyline {
+  id: string;
+  points: LatLng[];
+  tone?: 'primary' | 'success' | 'warning' | 'danger';
+  label?: string;
+}
+
 export interface DraftZoneState {
   id?: string | null;
   shape: 'circle' | 'polygon';
@@ -57,6 +64,7 @@ export interface DraftZoneState {
 export interface MapViewProps {
   zones?: GeofenceZoneDTO[];
   markers?: MapMarker[];
+  polylines?: MapPolyline[];
   fallbackCenter?: LatLng;
   defaultZoom?: number;
   height?: number;
@@ -196,6 +204,7 @@ function polygonCentroid(vertices: LatLng[]): LatLng | null {
 export function MapView({
   zones = [],
   markers = [],
+  polylines = [],
   fallbackCenter = DEFAULT_CENTER,
   defaultZoom = 13,
   height = 360,
@@ -269,8 +278,9 @@ export function MapView({
     () =>
       zones.length > 0 ||
       markers.length > 0 ||
+      polylines.length > 0 ||
       Boolean(draftZone && (draftZone.shape === 'circle' || draftZone.vertices.length > 0)),
-    [zones.length, markers.length, draftZone],
+    [zones.length, markers.length, polylines.length, draftZone],
   );
 
   const fitAllFeatures = useCallback(
@@ -318,6 +328,12 @@ export function MapView({
         }
       }
 
+      for (const p of polylines) {
+        for (const pt of p.points) {
+          bounds.extend([pt.lat, pt.lng]);
+        }
+      }
+
       if (myLocation) {
         bounds.extend([myLocation.lat, myLocation.lng]);
       }
@@ -332,7 +348,7 @@ export function MapView({
         map.setView([fallbackCenter.lat, fallbackCenter.lng], defaultZoom, { animate });
       }
     },
-    [zones, markers, draftZone, myLocation, fallbackCenter.lat, fallbackCenter.lng, defaultZoom],
+    [zones, markers, polylines, draftZone, myLocation, fallbackCenter.lat, fallbackCenter.lng, defaultZoom],
   );
 
   // Initialize Leaflet map once
@@ -506,7 +522,7 @@ export function MapView({
       initialZonesFittedRef.current = true;
       fitAllFeatures(false);
     }
-  }, [zones.length, markers.length, fitTrigger, fitAllFeatures]);
+  }, [zones.length, markers.length, polylines.length, fitTrigger, fitAllFeatures]);
 
   // Render persisted geofence zones
   useEffect(() => {
@@ -557,12 +573,40 @@ export function MapView({
     }
   }, [zones, editable, selectedZoneId, draftZone?.id, themeTick]);
 
-  // Render site / employee / point markers
+  // Render site / employee / point markers & movement trails
   useEffect(() => {
     const layer = markersLayerRef.current;
     if (!layer) return;
     layer.clearLayers();
     const palette = getMapThemePalette();
+
+    for (const p of polylines) {
+      if (p.points.length < 2) continue;
+      const color = toneColor(palette, p.tone);
+      const line = L.polyline(
+        p.points.map((pt) => [pt.lat, pt.lng] as [number, number]),
+        {
+          color,
+          weight: 3,
+          dashArray: '6 4',
+          opacity: 0.85,
+        },
+      ).addTo(layer);
+      if (p.label) {
+        line.bindTooltip(escapeHtml(p.label), { sticky: true });
+      }
+      for (let i = 0; i < p.points.length - 1; i += 1) {
+        const pt = p.points[i];
+        L.circleMarker([pt.lat, pt.lng], {
+          radius: 4,
+          color,
+          fillColor: palette.surface,
+          fillOpacity: 1,
+          weight: 2,
+          interactive: false,
+        }).addTo(layer);
+      }
+    }
 
     for (const m of markers) {
       const color = toneColor(palette, m.tone);
@@ -583,7 +627,7 @@ export function MapView({
         interactive: false,
       }).addTo(layer);
     }
-  }, [markers, themeTick]);
+  }, [markers, polylines, themeTick]);
 
   // Render active editable draft zone (draggable circle center OR draggable polygon vertices + centroid move handle)
   useEffect(() => {

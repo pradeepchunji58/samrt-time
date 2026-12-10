@@ -275,6 +275,7 @@ export interface Company {
   defaultLanguage: 'en' | 'ar';
   weekendDays: string[];
   retentionDays: number;
+  locationTrackingEnabled?: boolean;
   locationRetentionDays?: number;
   enabledModules: string[];
   departments: string[];
@@ -377,6 +378,35 @@ export interface WizardWorkSiteDraft {
 
 export type DbAdapterKind = 'memory' | 'mongo' | 'mysql' | 'postgres';
 
+export type ConnectionFailureType =
+  | 'timeout'
+  | 'refused'
+  | 'certificate'
+  | 'authentication'
+  | 'dns'
+  | 'unknown';
+
+export interface ConnectionTestStepDTO {
+  step:
+    | 'dns'
+    | 'tcp'
+    | 'tls'
+    | 'auth'
+    | 'ping'
+    | 'write_read_del'
+    | 'select_1'
+    | 'tx_write_rollback'
+    | 'migrate'
+    | 'seed_copy'
+    | 'smoke_demo'
+    | 'smoke_tdc';
+  ok: boolean;
+  durationMs: number;
+  detail: string;
+  errorType?: ConnectionFailureType;
+  advice?: string;
+}
+
 export interface DatabaseConfigInput {
   adapter: DbAdapterKind;
   mongoUri?: string;
@@ -388,26 +418,95 @@ export interface DatabaseConfigInput {
   mysqlPassword?: string;
   mysqlTls?: boolean;
   postgresUri?: string;
+  postgresDirectUri?: string;
   postgresHost?: string;
   postgresPort?: number;
   postgresDatabase?: string;
   postgresUser?: string;
   postgresPassword?: string;
   postgresTls?: boolean;
+  postgresAllowSelfSigned?: boolean;
+  postgresMaxConnections?: number;
 }
 
-export type ConnectionHealthState = 'connected' | 'not_configured' | 'error';
+export type ConnectionHealthState = 'connected' | 'degraded' | 'not_configured' | 'error';
+
+export type ConnectionItemKey = 'mongo' | 'postgres' | 'mysql' | 'memory' | 'redis' | 'google_sheets';
+
+export interface ItemCheckHistoryEntryDTO {
+  checkedAtUtc: string;
+  status: ConnectionHealthState;
+  latencyMs: number | null;
+  message: string;
+  errorType?: ConnectionFailureType;
+  source: 'manual' | 'background' | 'switch';
+  serverVersion?: string;
+}
+
+export interface LiveConnectionChipDTO {
+  kind: 'database' | 'cache';
+  adapter: DbAdapterKind | 'redis' | 'memory';
+  label: string;
+  status: ConnectionHealthState;
+  stateLabel: 'Connected' | 'Slow' | 'Error' | 'Not configured' | 'Cache off';
+  live: boolean;
+  databaseName?: string;
+  schemaName?: string;
+  schemaVersion?: string;
+  serverVersion?: string;
+  latencyMs: number | null;
+  hitRate?: number;
+  errorType?: ConnectionFailureType;
+  usingFallback: boolean;
+  message?: string;
+  checkedAtUtc: string;
+}
+
+export interface LiveTreeItemStatusDTO {
+  key: ConnectionItemKey;
+  configured: boolean;
+  active: boolean;
+  enabled?: boolean;
+  status: ConnectionHealthState;
+  latencyMs: number | null;
+  databaseName?: string;
+  schemaName?: string;
+  schemaVersion?: string;
+  serverVersion?: string;
+  errorType?: ConnectionFailureType;
+  usingFallback?: boolean;
+  message?: string;
+  lastCheckedAtUtc?: string | null;
+}
+
+export interface LiveConnectionsStatusDTO {
+  checkedAtUtc: string;
+  degradedThresholdDbMs: number;
+  degradedThresholdCacheMs: number;
+  activeAdapter: DbAdapterKind;
+  activeDatabase: string;
+  activeSchema: string;
+  schemaVersion?: string;
+  primaryDb: LiveConnectionChipDTO;
+  cache: LiveConnectionChipDTO;
+  items: Record<ConnectionItemKey, LiveTreeItemStatusDTO>;
+}
 
 export interface ConnectionTestTelemetry {
   status: ConnectionHealthState;
   latencyMs: number | null;
   testedAtUtc: string | null;
   message?: string;
+  errorType?: ConnectionFailureType;
+  advice?: string;
+  serverVersion?: string;
+  steps?: ConnectionTestStepDTO[];
 }
 
 export interface ServerDatabaseStatus {
   setupLocked: boolean;
   dbAdapter: DbAdapterKind;
+  previousDbAdapter?: DbAdapterKind | null;
   mongoDb: string;
   hasMongoUri: boolean;
   uriMasked?: string;
@@ -423,7 +522,11 @@ export interface ServerDatabaseStatus {
   postgresHasPassword?: boolean;
   postgresHasUri?: boolean;
   postgresUriMasked?: string;
+  postgresHasDirectUri?: boolean;
+  postgresDirectUriMasked?: string;
   postgresTls?: boolean;
+  postgresAllowSelfSigned?: boolean;
+  postgresMaxConnections?: number;
 }
 
 export interface PublicServerConfigStatus extends ServerDatabaseStatus {
@@ -436,6 +539,7 @@ export interface PublicServerConfigStatus extends ServerDatabaseStatus {
   redisHasUrl: boolean;
   redisUrlMasked?: string;
   redisTls: boolean;
+  redisAllowSelfSigned?: boolean;
   sheetsEnabled: boolean;
   sheetsSpreadsheetId?: string;
   sheetsServiceAccountEmail?: string;
@@ -447,11 +551,46 @@ export interface PublicServerConfigStatus extends ServerDatabaseStatus {
     redis?: boolean;
     googleSheets?: boolean;
   };
+  lastTests?: {
+    database?: ConnectionTestTelemetry;
+    redis?: ConnectionTestTelemetry;
+    googleSheets?: ConnectionTestTelemetry;
+  };
   tests?: {
     database?: ConnectionTestTelemetry;
     redis?: ConnectionTestTelemetry;
     googleSheets?: ConnectionTestTelemetry;
   };
+  itemTests?: Partial<Record<ConnectionItemKey, ConnectionTestTelemetry>>;
+  itemHistories?: Partial<Record<ConnectionItemKey, ItemCheckHistoryEntryDTO[]>>;
+  publicAppUrl?: string;
+  mobilePackageInfo?: MobilePackageInfoDTO | null;
+}
+
+export interface MobilePackageInfoDTO {
+  version: string;
+  buildNumber: number;
+  zipFileName: string;
+  apkFileName: string;
+  apkIncluded: boolean;
+  sha256: string;
+  sizeBytes: number;
+  publicAppUrl: string;
+  minimumAndroidVersion: string;
+  minimumAppVersion: string;
+  builtAtUtc: string;
+}
+
+export interface MobileAppInfoDTO {
+  appName: string;
+  version: string;
+  buildNumber: number;
+  minimumAppVersion: string;
+  minimumAndroidVersion: string;
+  publicAppUrl: string;
+  downloadUrl: string;
+  packageReady: boolean;
+  packageInfo: MobilePackageInfoDTO | null;
 }
 
 export interface CacheStatsDTO {
@@ -459,6 +598,9 @@ export interface CacheStatsDTO {
   configured: boolean;
   connected: boolean;
   fallbackActive: boolean;
+  circuitOpen?: boolean;
+  circuitOpenUntilUtc?: string | null;
+  consecutiveFailures?: number;
   latencyMs: number | null;
   lastError?: string;
   lastCheckedAtUtc?: string;
@@ -469,6 +611,68 @@ export interface CacheStatsDTO {
   errors: number;
   fallbacks: number;
   hitRate: number;
+}
+
+export interface RedisCircuitBreakerStateDTO {
+  open: boolean;
+  consecutiveFailures: number;
+  openUntilUtc: string | null;
+  lastError: string | null;
+}
+
+export interface SafeSwitchVerificationDTO {
+  steps: ConnectionTestStepDTO[];
+  copiedCounts: Record<string, number>;
+  smokeTest: {
+    demo: { ok: boolean; companyCode: string; identifier: string; durationMs: number; detail: string };
+    tdc: { ok: boolean; companyCode: string; identifier: string; durationMs: number; detail: string };
+  };
+}
+
+export interface LoginDiagnosticEntryDTO {
+  recordedAtUtc: string;
+  route: 'web' | 'mobile';
+  outcome: 'success' | 'invalid_credentials' | 'error';
+  totalMs: number;
+  steps: {
+    rateLimitMs: number;
+    companyLookupMs: number;
+    userQueryMs: number;
+    passwordCheckMs: number;
+    onboardingCheckMs: number;
+    sessionCreateMs: number;
+    auditWriteMs: number;
+  };
+  sessionBackend: 'redis+db' | 'db_fallback' | 'none';
+  redisCalls: number;
+  redisSkippedCircuitOpen: boolean;
+  error?: string;
+}
+
+export interface ConnectionsDiagnoseResponseDTO {
+  diagnosedAtUtc: string;
+  activeAdapter: DbAdapterKind;
+  activeDatabase: string;
+  previousAdapter: DbAdapterKind | null;
+  database: {
+    ok: boolean;
+    latencyMs: number;
+    errorType?: ConnectionFailureType;
+    advice?: string;
+    poolConfig: Record<string, unknown> | null;
+    steps: ConnectionTestStepDTO[];
+  };
+  redis: {
+    configured: boolean;
+    ok: boolean;
+    errorType?: ConnectionFailureType;
+    advice?: string;
+    circuitBreaker: RedisCircuitBreakerStateDTO;
+    cacheStats: CacheStatsDTO;
+    steps: ConnectionTestStepDTO[];
+  };
+  loginTimings: LoginDiagnosticEntryDTO[];
+  config: PublicServerConfigStatus | null;
 }
 
 export interface CollectionMigrationDigest {
@@ -503,9 +707,14 @@ export interface DataMigrationReport {
 export interface DataConnectionsResponseDTO {
   activeAdapter: DbAdapterKind;
   activeDatabase: string;
+  activeSchema?: string;
+  schemaVersion?: string;
+  previousAdapter?: DbAdapterKind | null;
   config: PublicServerConfigStatus | null;
   cacheStats: CacheStatsDTO;
+  circuitBreaker?: RedisCircuitBreakerStateDTO;
   collectionCounts: Record<string, number>;
+  liveStatus?: LiveConnectionsStatusDTO;
 }
 
 export interface MobileEmulatorContextDTO {
@@ -659,6 +868,29 @@ export interface EmployeeDTO {
   photoStatus?: PhotoStatus;
   photoReviewComment?: string;
   createdAtUtc?: string;
+}
+
+export interface OutstandingCustodyAssetDTO {
+  id: string;
+  assetTag: string;
+  description: string;
+  custodyNumber: string;
+  role: string;
+}
+
+export interface EmployeeDetailDTO extends EmployeeDTO {
+  processedPhotoFileId?: string | null;
+  pendingPhotoFileId?: string | null;
+  photoFileId?: string;
+  photoUpdatedAtUtc?: string | null;
+  photoChinCropRatio?: number;
+  outstandingCustodiesCount: number;
+  outstandingAssets: OutstandingCustodyAssetDTO[];
+  documentsCount: number;
+  activeSessionsCount: number;
+  profileSubmissionStatus?: string;
+  canViewSensitive?: boolean;
+  canUnmaskPhone?: boolean;
 }
 
 export interface CheckedZoneSnapshot {
@@ -1025,6 +1257,14 @@ export interface GeocodeResponseDTO {
 }
 
 // --- Task 10: Live Monitoring ---
+export interface LocationTrailPointDTO {
+  latitude: number;
+  longitude: number;
+  accuracyMeters?: number;
+  insideZone?: boolean;
+  recordedAtUtc: string;
+}
+
 export interface LiveEmployeeSnapshotDTO {
   employeeId: string;
   employeeName: string;
@@ -1036,12 +1276,14 @@ export interface LiveEmployeeSnapshotDTO {
   isLate: boolean;
   outsideZone: boolean;
   stale: boolean;
+  signalStatus?: 'live' | 'stale' | 'no_signal';
   lastSignalUtc: string | null;
   checkInUtc: string | null;
   checkOutUtc: string | null;
   latitude?: number;
   longitude?: number;
   accuracyMeters?: number;
+  trail?: LocationTrailPointDTO[];
   riskFlags: string[];
 }
 

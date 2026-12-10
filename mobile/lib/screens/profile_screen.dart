@@ -23,6 +23,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
   bool _uploading = false;
   String? _bannerMessage;
   bool _bannerIsError = false;
+  int _logoTapCount = 0;
+  DateTime? _lastLogoTapAt;
 
   @override
   void initState() {
@@ -277,6 +279,106 @@ class _ProfileScreenState extends State<ProfileScreen> {
     }
   }
 
+  void _handleBrandLogoTap() {
+    final now = DateTime.now();
+    if (_lastLogoTapAt == null || now.difference(_lastLogoTapAt!) > const Duration(seconds: 3)) {
+      _logoTapCount = 1;
+    } else {
+      _logoTapCount += 1;
+    }
+    _lastLogoTapAt = now;
+    if (_logoTapCount >= 5) {
+      _logoTapCount = 0;
+      _openDeveloperServerDialog();
+    }
+  }
+
+  Future<void> _openDeveloperServerDialog() async {
+    final c = widget.controller;
+    final s = c.strings;
+    final urlCtrl = TextEditingController(text: c.effectiveServerUrl);
+    String? dialogError;
+    bool busy = false;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: Text(s.get('devServerDialogTitle')),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                s.get('devServerDialogHint'),
+                style: const TextStyle(fontSize: 12.5, color: AppColors.textSecondary),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: urlCtrl,
+                keyboardType: TextInputType.url,
+                autocorrect: false,
+                decoration: InputDecoration(
+                  labelText: s.get('serverUrlLabel'),
+                  hintText: s.get('serverUrlHint'),
+                ),
+              ),
+              if (dialogError != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  dialogError!,
+                  style: const TextStyle(fontSize: 12.5, color: AppColors.checkOutRed),
+                ),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: busy
+                  ? null
+                  : () async {
+                      await c.resetServerConfiguration();
+                      if (ctx.mounted) Navigator.of(ctx).pop();
+                    },
+              child: Text(s.get('devServerResetBtn')),
+            ),
+            TextButton(
+              onPressed: busy ? null : () => Navigator.of(ctx).pop(),
+              child: Text(s.get('cancel')),
+            ),
+            ElevatedButton(
+              onPressed: busy
+                  ? null
+                  : () async {
+                      setDialogState(() {
+                        busy = true;
+                        dialogError = null;
+                      });
+                      try {
+                        await c.verifyAndSaveServerUrl(urlCtrl.text.trim());
+                        if (ctx.mounted) Navigator.of(ctx).pop();
+                        if (mounted) {
+                          setState(() {
+                            _bannerIsError = false;
+                            _bannerMessage = 'Developer server URL updated: ${c.effectiveServerUrl}';
+                          });
+                        }
+                      } catch (e) {
+                        setDialogState(() {
+                          busy = false;
+                          dialogError = e.toString();
+                        });
+                      }
+                    },
+              child: Text(s.get('submit')),
+            ),
+          ],
+        ),
+      ),
+    );
+    urlCtrl.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = widget.controller;
@@ -289,6 +391,12 @@ class _ProfileScreenState extends State<ProfileScreen> {
     final consentText =
         profile?.photoConsentLine ?? me?.photoConsentLine ?? s.get('photoConsentDefault');
 
+    final cfg = c.verifiedConfig;
+    final companyLogoUrl = c.api.resolveUrl(cfg?.logoUrl);
+    final companyName = cfg != null
+        ? (c.isRtl ? cfg.companyNameAr : cfg.companyName)
+        : s.get('appTitle');
+
     return Scaffold(
       appBar: AppBar(title: Text(s.get('profileTitle'))),
       body: RefreshIndicator(
@@ -296,6 +404,56 @@ class _ProfileScreenState extends State<ProfileScreen> {
         child: ListView(
           padding: const EdgeInsets.fromLTRB(18, 10, 18, 32),
           children: [
+            // Company Brand Header (tap logo 5 times to unlock developer server override)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: Row(
+                children: [
+                  GestureDetector(
+                    onTap: _handleBrandLogoTap,
+                    child: Container(
+                      width: 36,
+                      height: 36,
+                      decoration: BoxDecoration(
+                        color: AppColors.checkInBlueSoft,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: AppColors.border),
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: companyLogoUrl.isNotEmpty
+                          ? Image.network(
+                              companyLogoUrl,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, __, ___) => const Icon(
+                                Icons.apartment_rounded,
+                                size: 20,
+                                color: AppColors.checkInBlue,
+                              ),
+                            )
+                          : const Icon(
+                              Icons.apartment_rounded,
+                              size: 20,
+                              color: AppColors.checkInBlue,
+                            ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      companyName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                        color: AppColors.textSecondary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
             // Identity & Standard 4:5 Portrait Card
             Card(
               child: Padding(

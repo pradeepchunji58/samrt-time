@@ -12,6 +12,7 @@ import type {
   DatabaseConfigState,
   EmailSettings,
   EmployeeDTO,
+  EmployeeDetailDTO,
   EmployeeDocumentOverviewItemDTO,
   FieldActivityRequestDTO,
   GeocodeResponseDTO,
@@ -125,6 +126,10 @@ export interface ApiError extends Error {
   appLink?: string;
   policy?: string;
   status?: number;
+  dependency?: string;
+  errorType?: import('../types/api').ConnectionFailureType;
+  advice?: string;
+  verification?: import('../types/api').SafeSwitchVerificationDTO;
   outstandingAssets?: Array<{
     id: string;
     assetTag: string;
@@ -181,6 +186,10 @@ async function request<T>(path: string, init: RequestInit = {}, allowCompanyRetr
       code?: string;
       appLink?: string;
       policy?: string;
+      dependency?: string;
+      errorType?: ApiError['errorType'];
+      advice?: string;
+      verification?: ApiError['verification'];
       outstandingAssets?: ApiError['outstandingAssets'];
       incompleteAssets?: ApiError['incompleteAssets'];
     };
@@ -196,6 +205,10 @@ async function request<T>(path: string, init: RequestInit = {}, allowCompanyRetr
     err.appLink = pObj.appLink;
     err.policy = pObj.policy;
     err.status = res.status;
+    err.dependency = pObj.dependency;
+    err.errorType = pObj.errorType;
+    err.advice = pObj.advice;
+    err.verification = pObj.verification;
     err.outstandingAssets = pObj.outstandingAssets;
     err.incompleteAssets = pObj.incompleteAssets;
     throw err;
@@ -404,6 +417,7 @@ export const api = {
       defaultLanguage?: 'en' | 'ar';
       weekendDays?: string[];
       retentionDays?: number;
+      locationTrackingEnabled?: boolean;
       locationRetentionDays?: number;
       enabledModules?: string[];
       departments?: string[];
@@ -557,6 +571,8 @@ export const api = {
       `/employees${qs.toString() ? `?${qs.toString()}` : ''}`,
     );
   },
+  getEmployeeById: (employeeId: string) =>
+    request<EmployeeDetailDTO>(`/employees/${encodeURIComponent(employeeId)}`),
   createEmployee: (body: {
     fullName: string;
     email: string;
@@ -1212,9 +1228,14 @@ export const api = {
     if (filters?.shiftId) qs.set('shiftId', filters.shiftId);
     if (filters?.staleMinutes) qs.set('staleMinutes', String(filters.staleMinutes));
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return request<{ snapshot: LiveDashboardSnapshotDTO; mapProvider: MapProviderConfig; workSites: WorkSite[] }>(
-      `/monitoring/dashboard${suffix}`,
-    );
+    return request<{
+      snapshot: LiveDashboardSnapshotDTO;
+      mapProvider: MapProviderConfig;
+      workSites: WorkSite[];
+      zones?: GeofenceZoneDTO[];
+      locationTrackingEnabled?: boolean;
+      locationRetentionDays?: number;
+    }>(`/monitoring/dashboard${suffix}`);
   },
   sendMonitoringHeartbeat: (pings: Array<{ latitude: number; longitude: number; accuracyMeters?: number; capturedAtUtc?: string }>) =>
     request<{ acceptedCount: number }>('/monitoring/heartbeat', { method: 'POST', body: JSON.stringify({ pings }) }),
@@ -1876,19 +1897,74 @@ export const api = {
   // TASK D5: Data Connections & MongoDB <-> PostgreSQL NDJSON Migration
   getDataConnections: () =>
     request<import('../types/api').DataConnectionsResponseDTO>('/system/data-connections'),
+  getLiveConnectionsStatus: () =>
+    request<import('../types/api').LiveConnectionsStatusDTO>('/system/data-connections/live-status'),
+  refreshDataConnections: () =>
+    request<{
+      ok: boolean;
+      liveStatus: import('../types/api').LiveConnectionsStatusDTO;
+      activeAdapter: import('../types/api').DbAdapterKind;
+      activeDatabase: string;
+      activeSchema: string;
+      schemaVersion?: string;
+      config: import('../types/api').PublicServerConfigStatus | null;
+      cacheStats: import('../types/api').CacheStatsDTO;
+      circuitBreaker?: import('../types/api').RedisCircuitBreakerStateDTO;
+    }>('/system/data-connections/refresh', {
+      method: 'POST',
+      body: '{}',
+    }),
+  diagnoseConnections: (full = true) =>
+    request<import('../types/api').ConnectionsDiagnoseResponseDTO>(
+      `/system/connections/diagnose?full=${full ? 'true' : 'false'}`,
+    ),
   saveDataConnection: (
     service: 'database' | 'redis' | 'google_sheets',
     body: Record<string, unknown>,
   ) =>
     request<{
       ok: boolean;
+      savedOnly?: boolean;
+      pendingAdapter?: import('../types/api').DbAdapterKind;
       activeAdapter?: import('../types/api').DbAdapterKind;
       activeDatabase?: string;
+      verification?: import('../types/api').SafeSwitchVerificationDTO;
+      liveStatus?: import('../types/api').LiveConnectionsStatusDTO;
       config: import('../types/api').PublicServerConfigStatus;
       cacheStats?: import('../types/api').CacheStatsDTO;
     }>(`/system/data-connections/${service}`, {
       method: 'PUT',
       body: JSON.stringify(body),
+    }),
+  verifyAndSwitchDatabase: (body: Record<string, unknown> = {}) =>
+    request<{
+      ok: boolean;
+      activeAdapter: import('../types/api').DbAdapterKind;
+      activeDatabase: string;
+      activeSchema?: string;
+      activeCompanyId?: string;
+      verification: import('../types/api').SafeSwitchVerificationDTO;
+      liveStatus?: import('../types/api').LiveConnectionsStatusDTO;
+      config: import('../types/api').PublicServerConfigStatus;
+      message: string;
+    }>('/system/data-connections/database/verify-and-switch', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  switchBackDatabase: () =>
+    request<{
+      ok: boolean;
+      activeAdapter: import('../types/api').DbAdapterKind;
+      activeDatabase: string;
+      activeSchema?: string;
+      activeCompanyId?: string;
+      switchedBackFrom?: import('../types/api').DbAdapterKind;
+      liveStatus?: import('../types/api').LiveConnectionsStatusDTO;
+      config: import('../types/api').PublicServerConfigStatus;
+      message: string;
+    }>('/system/data-connections/database/switch-back', {
+      method: 'POST',
+      body: '{}',
     }),
   testDataConnection: (
     service: 'database' | 'redis' | 'google_sheets',
@@ -1900,21 +1976,35 @@ export const api = {
       latencyMs: number | null;
       testedAtUtc: string;
       message: string;
+      errorType?: import('../types/api').ConnectionFailureType;
+      advice?: string;
+      serverVersion?: string;
+      steps?: import('../types/api').ConnectionTestStepDTO[];
+      liveStatus?: import('../types/api').LiveConnectionsStatusDTO;
       config: import('../types/api').PublicServerConfigStatus;
       cacheStats?: import('../types/api').CacheStatsDTO;
     }>(`/system/data-connections/${service}/test`, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  clearDataConnection: (service: 'database' | 'redis' | 'google_sheets') =>
+  clearDataConnection: (
+    service: 'database' | 'redis' | 'google_sheets',
+    adapter?: import('../types/api').DbAdapterKind,
+  ) =>
     request<{
       ok: boolean;
       activeAdapter?: import('../types/api').DbAdapterKind;
+      activeDatabase?: string;
+      activeSchema?: string;
+      liveStatus?: import('../types/api').LiveConnectionsStatusDTO;
       config: import('../types/api').PublicServerConfigStatus;
       cacheStats?: import('../types/api').CacheStatsDTO;
-    }>(`/system/data-connections/${service}`, {
-      method: 'DELETE',
-    }),
+    }>(
+      `/system/data-connections/${service}${adapter ? `?adapter=${encodeURIComponent(adapter)}` : ''}`,
+      {
+        method: 'DELETE',
+      },
+    ),
   dryRunDataMigration: (body: {
     direction: 'mongo_to_postgres' | 'postgres_to_mongo';
     useActiveAsSource?: boolean;
@@ -1958,4 +2048,19 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+
+  // TASK E1: Mobile App Packaging, Hosted Public URL & Download
+  mobileAppInfo: () => request<import('../types/api').MobileAppInfoDTO>('/mobile/app-info'),
+  buildMobilePackage: (publicAppUrl?: string) =>
+    request<{
+      ok: boolean;
+      publicAppUrl: string;
+      downloadUrl: string;
+      relativeDownloadUrl: string;
+      packageInfo: import('../types/api').MobilePackageInfoDTO;
+    }>('/mobile/package', {
+      method: 'POST',
+      body: JSON.stringify(publicAppUrl?.trim() ? { publicAppUrl: publicAppUrl.trim() } : {}),
+    }),
+  mobileDownloadUrl: () => '/api/v1/mobile/download',
 };

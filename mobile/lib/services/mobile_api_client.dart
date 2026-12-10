@@ -53,9 +53,13 @@ ParsedServerTarget? parseServerUrlInput(String rawInput) {
 
 class MobileApiClient {
   static const String appVersion = '1.0.0';
+  static const String builtInApiBaseUrl = String.fromEnvironment(
+    'API_BASE_URL',
+    defaultValue: 'http://localhost:3000',
+  );
 
   final http.Client _client;
-  String _baseUrl = '';
+  String _baseUrl = builtInApiBaseUrl;
   String? _token;
   VoidCallback? onSessionRejected;
   VoidCallback? onPasswordChangeRequired;
@@ -181,7 +185,7 @@ class MobileApiClient {
 
   Future<ServerConfig> fetchConfig(String baseUrl, {String? companyCode}) async {
     final qs = companyCode != null && companyCode.trim().isNotEmpty
-        ? '?companyCode=${Uri.encodeQueryComponent(companyCode.trim())}'
+        ? '?company=${Uri.encodeQueryComponent(companyCode.trim())}'
         : '';
     final json = await _requestJson(
       'GET',
@@ -493,5 +497,23 @@ class MobileApiClient {
       },
     );
     return PhotoPipelineResult.fromJson(json);
+  }
+
+  Future<Map<String, dynamic>> sendLocationPing({
+    required double latitude,
+    required double longitude,
+    double? accuracyMeters,
+    String? capturedAtUtc,
+  }) async {
+    return _requestJson(
+      'POST',
+      '/location-pings',
+      body: {
+        'latitude': latitude,
+        'longitude': longitude,
+        if (accuracyMeters != null) 'accuracyMeters': accuracyMeters,
+        'capturedAtUtc': capturedAtUtc ?? DateTime.now().toUtc().toIso8601String(),
+      },
+    );
   }
 }

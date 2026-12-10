@@ -6,6 +6,7 @@ import 'screens/force_password_screen.dart';
 import 'screens/login_screen.dart';
 import 'screens/main_shell.dart';
 import 'screens/server_url_screen.dart';
+import 'screens/update_required_screen.dart';
 import 'state/app_controller.dart';
 import 'theme/app_theme.dart';
 
@@ -77,6 +78,8 @@ class _SmartAttendanceMobileAppState extends State<SmartAttendanceMobileApp> {
         return ServerUrlScreen(controller: _controller);
       case AppRouteStage.login:
         return LoginScreen(controller: _controller);
+      case AppRouteStage.updateRequired:
+        return UpdateRequiredScreen(controller: _controller);
       case AppRouteStage.forcePasswordChange:
         return ForcePasswordScreen(controller: _controller);
       case AppRouteStage.appLock:

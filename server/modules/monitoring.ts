@@ -39,6 +39,14 @@ export interface ExpectedEmployeeMeta {
   consentAccepted: boolean;
 }
 
+export interface LocationTrailPoint {
+  latitude: number;
+  longitude: number;
+  accuracyMeters?: number;
+  insideZone?: boolean;
+  recordedAtUtc: string;
+}
+
 export interface LiveEmployeeSnapshot {
   employeeId: string;
   employeeName: string;
@@ -47,6 +55,7 @@ export interface LiveEmployeeSnapshot {
   workSiteName: string;
   shiftId?: string;
   state: MonitoringEmployeeState;
+  signalStatus?: 'live' | 'stale' | 'no_signal';
   isLate: boolean;
   outsideZone: boolean;
   stale: boolean;
@@ -56,6 +65,7 @@ export interface LiveEmployeeSnapshot {
   latitude?: number;
   longitude?: number;
   accuracyMeters?: number;
+  trail?: LocationTrailPoint[];
   riskFlags: string[];
 }
 
@@ -151,12 +161,14 @@ export function rebuildSnapshotFromEvents(params: {
       workSiteName: e.workSiteName,
       shiftId: e.shiftId,
       state: 'absent',
+      signalStatus: 'no_signal',
       isLate: false,
       outsideZone: false,
       stale: false,
       lastSignalUtc: null,
       checkInUtc: null,
       checkOutUtc: null,
+      trail: [],
       riskFlags: [],
     });
   }
@@ -173,6 +185,18 @@ export function rebuildSnapshotFromEvents(params: {
       snap.latitude = ev.latitude;
       snap.longitude = ev.longitude;
       snap.accuracyMeters = ev.accuracyMeters;
+      const trail = snap.trail ?? [];
+      trail.push({
+        latitude: ev.latitude,
+        longitude: ev.longitude,
+        ...(typeof ev.accuracyMeters === 'number' ? { accuracyMeters: ev.accuracyMeters } : {}),
+        ...(typeof ev.insideZone === 'boolean' ? { insideZone: ev.insideZone } : {}),
+        recordedAtUtc: ev.occurredAtUtc,
+      });
+      if (trail.length > 3) {
+        trail.splice(0, trail.length - 3);
+      }
+      snap.trail = trail;
     }
     if (ev.riskFlags?.length) {
       snap.riskFlags = Array.from(new Set([...snap.riskFlags, ...ev.riskFlags]));
@@ -227,12 +251,15 @@ export function rebuildSnapshotFromEvents(params: {
   };
 
   for (const snap of byEmp.values()) {
-    if ((snap.state === 'checked_in' || snap.state === 'outside_zone') && snap.lastSignalUtc) {
+    if ((snap.state === 'checked_in' || snap.state === 'outside_zone' || snap.state === 'on_break') && snap.lastSignalUtc) {
       const ageMin = (nowMs - Date.parse(snap.lastSignalUtc)) / 60000;
-      if (ageMin > staleMin) {
+      snap.signalStatus = ageMin <= Math.min(5, staleMin) ? 'live' : 'stale';
+      if (ageMin > staleMin && snap.state !== 'on_break') {
         snap.stale = true;
         counts.stale++;
       }
+    } else {
+      snap.signalStatus = 'no_signal';
     }
     if (snap.state === 'checked_in' || snap.state === 'outside_zone' || snap.state === 'on_break') {
       counts.checkedIn++;

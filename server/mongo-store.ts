@@ -26,6 +26,7 @@ import {
   type EmployeeRecord,
   type ExportedCollectionMap,
   type HelloGreeting,
+  type LocationPingRecord,
   type PunchChannel,
   type RefreshTokenRecord,
   type Role,
@@ -128,6 +129,7 @@ export class MongoStore implements DataStore {
   private assetRequests: Collection<StringIdDoc & Record<string, unknown>>;
   private tableColumnPreferences: Collection<StringIdDoc & Record<string, unknown>>;
   private attendanceAppeals: Collection<StringIdDoc & Record<string, unknown>>;
+  private locationPings: Collection<StringIdDoc & Record<string, unknown>>;
   private companyRoles = new Map<string, CompanyRole[]>();
   private companyPermissionMatrices = new Map<string, CompanyPermissionMatrix>();
   private companyShifts = new Map<string, CompanyShift[]>();
@@ -167,6 +169,7 @@ export class MongoStore implements DataStore {
     this.assetRequests = db.collection('asset_requests');
     this.tableColumnPreferences = db.collection('table_column_preferences');
     this.attendanceAppeals = db.collection('attendance_appeals');
+    this.locationPings = db.collection('location_pings');
   }
 
   static async connect(uri: string, dbName: string): Promise<MongoStore> {
@@ -222,6 +225,8 @@ export class MongoStore implements DataStore {
       this.tableColumnPreferences.createIndex({ companyId: 1, userId: 1, tableKey: 1 }, { unique: true }),
       this.attendanceAppeals.createIndex({ companyId: 1, employeeId: 1, workDateLocal: 1 }),
       this.attendanceAppeals.createIndex({ companyId: 1, status: 1, createdAtUtc: -1 }),
+      this.locationPings.createIndex({ companyId: 1, employeeId: 1, recordedAtUtc: -1 }),
+      this.locationPings.createIndex({ companyId: 1, recordedAtUtc: -1 }),
     ]);
   }
 
@@ -830,6 +835,7 @@ export class MongoStore implements DataStore {
       asset_requests,
       table_column_preferences,
       attendance_appeals,
+      location_pings,
     ] = await Promise.all([
       this.companies.countDocuments({}),
       this.users.countDocuments({}),
@@ -858,6 +864,7 @@ export class MongoStore implements DataStore {
       this.assetRequests.countDocuments({}),
       this.tableColumnPreferences.countDocuments({}),
       this.attendanceAppeals.countDocuments({}),
+      this.locationPings.countDocuments({}),
     ]);
     return {
       companies,
@@ -887,6 +894,7 @@ export class MongoStore implements DataStore {
       asset_requests,
       table_column_preferences,
       attendance_appeals,
+      location_pings,
     };
   }
 
@@ -934,6 +942,7 @@ export class MongoStore implements DataStore {
       asset_requests: mapDocs(await this.assetRequests.find(cidFilter).toArray()),
       table_column_preferences: mapDocs(await this.tableColumnPreferences.find(cidFilter).toArray()),
       attendance_appeals: mapDocs(await this.attendanceAppeals.find(cidFilter).toArray()),
+      location_pings: mapDocs(await this.locationPings.find(cidFilter).toArray()),
       ...(Object.keys(compFilter).length ? {} : {}),
     };
   }
@@ -967,6 +976,7 @@ export class MongoStore implements DataStore {
         this.assetRequests.deleteMany({}),
         this.tableColumnPreferences.deleteMany({}),
         this.attendanceAppeals.deleteMany({}),
+        this.locationPings.deleteMany({}),
       ]);
       this.companyRoles.clear();
       this.companyPermissionMatrices.clear();
@@ -1000,6 +1010,7 @@ export class MongoStore implements DataStore {
       this.assetRequests.deleteMany({ companyId: cid }),
       this.tableColumnPreferences.deleteMany({ companyId: cid }),
       this.attendanceAppeals.deleteMany({ companyId: cid }),
+      this.locationPings.deleteMany({ companyId: cid }),
     ]);
     this.companyRoles.delete(cid);
     this.companyPermissionMatrices.delete(cid);
@@ -1220,6 +1231,7 @@ export class MongoStore implements DataStore {
       asset_requests: this.assetRequests,
       table_column_preferences: this.tableColumnPreferences,
       attendance_appeals: this.attendanceAppeals,
+      location_pings: this.locationPings,
     };
     const col = targetMap[collectionName];
     if (!col) return 0;
@@ -1510,6 +1522,41 @@ export class MongoStore implements DataStore {
       { upsert: true },
     );
   }
+
+  async saveLocationPing(ping: LocationPingRecord): Promise<void> {
+    const cid = assertCompanyId(ping.companyId);
+    await this.locationPings.replaceOne(
+      { _id: ping.id, companyId: cid },
+      { ...ping, _id: ping.id, companyId: cid },
+      { upsert: true },
+    );
+  }
+
+  async listLocationPings(
+    companyId: string,
+    opts?: { employeeId?: string; sinceUtc?: string; limit?: number },
+  ): Promise<LocationPingRecord[]> {
+    const cid = assertCompanyId(companyId);
+    const q: Record<string, unknown> = { companyId: cid };
+    if (opts?.employeeId) {
+      q.$or = [{ employeeId: opts.employeeId }, { userId: opts.employeeId }];
+    }
+    if (opts?.sinceUtc) {
+      q.capturedAtUtc = { $gte: opts.sinceUtc };
+    }
+    const cursor = this.locationPings.find(q).sort({ capturedAtUtc: -1 });
+    if (opts?.limit && opts.limit > 0) {
+      cursor.limit(Math.max(1, opts.limit));
+    }
+    const docs = await cursor.toArray();
+    return docs.map((d) => stripMongoId(d) as unknown as LocationPingRecord);
+  }
+
+  async purgeLocationPingsBefore(companyId: string, cutoffIso: string): Promise<number> {
+    const cid = assertCompanyId(companyId);
+    const res = await this.locationPings.deleteMany({ companyId: cid, capturedAtUtc: { $lt: cutoffIso } });
+    return res.deletedCount ?? 0;
+  }
 }
 
 function stripMongoId(d: Record<string, unknown>): Record<string, unknown> {
@@ -1565,6 +1612,8 @@ function companyToDoc(c: Company): StringIdDoc & Record<string, unknown> {
     defaultLanguage: c.defaultLanguage,
     weekendDays: c.weekendDays,
     retentionDays: c.retentionDays,
+    ...(typeof c.locationRetentionDays === 'number' ? { locationRetentionDays: c.locationRetentionDays } : {}),
+    locationTrackingEnabled: c.locationTrackingEnabled !== false,
     enabledModules: c.enabledModules,
     departments: c.departments,
     defaultShift: c.defaultShift,
@@ -1622,6 +1671,8 @@ function toCompany(d: Record<string, unknown>): Company {
     defaultLanguage: d.defaultLanguage === 'ar' ? 'ar' : 'en',
     weekendDays: Array.isArray(d.weekendDays) ? d.weekendDays.map(String) : ['FRI', 'SAT'],
     retentionDays: Number(d.retentionDays) || 365,
+    locationRetentionDays: typeof d.locationRetentionDays === 'number' ? d.locationRetentionDays : 30,
+    locationTrackingEnabled: d.locationTrackingEnabled !== false,
     enabledModules: Array.isArray(d.enabledModules) ? d.enabledModules.map(String) : [],
     departments: Array.isArray(d.departments) && d.departments.length ? d.departments.map(String) : defaults.departments,
     defaultShift:

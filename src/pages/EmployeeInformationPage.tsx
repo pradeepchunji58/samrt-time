@@ -1,417 +1,890 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
-  Maximize2,
-  Minimize2,
-  Printer,
-  Download,
+  ArrowLeft,
+  ArrowRight,
+  ArrowRightLeft,
+  Camera,
   CheckCircle,
-  XCircle,
+  Download,
   FileText,
+  KeyRound,
+  MonitorSmartphone,
+  Pencil,
+  Printer,
+  ShieldAlert,
   User,
+  XCircle,
 } from 'lucide-react';
-import { Button } from '../components/ui/Button';
+import { api, type ApiError } from '../api/client';
 import { EmployeeAvatar } from '../components/EmployeeAvatar';
+import { PhotoPipelineModal } from '../components/PhotoPipelineModal';
 import { SharedDocumentViewer } from '../components/SharedDocumentViewer';
-import type { EmployeeDTO, Principal } from '../types/api';
+import { Button } from '../components/ui/Button';
+import { Card } from '../components/ui/Card';
+import { SelectField, TextAreaField, TextField } from '../components/ui/Input';
+import { StatusText } from '../components/ui/StatusText';
+import { Table, type Column } from '../components/ui/Table';
+import { Tabs } from '../components/ui/Tabs';
+import { translations, type Lang } from '../i18n/translations';
+import type {
+  ContractorDTO,
+  EmployeeDetailDTO,
+  EmployeeDocumentOverviewItemDTO,
+  Principal,
+  SessionDeviceDTO,
+  WorkSite,
+} from '../types/api';
+import { formatUtcTimestamp } from '../utils/format';
+import styles from './Pages.module.css';
 
 interface EmployeeInformationPageProps {
-  employee: EmployeeDTO;
+  employeeId: string;
+  initialSection?: 'overview' | 'transfer';
   user: Principal;
-  lang?: 'en' | 'ar';
-  onClose: () => void;
-  onApprove?: (employeeId: string, comment?: string) => void;
-  onReject?: (employeeId: string, comment?: string) => void;
-  onUpdateEmployee?: (employeeId: string, patch: Partial<EmployeeDTO>) => Promise<void>;
+  lang?: Lang;
+  workSites: WorkSite[];
+  onNavigate: (path: string) => void;
+  onRefresh: () => void;
 }
 
+type SectionTab = 'overview' | 'transfer' | 'documents' | 'security';
+
 export function EmployeeInformationPage({
-  employee,
+  employeeId,
+  initialSection = 'overview',
   user,
   lang = 'en',
-  onClose,
-  onApprove,
-  onReject,
-  onUpdateEmployee,
+  workSites,
+  onNavigate,
+  onRefresh,
 }: EmployeeInformationPageProps) {
-  const [selectedDoc, setSelectedDoc] = useState<{ name: string; url: string; mimeType: string } | null>(null);
-  const [isInfoFullscreen, setIsInfoFullscreen] = useState(false);
-  const [reviewComment, setReviewComment] = useState('');
-  const [editing, setEditing] = useState(false);
-  const [editForm, setEditForm] = useState({
-    fullName: employee.fullName,
-    jobTitle: employee.jobTitle || '',
-    department: employee.department || '',
-    mobile: employee.mobile || '',
-  });
-
+  const t = translations[lang];
   const isAr = lang === 'ar';
-  const isHrOrAdmin = user.role === 'SuperAdmin' || user.role === 'ProjectAdmin' || user.role === 'Manager';
 
-  const empAny = employee as any;
-  const docTiles = [
-    { key: 'iqama', name: 'Iqama / National ID', status: empAny.iqamaNumber || employee.nationalId ? 'Uploaded' : 'Missing', expiry: empAny.iqamaExpiry || 'N/A', size: '1.2 MB', url: employee.processedPhotoUrl },
-    { key: 'passport', name: 'Passport', status: empAny.passportNumber ? 'Uploaded' : 'Missing', expiry: empAny.passportExpiry || 'N/A', size: '2.4 MB', url: employee.processedPhotoUrl },
-    { key: 'contract', name: 'Employment Contract', status: 'Uploaded', expiry: '2027-12-31', size: '850 KB', url: employee.processedPhotoUrl },
-    { key: 'driving', name: 'Driving Licence', status: 'Uploaded', expiry: '2026-06-15', size: '540 KB', url: employee.processedPhotoUrl },
-    { key: 'certificate', name: 'Professional Certificates', status: 'Uploaded', expiry: 'N/A', size: '3.1 MB', url: employee.processedPhotoUrl },
+  const [section, setSection] = useState<SectionTab>(initialSection);
+  const [detail, setDetail] = useState<EmployeeDetailDTO | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  // Inline Profile Edit
+  const [editing, setEditing] = useState(false);
+  const [editBusy, setEditBusy] = useState(false);
+  const [editFullName, setEditFullName] = useState('');
+  const [editFullNameAr, setEditFullNameAr] = useState('');
+  const [editJobTitle, setEditJobTitle] = useState('');
+  const [editDepartment, setEditDepartment] = useState('');
+
+  // In-Page Transfer to Another Project (A6/R7 custody policy)
+  const [activeRoleOptions, setActiveRoleOptions] = useState<
+    Array<{ key: string; nameEn: string; nameAr: string; projectScope?: string }>
+  >([]);
+  const [contractors, setContractors] = useState<ContractorDTO[]>([]);
+  const [transferRole, setTransferRole] = useState('Employee');
+  const [transferEmployeeType, setTransferEmployeeType] = useState<'TDC' | 'Contractor'>('TDC');
+  const [transferContractorId, setTransferContractorId] = useState('');
+  const [transferSiteId, setTransferSiteId] = useState('');
+  const [transferAssignedProjects, setTransferAssignedProjects] = useState<string[]>([]);
+  const [transferBusy, setTransferBusy] = useState(false);
+  const [projectMoveReason, setProjectMoveReason] = useState('');
+  const [custodyMovePrompt, setCustodyMovePrompt] = useState<{
+    code: 'CUSTODY_BLOCKED' | 'CUSTODY_REASON_REQUIRED';
+    message: string;
+    assets: NonNullable<ApiError['outstandingAssets']>;
+  } | null>(null);
+
+  // Documents
+  const [docs, setDocs] = useState<EmployeeDocumentOverviewItemDTO[]>([]);
+  const [selectedDocId, setSelectedDocId] = useState<string | null>(null);
+
+  // Security / Sessions / Photo
+  const [sessions, setSessions] = useState<SessionDeviceDTO[]>([]);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [tempPassword, setTempPassword] = useState<string | null>(null);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [photoModalOpen, setPhotoModalOpen] = useState(false);
+  const [reviewComment, setReviewComment] = useState('');
+  const [photoReviewBusy, setPhotoReviewBusy] = useState(false);
+
+  const canWrite = user.permissions.includes('*') || user.permissions.includes('employees:write');
+  const canResetPwd = user.permissions.includes('*') || user.permissions.includes('auth:reset_password');
+  const isHrOrAdmin = ['SuperAdmin', 'CompanyAdmin', 'HR'].includes(user.role);
+
+  useEffect(() => {
+    setSection(initialSection);
+  }, [initialSection, employeeId]);
+
+  const loadEmployeeWorkspace = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const emp = await api.getEmployeeById(employeeId);
+      setDetail(emp);
+      setEditFullName(emp.fullName || '');
+      setEditFullNameAr(emp.fullNameAr || '');
+      setEditJobTitle(emp.jobTitle || emp.designation || '');
+      setEditDepartment(emp.department || '');
+
+      setTransferRole(emp.role);
+      setTransferEmployeeType(emp.employeeType || 'TDC');
+      setTransferContractorId(emp.contractorId || '');
+      setTransferSiteId(emp.workSiteId || workSites[0]?.id || '');
+      setTransferAssignedProjects(
+        emp.assignedProjectIds && emp.assignedProjectIds.length > 0
+          ? emp.assignedProjectIds
+          : emp.workSiteId
+            ? [emp.workSiteId]
+            : [],
+      );
+
+      const [docsRes, sessRes, rolesRes, contrRes] = await Promise.all([
+        api.employeeDocumentsOverview({ employeeId: emp.id }).catch(() => ({ items: [] })),
+        isHrOrAdmin
+          ? api.employeeSessions(emp.id).catch(() => ({ devices: [] }))
+          : Promise.resolve({ devices: [] }),
+        api.getRolesAndPermissions().catch(() => ({ roles: [] })),
+        api.listContractors().catch(() => ({ items: [] })),
+      ]);
+      setDocs(docsRes.items || []);
+      setSelectedDocId((prev) =>
+        prev && (docsRes.items || []).some((d) => d.id === prev) ? prev : docsRes.items?.[0]?.id ?? null,
+      );
+      setSessions(sessRes.devices || []);
+      setActiveRoleOptions((rolesRes.roles || []).filter((r: { active?: boolean }) => r.active !== false));
+      setContractors(contrRes.items || []);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Unable to load employee profile');
+    } finally {
+      setLoading(false);
+    }
+  }, [employeeId, isHrOrAdmin, workSites]);
+
+  useEffect(() => {
+    void loadEmployeeWorkspace();
+  }, [loadEmployeeWorkspace]);
+
+  const selectedDoc = useMemo(
+    () => docs.find((d) => d.id === selectedDocId) ?? null,
+    [docs, selectedDocId],
+  );
+
+  const transferNeedsMultiProjects =
+    transferRole === 'ProjectAdmin' ||
+    transferRole === 'ProjectManager' ||
+    activeRoleOptions.find((r) => r.key === transferRole)?.projectScope === 'assigned';
+
+  async function handleSaveProfile(e: FormEvent) {
+    e.preventDefault();
+    if (!detail) return;
+    setEditBusy(true);
+    setActionError(null);
+    setNotice(null);
+    try {
+      await api.updateEmployee(detail.id, {
+        fullName: editFullName.trim(),
+        fullNameAr: editFullNameAr.trim() || undefined,
+        jobTitle: editJobTitle.trim(),
+        department: editDepartment.trim(),
+      });
+      setEditing(false);
+      setNotice(isAr ? 'تم حفظ بيانات الموظف.' : 'Employee profile updated.');
+      onRefresh();
+      await loadEmployeeWorkspace();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to update employee');
+    } finally {
+      setEditBusy(false);
+    }
+  }
+
+  async function submitProjectTransfer(withReason?: string) {
+    if (!detail) return;
+    setTransferBusy(true);
+    setActionError(null);
+    setNotice(null);
+    try {
+      await api.updateEmployee(detail.id, {
+        role: transferRole,
+        workSiteId: transferSiteId,
+        assignedProjectIds: transferNeedsMultiProjects ? transferAssignedProjects : [transferSiteId],
+        employeeType: transferEmployeeType,
+        contractorId: transferEmployeeType === 'Contractor' ? transferContractorId || null : null,
+        ...(withReason ? { projectMoveReason: withReason } : {}),
+      });
+      setCustodyMovePrompt(null);
+      setProjectMoveReason('');
+      setNotice(
+        isAr
+          ? `تم تحديث مشروع/دور ${detail.fullName}.`
+          : `Updated project & role assignment for ${detail.fullName}.`,
+      );
+      onRefresh();
+      await loadEmployeeWorkspace();
+    } catch (err) {
+      const apiErr = err as ApiError;
+      if (
+        (apiErr.code === 'CUSTODY_BLOCKED' || apiErr.code === 'CUSTODY_REASON_REQUIRED') &&
+        apiErr.outstandingAssets
+      ) {
+        setCustodyMovePrompt({
+          code: apiErr.code,
+          message: apiErr.message,
+          assets: apiErr.outstandingAssets,
+        });
+      } else {
+        setActionError(apiErr.message || 'Failed to transfer employee project');
+      }
+    } finally {
+      setTransferBusy(false);
+    }
+  }
+
+  async function handleResetPassword() {
+    if (!detail) return;
+    setResetBusy(true);
+    setActionError(null);
+    setTempPassword(null);
+    try {
+      const res = await api.resetEmployeePassword(detail.id);
+      setTempPassword(res.temporaryPassword);
+      setNotice(isAr ? 'تم إنشاء كلمة مرور مؤقتة وإبطال الجلسات النشطة.' : 'One-time temporary password issued and active sessions revoked.');
+      await loadEmployeeWorkspace();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Password reset failed');
+    } finally {
+      setResetBusy(false);
+    }
+  }
+
+  async function handleRevokeSession(sessionId: string) {
+    if (!detail) return;
+    setRevokingId(sessionId);
+    setActionError(null);
+    try {
+      await api.revokeEmployeeSession(detail.id, sessionId);
+      const sessRes = await api.employeeSessions(detail.id);
+      setSessions(sessRes.devices || []);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to revoke session');
+    } finally {
+      setRevokingId(null);
+    }
+  }
+
+  async function handlePhotoDecision(decision: 'approve' | 'reject') {
+    if (!detail) return;
+    setPhotoReviewBusy(true);
+    setActionError(null);
+    try {
+      await api.approveEmployeePhoto(detail.userId, decision, reviewComment.trim() || undefined);
+      setReviewComment('');
+      setNotice(decision === 'approve' ? 'Employee photo approved.' : 'Employee photo rejected.');
+      onRefresh();
+      await loadEmployeeWorkspace();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Photo approval failed');
+    } finally {
+      setPhotoReviewBusy(false);
+    }
+  }
+
+  const sessionColumns: Column<SessionDeviceDTO>[] = [
+    {
+      key: 'device',
+      header: isAr ? 'الجهاز' : 'Device',
+      render: (d) => (
+        <div>
+          <div>{d.deviceLabel}</div>
+          <div className={styles.moduleMeta}>
+            {d.sessionKind === 'mobile' ? `Mobile · ${d.platform || 'device'}` : 'Web'} · {d.ipAddress}
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: 'last',
+      header: isAr ? 'آخر نشاط' : 'Last Active (UTC)',
+      numeric: true,
+      render: (d) => <span className={styles.monoCell}>{formatUtcTimestamp(d.lastSeenAtUtc)}</span>,
+    },
+    {
+      key: 'status',
+      header: t.status,
+      render: (d) => (
+        <StatusText tone={d.revoked ? 'danger' : 'success'} label={d.revoked ? 'Revoked' : 'Active'} />
+      ),
+    },
+    {
+      key: 'act',
+      header: t.actions,
+      render: (d) =>
+        !d.revoked ? (
+          <Button
+            size="sm"
+            variant="danger"
+            disabled={revokingId === d.id}
+            onClick={() => void handleRevokeSession(d.id)}
+          >
+            {t.revokeSession}
+          </Button>
+        ) : (
+          '—'
+        ),
+    },
   ];
 
-  function toggleInfoFullscreen() {
-    setIsInfoFullscreen(!isInfoFullscreen);
+  if (loading && !detail) {
+    return (
+      <Card title={isAr ? 'ملف الموظف' : 'Employee Profile'}>
+        <div style={{ padding: 24, color: 'var(--color-text-muted)' }}>{t.loading}</div>
+      </Card>
+    );
   }
 
-  function handleExplicitDownload() {
-    if (!selectedDoc?.url) return;
-    const a = document.createElement('a');
-    a.href = selectedDoc.url;
-    a.download = selectedDoc.name || 'document.pdf';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-  }
-
-  async function handleSaveEdit() {
-    if (onUpdateEmployee) {
-      await onUpdateEmployee(employee.id, editForm);
-    }
-    setEditing(false);
+  if (loadError || !detail) {
+    return (
+      <Card title={isAr ? 'ملف الموظف' : 'Employee Profile'}>
+        <div className={styles.errorBox}>{loadError || 'Employee not found'}</div>
+        <div style={{ marginTop: 12 }}>
+          <Button variant="secondary" size="sm" onClick={() => onNavigate('/teams/employees')}>
+            {isAr ? 'العودة إلى الموظفين' : 'Back to All Employees'}
+          </Button>
+        </div>
+      </Card>
+    );
   }
 
   return (
-    <div
-      style={{
-        position: isInfoFullscreen ? 'fixed' : 'absolute',
-        inset: isInfoFullscreen ? 0 : undefined,
-        zIndex: isInfoFullscreen ? 9998 : 99,
-        backgroundColor: 'var(--color-canvas)',
-        display: 'flex',
-        flexDirection: 'column',
-        height: isInfoFullscreen ? '100vh' : '90vh',
-        width: isInfoFullscreen ? '100vw' : '90vw',
-        maxWidth: isInfoFullscreen ? 'none' : 1200,
-        maxHeight: isInfoFullscreen ? 'none' : 850,
-        margin: isInfoFullscreen ? 0 : 'auto',
-        top: isInfoFullscreen ? 0 : '5vh',
-        left: isInfoFullscreen ? 0 : '5vw',
-        borderRadius: isInfoFullscreen ? 0 : 'var(--radius-lg)',
-        boxShadow: 'var(--color-shadow-panel)',
-        overflow: 'hidden',
-        border: '1px solid var(--color-border)',
-      }}
-    >
-      {/* Header */}
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          padding: '16px 24px',
-          backgroundColor: 'var(--color-surface)',
-          borderBottom: '1px solid var(--color-border)',
-          gap: 16,
-          flexWrap: 'wrap',
-        }}
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      {/* Breadcrumb & Back bar */}
+      <div className={styles.breadcrumbBar}>
+        <div className={styles.breadcrumbTrail}>
+          <button type="button" className={styles.breadcrumbLink} onClick={() => onNavigate('/teams/employees')}>
+            {isAr ? 'جميع الموظفين' : 'All Employees'}
+          </button>
+          <span aria-hidden="true">/</span>
+          <span className={styles.monoCell}>{detail.employeeCode || detail.id}</span>
+          <span aria-hidden="true">·</span>
+          <span style={{ fontWeight: 600, color: 'var(--color-text)' }}>{detail.fullName}</span>
+          {section === 'transfer' && (
+            <>
+              <span aria-hidden="true">/</span>
+              <span style={{ fontWeight: 600, color: 'var(--color-primary)' }}>
+                {isAr ? 'نقل المشروع' : 'Transfer Project'}
+              </span>
+            </>
+          )}
+        </div>
+
+        <div className={styles.actionRow}>
+          <Button variant="secondary" size="sm" onClick={() => window.print()}>
+            <Printer size={14} style={{ marginInlineEnd: 6 }} />
+            {isAr ? 'طباعة' : 'Print'}
+          </Button>
+          <Button variant="secondary" size="sm" onClick={() => onNavigate('/teams/employees')}>
+            {isAr ? <ArrowRight size={14} style={{ marginInlineEnd: 6 }} /> : <ArrowLeft size={14} style={{ marginInlineEnd: 6 }} />}
+            {isAr ? 'العودة' : 'Back'}
+          </Button>
+        </div>
+      </div>
+
+      {/* Header Profile Summary Card */}
+      <Card
+        action={
+          <Tabs
+            value={section}
+            onChange={(val) => {
+              setSection(val);
+              if (val === 'transfer' && !window.location.pathname.endsWith('/transfer')) {
+                window.history.replaceState(null, '', `/teams/employees/${encodeURIComponent(detail.id)}/transfer`);
+              } else if (val !== 'transfer' && window.location.pathname.endsWith('/transfer')) {
+                window.history.replaceState(null, '', `/teams/employees/${encodeURIComponent(detail.id)}`);
+              }
+            }}
+            options={[
+              { value: 'overview', label: isAr ? 'النظرة العامة' : 'Overview' },
+              ...(canWrite
+                ? [{ value: 'transfer' as const, label: isAr ? 'نقل لمشروع آخر' : 'Project Transfer' }]
+                : []),
+              { value: 'documents', label: `${isAr ? 'المستندات' : 'Documents'} (${docs.length})` },
+              { value: 'security', label: `${isAr ? 'الأمان والأجهزة' : 'Security & Devices'} (${sessions.length})` },
+            ]}
+          />
+        }
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', marginBottom: 14, paddingBottom: 14, borderBottom: '1px solid var(--color-border)' }}>
           <EmployeeAvatar
-            name={employee.fullName}
-            photoUrl={employee.processedPhotoUrl}
-            photoStatus={employee.photoStatus}
+            name={detail.fullName}
+            photoUrl={detail.processedPhotoUrl}
+            photoStatus={detail.photoStatus}
             size="lg"
           />
           <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <h2 style={{ fontSize: 18, fontWeight: 700, color: 'var(--color-text)', margin: 0 }}>
-                {employee.fullName}
-              </h2>
-              <span
-                style={{
-                  fontSize: 11,
-                  fontWeight: 600,
-                  padding: '2px 8px',
-                  borderRadius: 9999,
-                  backgroundColor: employee.active ? 'var(--color-success-soft)' : 'var(--color-surface-subtle)',
-                  color: employee.active ? 'var(--color-success)' : 'var(--color-text-muted)',
-                }}
-              >
-                {employee.active ? (isAr ? 'نشط' : 'Active') : (isAr ? 'غير نشط' : 'Inactive')}
-              </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <span style={{ fontSize: 18, fontWeight: 700 }}>{detail.fullName}</span>
+              <StatusText
+                tone={detail.active ? 'success' : 'neutral'}
+                label={detail.active ? (isAr ? 'نشط' : 'Active') : isAr ? 'غير نشط' : 'Inactive'}
+              />
+              {detail.outstandingCustodiesCount > 0 && (
+                <StatusText
+                  tone="warning"
+                  label={`${detail.outstandingCustodiesCount} active asset custody`}
+                />
+              )}
             </div>
-            <div style={{ fontSize: 12, color: 'var(--color-text-muted)', display: 'flex', gap: 12, marginTop: 4 }}>
-              <span>ID: {employee.employeeCode}</span>
-              <span>Project: {employee.assignedProjectIds?.[0] || 'General'}</span>
-              <span>Role: {employee.role}</span>
+            <div className={styles.moduleMeta} style={{ marginTop: 4 }}>
+              {detail.employeeCode || detail.userId} · {detail.workSiteName || detail.workSiteId} · {detail.department} · {detail.role}
             </div>
           </div>
         </div>
+        {actionError && <div className={styles.errorBox} style={{ marginBottom: 12 }}>{actionError}</div>}
+        {notice && <div className={styles.successBox} style={{ marginBottom: 12 }}>{notice}</div>}
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <Button variant="secondary" size="sm" onClick={() => window.print()} style={{ display: 'flex', gap: 4 }}>
-            <Printer size={14} />
-            <span>{isAr ? 'طباعة' : 'Print'}</span>
-          </Button>
+        {section === 'overview' && (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 16 }}>
+            <div style={{ padding: 16, border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)', backgroundColor: 'var(--color-surface-subtle)', display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span style={{ fontWeight: 700, fontSize: 14, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <User size={16} />
+                  <span>{isAr ? 'البيانات الشخصية والوظيفة' : 'Personal & Job Details'}</span>
+                </span>
+                {canWrite && !editing && (
+                  <Button size="sm" variant="secondary" onClick={() => setEditing(true)}>
+                    <Pencil size={13} style={{ marginInlineEnd: 4 }} />
+                    {isAr ? 'تعديل' : 'Edit'}
+                  </Button>
+                )}
+              </div>
 
-          <Button variant="secondary" size="sm" onClick={toggleInfoFullscreen} style={{ display: 'flex', gap: 4 }}>
-            {isInfoFullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
-            <span>{isInfoFullscreen ? (isAr ? 'تصغير' : 'Exit Fullscreen') : (isAr ? 'ملء الشاشة' : 'Fullscreen')}</span>
-          </Button>
-
-          <Button variant="secondary" size="sm" onClick={onClose}>
-            {isAr ? 'إغلاق' : 'Close'}
-          </Button>
-        </div>
-      </div>
-
-      {/* Main split view: Left details + Right preview */}
-      <div style={{ display: 'flex', flex: 1, overflow: 'hidden', flexWrap: 'wrap' }}>
-        {/* Left Side: Details & Document Tiles */}
-        <div
-          style={{
-            flex: '1 1 420px',
-            overflowY: 'auto',
-            padding: 24,
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 20,
-            borderRight: '1px solid var(--color-border)',
-            backgroundColor: 'var(--color-canvas)',
-          }}
-        >
-          {/* Details Card */}
-          <div style={{ padding: 20, backgroundColor: 'var(--color-surface)', border: '1px solid var(--color-border)', borderRadius: 'var(--radius-lg)', display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span style={{ fontWeight: 600, fontSize: 14, color: 'var(--color-text)', display: 'flex', gap: 6, alignItems: 'center' }}>
-                <User size={16} />
-                <span>{isAr ? 'البيانات الشخصية والوظيفة' : 'Personal & Job Details'}</span>
-              </span>
-              {isHrOrAdmin && !editing && (
-                <Button variant="secondary" size="sm" onClick={() => setEditing(true)}>
-                  {isAr ? 'تعديل' : 'Edit'}
-                </Button>
+              {editing ? (
+                <form onSubmit={handleSaveProfile} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <TextField
+                    id="emp-detail-name"
+                    label={t.fullName}
+                    value={editFullName}
+                    onChange={(e) => setEditFullName(e.target.value)}
+                    required
+                  />
+                  <TextField
+                    id="emp-detail-name-ar"
+                    label={isAr ? 'الاسم بالعربية' : 'Arabic Name'}
+                    value={editFullNameAr}
+                    onChange={(e) => setEditFullNameAr(e.target.value)}
+                  />
+                  <TextField
+                    id="emp-detail-job"
+                    label={isAr ? 'المسمى الوظيفي' : 'Job Title / Designation'}
+                    value={editJobTitle}
+                    onChange={(e) => setEditJobTitle(e.target.value)}
+                  />
+                  <TextField
+                    id="emp-detail-dept"
+                    label={t.department}
+                    value={editDepartment}
+                    onChange={(e) => setEditDepartment(e.target.value)}
+                    required
+                  />
+                  <div className={styles.actionRow}>
+                    <Button type="submit" size="sm" disabled={editBusy}>
+                      {editBusy ? t.loading : t.save}
+                    </Button>
+                    <Button type="button" size="sm" variant="secondary" onClick={() => setEditing(false)}>
+                      {t.cancel}
+                    </Button>
+                  </div>
+                </form>
+              ) : (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 12, fontSize: 13 }}>
+                  <div>
+                    <div className={styles.moduleMeta}>{t.email}</div>
+                    <div style={{ fontWeight: 500 }}>{detail.email}</div>
+                  </div>
+                  <div>
+                    <div className={styles.moduleMeta}>{t.mobile}</div>
+                    <div className={styles.monoCell}>
+                      {detail.canUnmaskPhone && detail.mobile ? detail.mobile : detail.mobileMasked}
+                    </div>
+                  </div>
+                  <div>
+                    <div className={styles.moduleMeta}>Iqama / National ID</div>
+                    <div className={styles.monoCell}>
+                      {detail.canViewSensitive && detail.nationalId ? detail.nationalId : detail.nationalIdMasked}
+                    </div>
+                  </div>
+                  <div>
+                    <div className={styles.moduleMeta}>{isAr ? 'نوع الموظف' : 'Personnel Type'}</div>
+                    <div style={{ fontWeight: 500 }}>{detail.employeeType || 'TDC'}</div>
+                  </div>
+                  <div>
+                    <div className={styles.moduleMeta}>{isAr ? 'المسمى الوظيفي' : 'Designation'}</div>
+                    <div style={{ fontWeight: 500 }}>{detail.designation || detail.jobTitle || '—'}</div>
+                  </div>
+                  <div>
+                    <div className={styles.moduleMeta}>{isAr ? 'الموافقة' : 'PDPL Consent'}</div>
+                    <div className={styles.monoCell}>
+                      {detail.consentVersion} · {detail.consentRecordedAtUtc.slice(0, 10)}
+                    </div>
+                  </div>
+                </div>
               )}
             </div>
 
-            {editing ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <div>
-                  <label style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>Full Name</label>
-                  <input
-                    type="text"
-                    value={editForm.fullName}
-                    onChange={(e) => setEditForm({ ...editForm, fullName: e.target.value })}
-                    style={{ width: '100%', padding: 6, borderRadius: 4, border: '1px solid var(--color-border)' }}
-                  />
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ padding: 16, border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)', backgroundColor: 'var(--color-surface-subtle)', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span style={{ fontWeight: 700, fontSize: 14 }}>{isAr ? 'صورة الهوية والمراجعة' : 'Portrait & HR Review'}</span>
+                  {(isHrOrAdmin || detail.userId === user.userId) && (
+                    <Button size="sm" variant="secondary" onClick={() => setPhotoModalOpen(true)}>
+                      <Camera size={14} style={{ marginInlineEnd: 6 }} />
+                      {isAr ? 'إدارة الصورة' : 'Update Photo'}
+                    </Button>
+                  )}
                 </div>
-                <div>
-                  <label style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>Job Title</label>
-                  <input
-                    type="text"
-                    value={editForm.jobTitle}
-                    onChange={(e) => setEditForm({ ...editForm, jobTitle: e.target.value })}
-                    style={{ width: '100%', padding: 6, borderRadius: 4, border: '1px solid var(--color-border)' }}
-                  />
+                <div className={styles.moduleMeta}>
+                  Status: <span className={styles.monoCell}>{detail.photoStatus || 'none'}</span>
                 </div>
-                <div>
-                  <label style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>Department</label>
-                  <input
-                    type="text"
-                    value={editForm.department}
-                    onChange={(e) => setEditForm({ ...editForm, department: e.target.value })}
-                    style={{ width: '100%', padding: 6, borderRadius: 4, border: '1px solid var(--color-border)' }}
-                  />
-                </div>
-                <div>
-                  <label style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>Mobile</label>
-                  <input
-                    type="text"
-                    value={editForm.mobile}
-                    onChange={(e) => setEditForm({ ...editForm, mobile: e.target.value })}
-                    style={{ width: '100%', padding: 6, borderRadius: 4, border: '1px solid var(--color-border)' }}
-                  />
-                </div>
-                <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
-                  <Button variant="primary" size="sm" onClick={handleSaveEdit}>Save</Button>
-                  <Button variant="secondary" size="sm" onClick={() => setEditing(false)}>Cancel</Button>
-                </div>
+                {isHrOrAdmin && (detail.photoStatus === 'pending_hr' || detail.photoStatus === 'needs_review') && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <input
+                      type="text"
+                      className={styles.searchInput}
+                      placeholder={isAr ? 'ملاحظات المراجعة...' : 'Review comment (optional)...'}
+                      value={reviewComment}
+                      onChange={(e) => setReviewComment(e.target.value)}
+                    />
+                    <div className={styles.actionRow}>
+                      <Button size="sm" disabled={photoReviewBusy} onClick={() => void handlePhotoDecision('approve')}>
+                        <CheckCircle size={14} style={{ marginInlineEnd: 4 }} />
+                        {t.approve}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        disabled={photoReviewBusy}
+                        onClick={() => void handlePhotoDecision('reject')}
+                      >
+                        <XCircle size={14} style={{ marginInlineEnd: 4 }} />
+                        {t.reject}
+                      </Button>
+                    </div>
+                  </div>
+                )}
               </div>
-            ) : (
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, fontSize: 13 }}>
-                <div>
-                  <span style={{ color: 'var(--color-text-muted)', display: 'block', fontSize: 11 }}>Email</span>
-                  <span style={{ fontWeight: 500 }}>{employee.email || 'N/A'}</span>
+
+              <div style={{ padding: 16, border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)', backgroundColor: 'var(--color-surface-subtle)', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span style={{ fontWeight: 700, fontSize: 14 }}>{isAr ? 'العهد والأصول النشطة' : 'Active Asset Custody'}</span>
+                  {canWrite && (
+                    <Button size="sm" variant="secondary" onClick={() => setSection('transfer')}>
+                      <ArrowRightLeft size={14} style={{ marginInlineEnd: 6 }} />
+                      {isAr ? 'نقل المشروع' : 'Transfer Project'}
+                    </Button>
+                  )}
                 </div>
-                <div>
-                  <span style={{ color: 'var(--color-text-muted)', display: 'block', fontSize: 11 }}>Mobile</span>
-                  <span style={{ fontWeight: 500 }}>{employee.mobile || 'N/A'}</span>
-                </div>
-                <div>
-                  <span style={{ color: 'var(--color-text-muted)', display: 'block', fontSize: 11 }}>Job Title</span>
-                  <span style={{ fontWeight: 500 }}>{employee.jobTitle || 'N/A'}</span>
-                </div>
-                <div>
-                  <span style={{ color: 'var(--color-text-muted)', display: 'block', fontSize: 11 }}>Department</span>
-                  <span style={{ fontWeight: 500 }}>{employee.department || 'N/A'}</span>
-                </div>
-                <div>
-                  <span style={{ color: 'var(--color-text-muted)', display: 'block', fontSize: 11 }}>Nationality</span>
-                  <span style={{ fontWeight: 500 }}>{empAny.nationality || 'N/A'}</span>
-                </div>
-                <div>
-                  <span style={{ color: 'var(--color-text-muted)', display: 'block', fontSize: 11 }}>Iqama / ID</span>
-                  <span style={{ fontWeight: 500 }}>{employee.nationalId || empAny.iqamaNumber || 'N/A'}</span>
+                {detail.outstandingAssets.length === 0 ? (
+                  <div className={styles.moduleMeta}>{isAr ? 'لا توجد أصول في عهدة الموظف حالياً.' : 'No active custody assets assigned to this employee.'}</div>
+                ) : (
+                  <ul style={{ margin: '4px 0 0 18px', fontSize: 13 }}>
+                    {detail.outstandingAssets.map((a) => (
+                      <li key={a.id}>
+                        <span className={styles.monoCell}>{a.assetTag}</span> — {a.description} ({a.custodyNumber}, {a.role})
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {section === 'transfer' && (
+          <form
+            className={styles.modalForm}
+            style={{ maxWidth: 680 }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              void submitProjectTransfer();
+            }}
+          >
+            <div style={{ fontWeight: 700, fontSize: 15, display: 'flex', alignItems: 'center', gap: 8 }}>
+              <ArrowRightLeft size={16} />
+              <span>{isAr ? 'نقل الموظف لمشروع آخر وتعيين الدور' : 'Transfer to Another Project & Role Assignment'}</span>
+            </div>
+
+            {detail.outstandingAssets.length > 0 && (
+              <div className={styles.warningBannerBox}>
+                <strong>{isAr ? 'تنبيه العهد النشطة:' : 'Active Asset Custody Notice:'}</strong>{' '}
+                {isAr
+                  ? `يحمل الموظف حالياً ${detail.outstandingAssets.length} عهدة نشطة. تخضع عملية النقل لسياسة العهد في النظام.`
+                  : `This employee currently holds ${detail.outstandingAssets.length} active custody asset(s). Project moves enforce your custody policy.`}
+              </div>
+            )}
+
+            <SelectField id="tr-role" label={t.role} value={transferRole} onChange={(e) => setTransferRole(e.target.value)}>
+              {activeRoleOptions.length > 0 ? (
+                activeRoleOptions.map((r) => (
+                  <option key={r.key} value={r.key}>
+                    {lang === 'ar' ? r.nameAr : r.nameEn}
+                  </option>
+                ))
+              ) : (
+                <>
+                  <option value="Employee">Employee</option>
+                  <option value="ProjectAdmin">ProjectAdmin</option>
+                  <option value="ProjectManager">ProjectManager</option>
+                  <option value="Manager">Manager</option>
+                  <option value="HR">HR</option>
+                  <option value="CompanyAdmin">CompanyAdmin</option>
+                </>
+              )}
+            </SelectField>
+
+            <div className={styles.twoCol}>
+              <SelectField
+                id="tr-type"
+                label={isAr ? 'نوع الموظف' : 'Personnel Type'}
+                value={transferEmployeeType}
+                onChange={(e) => setTransferEmployeeType(e.target.value as 'TDC' | 'Contractor')}
+              >
+                <option value="TDC">TDC Employee</option>
+                <option value="Contractor">Contractor Staff</option>
+              </SelectField>
+              {transferEmployeeType === 'Contractor' && (
+                <SelectField
+                  id="tr-contractor"
+                  label="Contractor Company"
+                  value={transferContractorId}
+                  onChange={(e) => setTransferContractorId(e.target.value)}
+                >
+                  <option value="">Select Contractor...</option>
+                  {contractors.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.companyName}
+                    </option>
+                  ))}
+                </SelectField>
+              )}
+            </div>
+
+            <SelectField
+              id="tr-site"
+              label={isAr ? 'المشروع / الموقع الأساسي' : 'Target Primary Project / Site'}
+              value={transferSiteId}
+              onChange={(e) => setTransferSiteId(e.target.value)}
+            >
+              {workSites.map((ws) => (
+                <option key={ws.id} value={ws.id}>
+                  {ws.name}
+                </option>
+              ))}
+            </SelectField>
+
+            {transferNeedsMultiProjects && (
+              <div>
+                <div className={styles.sectionHeading}>Assigned Projects (Server-Enforced Scope)</div>
+                <div className={styles.dayGrid}>
+                  {workSites.map((ws) => (
+                    <label key={ws.id} className={styles.dayChip}>
+                      <input
+                        type="checkbox"
+                        checked={transferAssignedProjects.includes(ws.id)}
+                        onChange={(e) =>
+                          setTransferAssignedProjects((prev) =>
+                            e.target.checked ? [...prev, ws.id] : prev.filter((id) => id !== ws.id),
+                          )
+                        }
+                      />
+                      <span>{ws.name}</span>
+                    </label>
+                  ))}
                 </div>
               </div>
             )}
-          </div>
 
-          {/* Document Tiles Section */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <h3 style={{ fontSize: 14, fontWeight: 700, color: 'var(--color-text)', margin: 0 }}>
-              {isAr ? 'مستندات الموظف' : 'Employee Documents'}
-            </h3>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))', gap: 10 }}>
-              {docTiles.map((doc) => {
-                const isSelected = selectedDoc?.name === doc.name;
-                return (
-                  <div
-                    key={doc.key}
-                    onClick={() => setSelectedDoc({ name: doc.name, url: doc.url || employee.processedPhotoUrl || '', mimeType: 'application/pdf' })}
-                    style={{
-                      padding: 12,
-                      borderRadius: 'var(--radius-md)',
-                      border: isSelected ? '2px solid var(--color-primary)' : '1px solid var(--color-border)',
-                      backgroundColor: isSelected ? 'var(--color-primary-soft)' : 'var(--color-surface)',
-                      cursor: 'pointer',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 6,
-                      transition: 'border-color 0.15s ease',
-                    }}
-                  >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <FileText size={16} style={{ color: 'var(--color-primary)' }} />
-                      <span
-                        style={{
-                          fontSize: 10,
-                          fontWeight: 600,
-                          padding: '1px 6px',
-                          borderRadius: 4,
-                          backgroundColor: doc.status === 'Uploaded' ? 'var(--color-success-soft)' : 'var(--color-warning-soft)',
-                          color: doc.status === 'Uploaded' ? 'var(--color-success)' : 'var(--color-warning)',
-                        }}
-                      >
-                        {doc.status}
-                      </span>
-                    </div>
-                    <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--color-text)' }}>{doc.name}</span>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--color-text-muted)' }}>
-                      <span>Exp: {doc.expiry}</span>
-                      <span>{doc.size}</span>
-                    </div>
+            {custodyMovePrompt && (
+              <div className={styles.errorBox}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, marginBottom: 4 }}>
+                  <ShieldAlert size={16} />
+                  <span>{custodyMovePrompt.message}</span>
+                </div>
+                <ul style={{ margin: '4px 0 10px 18px', fontSize: 12 }}>
+                  {custodyMovePrompt.assets.map((oa) => (
+                    <li key={oa.id}>
+                      <strong>{oa.assetTag}</strong> — {oa.description} ({oa.custodyNumber})
+                    </li>
+                  ))}
+                </ul>
+                {custodyMovePrompt.code === 'CUSTODY_REASON_REQUIRED' ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <TextAreaField
+                      id="tr-move-reason"
+                      label={isAr ? 'سبب نقل المشروع (مطلوب)' : 'Project Move Reason (required by company policy)'}
+                      value={projectMoveReason}
+                      onChange={(e) => setProjectMoveReason(e.target.value)}
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={transferBusy || !projectMoveReason.trim()}
+                      onClick={() => void submitProjectTransfer(projectMoveReason.trim())}
+                    >
+                      {isAr ? 'تأكيد النقل مع السبب' : 'Confirm Project Move with Reason'}
+                    </Button>
                   </div>
-                );
-              })}
+                ) : (
+                  <div style={{ fontSize: 12 }}>
+                    {isAr
+                      ? 'يجب إرجاع العهدة النشطة من شاشة التسليم والأصول قبل نقل هذا الموظف لمشروع آخر.'
+                      : 'Return active asset custody from Deploy & Handover before transferring this employee to another project.'}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className={styles.actionRow}>
+              <Button type="submit" disabled={transferBusy}>
+                {transferBusy ? (isAr ? 'جارٍ الحفظ...' : 'Transferring...') : isAr ? 'حفظ النقل والتعيين' : 'Confirm Transfer'}
+              </Button>
+              <Button type="button" variant="secondary" onClick={() => onNavigate('/teams/employees')}>
+                {t.cancel}
+              </Button>
+            </div>
+          </form>
+        )}
+
+        {section === 'documents' && (
+          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(260px, 1fr) minmax(320px, 1.3fr)', gap: 16 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {docs.length === 0 ? (
+                <div className={styles.moduleMeta}>{isAr ? 'لا توجد مستندات مرفوعة لهذا الموظف.' : 'No uploaded documents found for this employee.'}</div>
+              ) : (
+                docs.map((doc) => {
+                  const active = doc.id === selectedDoc?.id;
+                  return (
+                    <button
+                      key={doc.id}
+                      type="button"
+                      onClick={() => setSelectedDocId(doc.id)}
+                      style={{
+                        textAlign: 'start',
+                        padding: 12,
+                        borderRadius: 'var(--radius-md)',
+                        border: active ? '2px solid var(--color-primary)' : '1px solid var(--color-border)',
+                        backgroundColor: active ? 'var(--color-primary-soft)' : 'var(--color-surface)',
+                        cursor: 'pointer',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                        <FileText size={16} style={{ color: 'var(--color-primary)', flexShrink: 0 }} />
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontWeight: 600, fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {doc.originalName}
+                          </div>
+                          <div className={styles.moduleMeta}>
+                            {doc.docType} · {Math.max(1, Math.round(doc.sizeBytes / 1024))} KB
+                          </div>
+                        </div>
+                      </div>
+                      <StatusText
+                        tone={doc.reviewStatus === 'approved' ? 'success' : doc.reviewStatus === 'rejected' ? 'danger' : 'warning'}
+                        label={doc.reviewStatus}
+                      />
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            <div style={{ border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)', minHeight: 420, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+              {selectedDoc ? (
+                <>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '10px 14px', borderBottom: '1px solid var(--color-border)', backgroundColor: 'var(--color-surface-subtle)' }}>
+                    <span style={{ fontWeight: 600, fontSize: 13 }}>{selectedDoc.originalName}</span>
+                    <a
+                      href={selectedDoc.url}
+                      download={selectedDoc.originalName}
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: 'var(--color-primary)', fontWeight: 600, textDecoration: 'none' }}
+                    >
+                      <Download size={14} />
+                      <span>{isAr ? 'تنزيل' : 'Download'}</span>
+                    </a>
+                  </div>
+                  <div style={{ flex: 1, minHeight: 380 }}>
+                    <SharedDocumentViewer
+                      url={selectedDoc.url}
+                      fileName={selectedDoc.originalName}
+                      mimeType={selectedDoc.mimeType}
+                      isOpen={true}
+                      onClose={() => setSelectedDocId(null)}
+                      lang={lang}
+                    />
+                  </div>
+                </>
+              ) : (
+                <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--color-text-muted)', padding: 24, fontSize: 13 }}>
+                  {isAr ? 'اختر مستنداً للمعاينة داخل الصفحة.' : 'Select a document to preview inline without auto-downloading.'}
+                </div>
+              )}
             </div>
           </div>
+        )}
 
-          {/* Review actions if pending */}
-          {isHrOrAdmin && (employee.photoStatus === 'pending_hr' || employee.photoStatus === 'needs_review') && (
-            <div style={{ padding: 16, backgroundColor: 'var(--color-surface)', border: '1px solid var(--color-border)', borderRadius: 'var(--radius-lg)', display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <span style={{ fontSize: 13, fontWeight: 600 }}>{isAr ? 'مراجعة صورة الموظف' : 'Photo Review Action'}</span>
-              <input
-                type="text"
-                placeholder={isAr ? 'سبب الرفض أو الملاحظات...' : 'Review comment (optional)...'}
-                value={reviewComment}
-                onChange={(e) => setReviewComment(e.target.value)}
-                style={{ width: '100%', padding: 8, borderRadius: 4, border: '1px solid var(--color-border)', fontSize: 13 }}
-              />
-              <div style={{ display: 'flex', gap: 8 }}>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  onClick={() => onApprove && onApprove(employee.id, reviewComment)}
-                  style={{ display: 'flex', gap: 4, backgroundColor: 'var(--color-success)', color: '#fff' }}
-                >
-                  <CheckCircle size={14} />
-                  <span>{isAr ? 'موافقة' : 'Approve'}</span>
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => onReject && onReject(employee.id, reviewComment)}
-                  style={{ display: 'flex', gap: 4, color: 'var(--color-danger)' }}
-                >
-                  <XCircle size={14} />
-                  <span>{isAr ? 'رفض' : 'Reject'}</span>
-                </Button>
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* Right Side: Preview Pane */}
-        <div
-          style={{
-            flex: '1 1 420px',
-            display: 'flex',
-            flexDirection: 'column',
-            backgroundColor: 'var(--color-canvas)',
-            position: 'relative',
-          }}
-        >
-          {selectedDoc ? (
-            <div style={{ display: 'flex', flexDirection: 'column', height: '100%', position: 'relative' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '10px 16px', background: 'var(--color-surface)', borderBottom: '1px solid var(--color-border)' }}>
-                <span style={{ fontSize: 13, fontWeight: 600 }}>Preview: {selectedDoc.name}</span>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <Button variant="secondary" size="sm" onClick={handleExplicitDownload} style={{ display: 'flex', gap: 4 }}>
-                    <Download size={13} />
-                    <span>Download</span>
-                  </Button>
-                  <Button variant="secondary" size="sm" onClick={() => setSelectedDoc(null)}>
-                    Clear
+        {section === 'security' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            {canResetPwd && (
+              <div style={{ padding: 14, border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)', backgroundColor: 'var(--color-surface-subtle)', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <KeyRound size={16} />
+                    <span style={{ fontWeight: 700, fontSize: 14 }}>{t.resetPasswordHr}</span>
+                  </div>
+                  <Button size="sm" variant="secondary" disabled={resetBusy} onClick={() => void handleResetPassword()}>
+                    {resetBusy ? t.loading : t.resetPasswordHr}
                   </Button>
                 </div>
+                {tempPassword && (
+                  <div className={styles.dbStatusRow}>
+                    <span className={styles.moduleMeta}>Temporary Password</span>
+                    <span className={styles.dbBadge}>{tempPassword}</span>
+                  </div>
+                )}
               </div>
-              <div style={{ flex: 1, position: 'relative', minHeight: 450 }}>
-                <SharedDocumentViewer
-                  url={selectedDoc.url}
-                  fileName={selectedDoc.name}
-                  mimeType={selectedDoc.mimeType}
-                  isOpen={true}
-                  onClose={() => setSelectedDoc(null)}
-                  onDownload={handleExplicitDownload}
-                  lang={lang}
-                />
+            )}
+
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8, fontWeight: 700, fontSize: 14 }}>
+                <MonitorSmartphone size={16} />
+                <span>{t.employeeDevicesTitle}</span>
               </div>
+              <Table
+                columns={sessionColumns}
+                rows={sessions}
+                rowKey={(d) => d.id}
+                emptyText="No device sessions recorded for this employee."
+              />
             </div>
-          ) : (
-            <div
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                alignItems: 'center',
-                justifyContent: 'center',
-                height: '100%',
-                padding: 32,
-                color: 'var(--color-text-muted)',
-                textAlign: 'center',
-                gap: 12,
-              }}
-            >
-              <FileText size={48} strokeWidth={1.5} style={{ opacity: 0.4 }} />
-              <h4 style={{ fontSize: 15, fontWeight: 600, color: 'var(--color-text)', margin: 0 }}>
-                {isAr ? 'ملخص الموظف ومعاينة المستندات' : 'Employee Summary & Document Preview'}
-              </h4>
-              <p style={{ fontSize: 13, maxWidth: 320, margin: 0 }}>
-                {isAr
-                  ? 'انقر على أي بطاقة مستند على اليسار لعرضه مباشرة هنا دون تحميل تلقائي.'
-                  : 'Click any document tile on the left to preview it here instantly without automatic downloading.'}
-              </p>
-            </div>
-          )}
-        </div>
-      </div>
+          </div>
+        )}
+      </Card>
+
+      <PhotoPipelineModal
+        open={photoModalOpen}
+        targetUserId={detail.userId}
+        targetName={detail.fullName}
+        currentPhotoUrl={detail.processedPhotoUrl}
+        canHrManage={isHrOrAdmin}
+        onClose={() => setPhotoModalOpen(false)}
+        onCompleted={() => {
+          onRefresh();
+          void loadEmployeeWorkspace();
+        }}
+      />
     </div>
   );
 }

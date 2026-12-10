@@ -1,6 +1,10 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import express from 'express';
 import type { AppContext } from '../app-context.ts';
-import { hashPassword, sha256Hex, verifyPassword } from '../crypto.ts';
+import { hashPassword, sha256Hex, uuidv7, verifyPassword } from '../crypto.ts';
+import { buildZipBuffer, sha256HexBuffer } from '../modules/zip-builder.ts';
+import { normalizePublicAppUrlInput, type MobilePackageInfo } from '../server-config.ts';
 import {
   evaluateGeofenceCheck,
   type GeofenceZone,
@@ -77,7 +81,174 @@ export interface MobileRouterDeps {
 }
 
 const MINIMUM_MOBILE_APP_VERSION = '1.0.0';
+const MINIMUM_ANDROID_VERSION = '6.0 (API 23)';
 const SUPPORTED_LANGUAGES: Array<'en' | 'ar'> = ['en', 'ar'];
+
+function deriveRequestOrigin(req: express.Request): string {
+  const protoRaw = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+  const proto = protoRaw === 'https' ? 'https' : 'http';
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  return host ? `${proto}://${host}` : '';
+}
+
+function readPubspecVersion(): { version: string; buildNumber: number } {
+  try {
+    const pubspecPath = path.resolve(process.cwd(), 'mobile/pubspec.yaml');
+    if (fs.existsSync(pubspecPath)) {
+      const content = fs.readFileSync(pubspecPath, 'utf8');
+      const m = content.match(/^version:\s*([0-9]+\.[0-9]+\.[0-9]+)(?:\+([0-9]+))?/m);
+      if (m) {
+        return {
+          version: m[1],
+          buildNumber: Number(m[2] || 1) || 1,
+        };
+      }
+    }
+  } catch {
+    // fallback to defaults
+  }
+  return { version: '1.0.0', buildNumber: 1 };
+}
+
+export function buildAndWriteMobileZip(
+  ctx: AppContext,
+  opts?: { publicAppUrl?: string; requestOrigin?: string },
+): MobilePackageInfo {
+  const { version, buildNumber } = readPubspecVersion();
+  const resolvedUrl =
+    (opts?.publicAppUrl ? normalizePublicAppUrlInput(opts.publicAppUrl) : '') ||
+    ctx.serverConfig?.getPublicAppUrl(opts?.requestOrigin) ||
+    normalizePublicAppUrlInput(opts?.requestOrigin || '') ||
+    'http://localhost:3000';
+
+  const nowIso = new Date().toISOString();
+  const dateStr = nowIso.slice(0, 10);
+  const apkFileName = `smart-attendance-v${version}.apk`;
+  const zipFileName = `smart-attendance-android-v${version}.zip`;
+
+  // Persist mobile/app.env alongside mobile/app.env.example for local Flutter CLI builds
+  const mobileDir = path.resolve(process.cwd(), 'mobile');
+  if (fs.existsSync(mobileDir)) {
+    fs.writeFileSync(
+      path.join(mobileDir, 'app.env'),
+      `# Auto-generated from Web UI / Server settings\nPUBLIC_APP_URL=${resolvedUrl}\nAPI_BASE_URL=${resolvedUrl}\nAPP_VERSION=${version}\nAPP_BUILD_NUMBER=${buildNumber}\n`,
+      'utf8',
+    );
+  }
+
+  // Locate prebuilt APK if present on disk
+  const candidateApks = [
+    path.resolve(process.cwd(), 'mobile/build/app/outputs/flutter-apk/app-release.apk'),
+    path.resolve(process.cwd(), 'mobile/build/app/outputs/apk/release/app-release.apk'),
+    path.resolve(process.cwd(), 'mobile/dist', apkFileName),
+  ];
+  let apkBuffer: Buffer | null = null;
+  for (const candidate of candidateApks) {
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      apkBuffer = fs.readFileSync(candidate);
+      break;
+    }
+  }
+
+  const apkIncluded = Boolean(apkBuffer && apkBuffer.length > 0);
+  const apkSha256 = apkBuffer ? sha256HexBuffer(apkBuffer) : '';
+
+  const versionJsonObj = {
+    appName: 'Smart Attendance',
+    version,
+    buildNumber,
+    date: dateStr,
+    builtAtUtc: nowIso,
+    minimumAndroidVersion: MINIMUM_ANDROID_VERSION,
+    minimumAppVersion: MINIMUM_MOBILE_APP_VERSION,
+    publicAppUrl: resolvedUrl,
+    apiBaseUrl: resolvedUrl,
+    downloadEndpoint: `${resolvedUrl}/api/v1/mobile/download`,
+    apkFileName,
+    apkIncluded,
+    ...(apkSha256 ? { apkSha256 } : {}),
+  };
+
+  const appConfigObj = {
+    apiBaseUrl: resolvedUrl,
+    configEndpoint: `${resolvedUrl}/api/v1/mobile/config`,
+    appInfoEndpoint: `${resolvedUrl}/api/v1/mobile/app-info`,
+    downloadEndpoint: `${resolvedUrl}/api/v1/mobile/download`,
+    minimumAppVersion: MINIMUM_MOBILE_APP_VERSION,
+    minimumAndroidVersion: MINIMUM_ANDROID_VERSION,
+    supportedLanguages: ['en', 'ar'],
+    generatedAtUtc: nowIso,
+  };
+
+  const installReadme = [
+    `# Smart Attendance Android Package (v${version}+${buildNumber})`,
+    '',
+    `Hosted Server URL: ${resolvedUrl}`,
+    `Download Endpoint: ${resolvedUrl}/api/v1/mobile/download`,
+    `Minimum Android: ${MINIMUM_ANDROID_VERSION}`,
+    `APK Embedded in Archive: ${apkIncluded ? `Yes (${apkFileName})` : 'No pre-compiled APK found in container; build via scripts/package-mobile.ps1 or GitHub Actions.'}`,
+    '',
+    '## Build Signed Release APK Locally (Windows PowerShell)',
+    '```powershell',
+    `./scripts/package-mobile.ps1 -PublicAppUrl "${resolvedUrl}"`,
+    '```',
+    '',
+    '## Install Instructions (English)',
+    '1. Extract this ZIP archive.',
+    `2. Transfer ${apkFileName} to the Android device.`,
+    '3. Allow installing apps from this source if prompted by Android.',
+    '4. Open Smart Attendance, enter your Company Code, Employee ID (or email), and password.',
+    '',
+    '## تعليمات التثبيت (العربية)',
+    '1. قم بفك ضغط هذا الملف.',
+    `2. انقل ملف ${apkFileName} إلى جهاز الأندرويد.`,
+    '3. فعّل خيار السماح بتثبيت التطبيقات عند الطلب.',
+    '4. افتح التطبيق وأدخل رمز الشركة والرقم الوظيفي (أو البريد الإلكتروني) وكلمة المرور.',
+    '',
+  ].join('\n');
+
+  const entries: Array<{ name: string; content: Buffer }> = [];
+  if (apkBuffer) {
+    entries.push({ name: apkFileName, content: apkBuffer });
+  }
+  entries.push(
+    { name: 'version.json', content: Buffer.from(JSON.stringify(versionJsonObj, null, 2), 'utf8') },
+    { name: 'app-config.json', content: Buffer.from(JSON.stringify(appConfigObj, null, 2), 'utf8') },
+    { name: 'INSTALL_README.md', content: Buffer.from(installReadme, 'utf8') },
+  );
+
+  const checksumLines = entries.map((e) => `${sha256HexBuffer(e.content)}  ${e.name}`);
+  entries.push({ name: 'SHA256SUMS.txt', content: Buffer.from(`${checksumLines.join('\n')}\n`, 'utf8') });
+
+  const zipBuffer = buildZipBuffer(entries);
+  const zipSha256 = sha256HexBuffer(zipBuffer);
+
+  const mobileDistDir = path.resolve(process.cwd(), 'mobile/dist');
+  const serverDownloadsDir = path.resolve(process.cwd(), 'server/downloads');
+  fs.mkdirSync(mobileDistDir, { recursive: true });
+  fs.mkdirSync(serverDownloadsDir, { recursive: true });
+
+  fs.writeFileSync(path.join(mobileDistDir, zipFileName), zipBuffer);
+  fs.writeFileSync(path.join(serverDownloadsDir, zipFileName), zipBuffer);
+  fs.writeFileSync(path.join(mobileDistDir, 'version.json'), JSON.stringify({ ...versionJsonObj, zipFileName, zipSha256 }, null, 2), 'utf8');
+  fs.writeFileSync(path.join(mobileDistDir, 'SHA256SUMS.txt'), `${zipSha256}  ${zipFileName}\n${checksumLines.join('\n')}\n`, 'utf8');
+
+  const info: MobilePackageInfo = {
+    version,
+    buildNumber,
+    zipFileName,
+    apkFileName,
+    apkIncluded,
+    sha256: zipSha256,
+    sizeBytes: zipBuffer.length,
+    publicAppUrl: resolvedUrl,
+    minimumAndroidVersion: MINIMUM_ANDROID_VERSION,
+    minimumAppVersion: MINIMUM_MOBILE_APP_VERSION,
+    builtAtUtc: nowIso,
+  };
+  ctx.serverConfig?.saveMobilePackageInfo(info);
+  return info;
+}
 
 function validatePasswordAgainstPolicy(password: string, policy: Company['signInPolicy']): string | null {
   if (password.length < policy.minPasswordLength) {
@@ -430,7 +601,7 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
       res.status(401).json({ error: 'Bearer device session token required', code: 'UNAUTHORIZED' });
       return;
     }
-    const validation = ctx.sessions.validateAndTouch(rawTok);
+    const validation = await ctx.sessions.validateAndTouchAsync(rawTok);
     if (!validation.ok) {
       res.status(401).json({
         error: `Mobile session invalid or expired (${validation.reason})`,
@@ -491,6 +662,9 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
         return;
       }
       const c = withCompanyLogoUrl(resolved.company);
+      const reqOrigin = deriveRequestOrigin(req);
+      const publicAppUrl = ctx.serverConfig?.getPublicAppUrl(reqOrigin) || reqOrigin;
+      const pkg = ctx.serverConfig?.getMobilePackageInfo();
       res.json({
         companyId: c.id,
         companyCode: c.code || null,
@@ -499,9 +673,12 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
         companyNameAr: c.nameAr || c.name,
         appName: c.appName || 'Smart Attendance',
         logoUrl: c.logoUrl || null,
+        publicAppUrl,
+        downloadUrl: `${publicAppUrl ? publicAppUrl : ''}/api/v1/mobile/download`,
         supportedLanguages: SUPPORTED_LANGUAGES,
         defaultLanguage: c.defaultLanguage || 'en',
-        minimumAppVersion: MINIMUM_MOBILE_APP_VERSION,
+        minimumAppVersion: pkg?.minimumAppVersion || MINIMUM_MOBILE_APP_VERSION,
+        minimumAndroidVersion: pkg?.minimumAndroidVersion || MINIMUM_ANDROID_VERSION,
         signInPolicy: {
           allowEmail: c.signInPolicy?.allowEmail !== false,
           allowEmployeeId: c.signInPolicy?.allowEmployeeId !== false,
@@ -510,6 +687,122 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
           requireNumber: c.signInPolicy?.requireNumber !== false,
         },
       });
+    }),
+  );
+
+  // Public mobile app metadata, packaging, and ZIP download (Task E1)
+  router.get(
+    '/app-info',
+    asyncHandler(async (req, res) => {
+      const { version, buildNumber } = readPubspecVersion();
+      const reqOrigin = deriveRequestOrigin(req);
+      const publicAppUrl = ctx.serverConfig?.getPublicAppUrl(reqOrigin) || reqOrigin;
+      let pkg = ctx.serverConfig?.getMobilePackageInfo() ?? null;
+      if (pkg) {
+        const expectedPath = path.resolve(process.cwd(), 'server/downloads', path.basename(pkg.zipFileName));
+        if (!fs.existsSync(expectedPath)) {
+          pkg = null;
+        }
+      }
+      res.json({
+        appName: 'Smart Attendance',
+        version: pkg?.version || version,
+        buildNumber: pkg?.buildNumber || buildNumber,
+        minimumAppVersion: pkg?.minimumAppVersion || MINIMUM_MOBILE_APP_VERSION,
+        minimumAndroidVersion: pkg?.minimumAndroidVersion || MINIMUM_ANDROID_VERSION,
+        publicAppUrl,
+        downloadUrl: `${publicAppUrl ? publicAppUrl : ''}/api/v1/mobile/download`,
+        packageReady: Boolean(pkg),
+        packageInfo: pkg,
+      });
+    }),
+  );
+
+  const packageAuthHandlers: express.RequestHandler[] = [];
+  if (deps.authMiddleware) packageAuthHandlers.push(deps.authMiddleware);
+  if (deps.requirePermission) packageAuthHandlers.push(deps.requirePermission('companies:settings'));
+
+  router.post(
+    '/package',
+    ...packageAuthHandlers,
+    asyncHandler(async (req: MobileRequest, res) => {
+      const body = (req.body ?? {}) as { publicAppUrl?: unknown };
+      let nextUrl = '';
+      if (typeof body.publicAppUrl === 'string' && body.publicAppUrl.trim()) {
+        const normalized = normalizePublicAppUrlInput(body.publicAppUrl);
+        if (!normalized) {
+          res.status(400).json({
+            error: 'Hosted URL must be a valid http:// or https:// address',
+            code: 'INVALID_PUBLIC_URL',
+          });
+          return;
+        }
+        nextUrl = ctx.serverConfig ? ctx.serverConfig.setPublicAppUrl(normalized) : normalized;
+      }
+      const reqOrigin = deriveRequestOrigin(req);
+      const info = buildAndWriteMobileZip(ctx, {
+        ...(nextUrl ? { publicAppUrl: nextUrl } : {}),
+        requestOrigin: reqOrigin,
+      });
+
+      const p = req.principal;
+      if (p) {
+        const store = ctx.getStore();
+        await store.appendAudit({
+          companyId: p.activeCompanyId,
+          actorUserId: p.userId,
+          actorRole: p.role,
+          action: 'mobile.package_built',
+          targetType: 'mobile_package',
+          targetId: info.zipFileName,
+          summary: `Built Android package ${info.zipFileName} for ${info.publicAppUrl}`,
+          after: {
+            version: info.version,
+            buildNumber: info.buildNumber,
+            publicAppUrl: info.publicAppUrl,
+            sha256: info.sha256,
+            apkIncluded: info.apkIncluded,
+          },
+        });
+      }
+
+      res.json({
+        ok: true,
+        publicAppUrl: info.publicAppUrl,
+        downloadUrl: `${info.publicAppUrl}/api/v1/mobile/download`,
+        relativeDownloadUrl: '/api/v1/mobile/download',
+        packageInfo: info,
+      });
+    }),
+  );
+
+  router.get(
+    '/download',
+    asyncHandler(async (req, res) => {
+      const reqOrigin = deriveRequestOrigin(req);
+      const downloadsDir = path.resolve(process.cwd(), 'server/downloads');
+      let pkg = ctx.serverConfig?.getMobilePackageInfo() ?? null;
+      let resolvedFile = pkg
+        ? path.resolve(downloadsDir, path.basename(pkg.zipFileName))
+        : '';
+
+      if (!pkg || !resolvedFile || !fs.existsSync(resolvedFile)) {
+        pkg = buildAndWriteMobileZip(ctx, { requestOrigin: reqOrigin });
+        resolvedFile = path.resolve(downloadsDir, path.basename(pkg.zipFileName));
+      }
+
+      if (!resolvedFile.startsWith(downloadsDir + path.sep) || !fs.existsSync(resolvedFile)) {
+        res.status(404).json({ error: 'Android package archive not found', code: 'PACKAGE_NOT_FOUND' });
+        return;
+      }
+
+      const safeFileName = path.basename(pkg.zipFileName).replace(/[^a-zA-Z0-9._-]/g, '_');
+      const buf = fs.readFileSync(resolvedFile);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(buf);
     }),
   );
 
@@ -539,14 +832,55 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
       const appVersion = typeof body.appVersion === 'string' ? body.appVersion.trim() : '';
       const pushToken = typeof body.pushToken === 'string' ? body.pushToken.trim() : '';
 
+      const tStart = performance.now();
       const meta = getClientMeta(req);
-      if (!checkCompositeLoginLimit(meta.ipAddress, rawCompanyCode || 'default', rawIdentifier)) {
+      const tRate0 = performance.now();
+      const rlRes = await ctx.cache.checkRateLimit(`rl:mobile_login:${meta.ipAddress}`, 60, 300);
+      const compositeOk = checkCompositeLoginLimit(meta.ipAddress, rawCompanyCode || 'default', rawIdentifier);
+      const rateLimitMs = Math.round(performance.now() - tRate0);
+      const redisCalls = rlRes.redisCall ? [rlRes.redisCall] : [];
+
+      if (!rlRes.allowed || !compositeOk) {
+        ctx.recordLoginDiagnostic({
+          timestampUtc: new Date().toISOString(),
+          companyCode: rawCompanyCode || 'default',
+          outcome: 'rate_limited',
+          totalMs: Math.round(performance.now() - tStart),
+          rateLimitMs,
+          companyLookupMs: 0,
+          userQueryMs: 0,
+          passwordCheckMs: 0,
+          onboardingCheckMs: 0,
+          sessionCreateMs: 0,
+          auditWriteMs: 0,
+          sessionBackend: 'none',
+          redisCalls,
+          note: 'Mobile login rate limit exceeded',
+        });
         res.status(429).json({ error: 'Too many login attempts, retry shortly', code: 'RATE_LIMITED' });
         return;
       }
 
+      const tCompany0 = performance.now();
       const resolved = await resolveCompanyFromRequest(store, req, rawCompanyCode || undefined);
+      const companyLookupMs = Math.round(performance.now() - tCompany0);
       if (!resolved.ok) {
+        ctx.recordLoginDiagnostic({
+          timestampUtc: new Date().toISOString(),
+          companyCode: rawCompanyCode || 'default',
+          outcome: 'failed',
+          totalMs: Math.round(performance.now() - tStart),
+          rateLimitMs,
+          companyLookupMs,
+          userQueryMs: 0,
+          passwordCheckMs: 0,
+          onboardingCheckMs: 0,
+          sessionCreateMs: 0,
+          auditWriteMs: 0,
+          sessionBackend: 'none',
+          redisCalls,
+          note: 'Mobile company not found',
+        });
         res.status(401).json({ error: GENERIC_LOGIN_ERROR, code: 'INVALID_CREDENTIALS' });
         return;
       }
@@ -556,9 +890,13 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
         companyCode: company.code || company.slug || company.id,
         identifier: rawIdentifier,
         password,
+        preResolvedCompany: company,
       });
+      const userQueryMs = authResult.timings?.userQueryMs ?? 0;
+      const passwordCheckMs = authResult.timings?.passwordCheckMs ?? 0;
 
       if (!authResult.ok || !authResult.user) {
+        const tOnb0 = performance.now();
         if (!authResult.code || authResult.code === 'INVALID_CREDENTIALS') {
           const pendingCheck = await isPendingOnboardingLogin({
             invitations: ctx.invitations,
@@ -566,6 +904,8 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
             identifier: rawIdentifier,
           });
           if (pendingCheck.blocked) {
+            const onboardingCheckMs = Math.round(performance.now() - tOnb0);
+            const tAudit0 = performance.now();
             await store
               .appendAudit({
                 companyId: company.id,
@@ -577,6 +917,22 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
                 summary: `Blocked mobile login for pending onboarding candidate (${rawIdentifier})`,
               })
               .catch(() => undefined);
+            const auditWriteMs = Math.round(performance.now() - tAudit0);
+            ctx.recordLoginDiagnostic({
+              timestampUtc: new Date().toISOString(),
+              companyCode: company.code || company.slug,
+              outcome: 'blocked',
+              totalMs: Math.round(performance.now() - tStart),
+              rateLimitMs,
+              companyLookupMs,
+              userQueryMs,
+              passwordCheckMs,
+              onboardingCheckMs,
+              sessionCreateMs: 0,
+              auditWriteMs,
+              sessionBackend: 'none',
+              redisCalls,
+            });
             res.status(403).json({
               error: pendingCheck.reason || 'Your onboarding is pending approval.',
               code: 'ONBOARDING_PENDING_APPROVAL',
@@ -584,6 +940,8 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
             return;
           }
         }
+        const onboardingCheckMs = Math.round(performance.now() - tOnb0);
+        const tAudit0 = performance.now();
         await store
           .appendAudit({
             companyId: company.id,
@@ -600,6 +958,23 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
             },
           })
           .catch(() => undefined);
+        const auditWriteMs = Math.round(performance.now() - tAudit0);
+        ctx.recordLoginDiagnostic({
+          timestampUtc: new Date().toISOString(),
+          companyCode: company.code || company.slug,
+          outcome: 'failed',
+          totalMs: Math.round(performance.now() - tStart),
+          rateLimitMs,
+          companyLookupMs,
+          userQueryMs,
+          passwordCheckMs,
+          onboardingCheckMs,
+          sessionCreateMs: 0,
+          auditWriteMs,
+          sessionBackend: 'none',
+          redisCalls,
+          note: authResult.code,
+        });
 
         const status = authResult.code === 'LOCKED' ? 423 : authResult.code === 'POLICY_DENIED' ? 403 : 401;
         res.status(status).json({
@@ -610,15 +985,19 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
         return;
       }
 
-      const companyEmps = await store.listEmployees(company.id, '', '').catch(() => []);
+      const tOnb0 = performance.now();
+      const matchedEmp =
+        (await store.findEmployeeByUserId?.(company.id, authResult.user.id).catch(() => null)) ??
+        (await store.listEmployees(company.id, '', '').then((rows) => rows.find((e) => e.userId === authResult.user!.id) ?? null).catch(() => null));
       const pendingUserCheck = await isPendingOnboardingLogin({
         invitations: ctx.invitations,
         companyId: company.id,
         identifier: rawIdentifier,
         userEmail: authResult.user.email,
         userId: authResult.user.id,
-        employees: companyEmps,
+        employees: matchedEmp ? [matchedEmp] : [],
       });
+      const onboardingCheckMs = Math.round(performance.now() - tOnb0);
       if (pendingUserCheck.blocked) {
         res.status(403).json({
           error: pendingUserCheck.reason || 'Your onboarding is pending approval.',
@@ -627,6 +1006,7 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
         return;
       }
 
+      const tSess0 = performance.now();
       const { rawToken, session } = ctx.sessions.createMobileSession({
         user: authResult.user,
         deviceId,
@@ -637,6 +1017,9 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
         userAgent: meta.userAgent,
         ipAddress: meta.ipAddress,
       });
+      const persistRes = await ctx.sessions.persistSessionAsync(session);
+      if (persistRes.redisCall) redisCalls.push(persistRes.redisCall);
+      const sessionCreateMs = Math.round(performance.now() - tSess0);
 
       if (pushToken && session.deviceId) {
         ctx.mobile.registerPushToken({
@@ -649,21 +1032,45 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
         });
       }
 
-      await store.appendAudit({
-        companyId: company.id,
-        actorUserId: authResult.user.id,
-        actorRole: authResult.user.role,
-        action: 'mobile.login_succeeded',
-        targetType: 'mobile_session',
-        targetId: session.id,
-        summary: `Mobile device session created (${session.deviceLabel})`,
-        after: {
-          sessionId: session.id,
-          deviceId: session.deviceId,
-          platform: session.platform || 'unknown',
-          idleDays: 90,
-        },
-      });
+      const tAudit0 = performance.now();
+      await store
+        .appendAudit({
+          companyId: company.id,
+          actorUserId: authResult.user.id,
+          actorRole: authResult.user.role,
+          action: 'mobile.login_succeeded',
+          targetType: 'mobile_session',
+          targetId: session.id,
+          summary: `Mobile device session created (${session.deviceLabel})`,
+          after: {
+            sessionId: session.id,
+            deviceId: session.deviceId,
+            platform: session.platform || 'unknown',
+            idleDays: 90,
+          },
+        })
+        .catch(() => undefined);
+      const auditWriteMs = Math.round(performance.now() - tAudit0);
+
+      const totalMs = Math.round(performance.now() - tStart);
+      const diagEntry = {
+        timestampUtc: new Date().toISOString(),
+        companyCode: company.code || company.slug,
+        outcome: 'success' as const,
+        totalMs,
+        rateLimitMs,
+        companyLookupMs,
+        userQueryMs,
+        passwordCheckMs,
+        onboardingCheckMs,
+        sessionCreateMs,
+        auditWriteMs,
+        sessionBackend: persistRes.backend,
+        redisCalls,
+        note: 'mobile',
+      };
+      ctx.recordLoginDiagnostic(diagEntry);
+      console.log(`[MOBILE_LOGIN_TIMING] ${JSON.stringify(diagEntry)}`);
 
       const enrichedCompany = withCompanyLogoUrl(company);
       res.status(200).json({
@@ -2654,6 +3061,150 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
         submissionStatus: profile.submissionStatus,
         hrComments: profile.hrComments,
         latestHrComment: profile.latestHrComment,
+      });
+    }),
+  );
+
+  // Foreground shift location ping + Redis 3-point trail (Task E5)
+  router.post(
+    '/location-pings',
+    mobileAuth,
+    asyncHandler(async (req: MobileRequest, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const store = ctx.getStore();
+      const company = await store.getCompanyById(cid);
+      if (company?.locationTrackingEnabled === false) {
+        res.status(403).json({
+          error: 'Location tracking is disabled by company privacy policy',
+          code: 'LOCATION_TRACKING_DISABLED',
+        });
+        return;
+      }
+
+      const employees = await store.listEmployees(cid, '', '');
+      const emp = employees.find((e) => e.userId === p.userId || e.id === p.userId);
+      if (!emp || !emp.consentRecordedAtUtc) {
+        res.status(403).json({
+          error: 'Location consent has not been recorded; location ping rejected',
+          code: 'CONSENT_REQUIRED',
+        });
+        return;
+      }
+
+      const openAttendance = await store.findOpenAttendance(cid, p.userId);
+      const lastPunch = ctx.attendanceEngine.getLastPunchForEmployee(cid, p.userId);
+      const hasActiveShift =
+        Boolean(openAttendance) ||
+        Boolean(lastPunch && ['check_in', 'break_start', 'break_end'].includes(lastPunch.punchType));
+      if (!hasActiveShift) {
+        res.status(409).json({
+          error: 'Location pings are only accepted while clocked in on shift',
+          code: 'NOT_ON_SHIFT',
+        });
+        return;
+      }
+
+      const rawPings = Array.isArray(req.body?.pings) ? req.body.pings : [req.body ?? {}];
+      if (rawPings.length === 0) {
+        res.status(400).json({ error: 'At least one location ping is required', code: 'EMPTY_PINGS' });
+        return;
+      }
+
+      const siteId = openAttendance?.workSiteId || emp.workSiteId;
+      const site = siteId ? await store.getWorkSiteById(cid, siteId) : null;
+      const zones = ctx.geofence.getApplicableZones({
+        companyId: cid,
+        workSiteId: siteId,
+        employeeId: p.userId,
+        department: emp.department,
+        shiftId: emp.shiftId,
+      });
+
+      const acceptedPings = [];
+      let latestTrail = await ctx.cache.getLocationTrail(cid, p.userId);
+      for (const raw of rawPings) {
+        const lat = Number(raw?.latitude);
+        const lng = Number(raw?.longitude);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+          continue;
+        }
+        const accuracyMeters =
+          typeof raw?.accuracyMeters === 'number' && Number.isFinite(raw.accuracyMeters)
+            ? raw.accuracyMeters
+            : undefined;
+        const recordedAtUtc =
+          typeof raw?.capturedAtUtc === 'string' && !Number.isNaN(Date.parse(raw.capturedAtUtc))
+            ? new Date(raw.capturedAtUtc).toISOString()
+            : typeof raw?.recordedAtUtc === 'string' && !Number.isNaN(Date.parse(raw.recordedAtUtc))
+              ? new Date(raw.recordedAtUtc).toISOString()
+              : new Date().toISOString();
+
+        const geo = evaluateGeofenceCheck({
+          zones,
+          point: { lat, lng },
+          accuracyMeters,
+          isMockedSignal: Boolean(raw?.isMockedLocation),
+        });
+
+        const pingRecord = {
+          id: uuidv7(),
+          companyId: cid,
+          employeeId: p.userId,
+          userId: p.userId,
+          workSiteId: siteId || '',
+          latitude: lat,
+          longitude: lng,
+          ...(accuracyMeters !== undefined ? { accuracyMeters } : {}),
+          insideZone: geo.inside,
+          capturedAtUtc: recordedAtUtc,
+          receivedAtUtc: new Date().toISOString(),
+        };
+        await store.saveLocationPing(pingRecord);
+        latestTrail = await ctx.cache.recordLocationTrailPoint(
+          cid,
+          p.userId,
+          {
+            latitude: lat,
+            longitude: lng,
+            ...(accuracyMeters !== undefined ? { accuracyMeters } : {}),
+            insideZone: geo.inside,
+            recordedAtUtc,
+          },
+          3,
+          2700,
+        );
+        ctx.monitoring.appendEvent(
+          {
+            companyId: cid,
+            employeeId: p.userId,
+            employeeName: emp.fullName,
+            department: emp.department,
+            workSiteId: siteId,
+            workSiteName: site?.name || openAttendance?.workSiteName || 'Site',
+            shiftId: emp.shiftId,
+            type: 'heartbeat',
+            occurredAtUtc: recordedAtUtc,
+            latitude: lat,
+            longitude: lng,
+            accuracyMeters,
+            insideZone: geo.inside,
+            riskFlags: geo.riskFlags,
+          },
+          'heartbeat',
+        );
+        acceptedPings.push(pingRecord);
+      }
+
+      if (acceptedPings.length === 0) {
+        res.status(400).json({ error: 'Valid latitude and longitude coordinates are required', code: 'INVALID_COORDINATES' });
+        return;
+      }
+
+      res.status(202).json({
+        acceptedCount: acceptedPings.length,
+        ping: acceptedPings[acceptedPings.length - 1],
+        trail: latestTrail,
       });
     }),
   );

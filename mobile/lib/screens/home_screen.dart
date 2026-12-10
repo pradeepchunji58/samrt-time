@@ -51,9 +51,10 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
   String? _gpsError;
   bool _gpsPermissionDenied = false;
 
-  // Blinking indicator dot + live site-local ticking clock
+  // Blinking indicator dot + live site-local ticking clock + 5-min shift location pings (E5)
   late final AnimationController _blinkCtrl;
   Timer? _clockTimer;
+  Timer? _locationPingTimer;
   Duration _serverOffset = Duration.zero;
   DateTime _nowUtc = DateTime.now().toUtc();
 
@@ -74,6 +75,10 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
       setState(() {
         _nowUtc = DateTime.now().toUtc().add(_serverOffset);
       });
+    });
+
+    _locationPingTimer = Timer.periodic(const Duration(minutes: 5), (_) {
+      _sendShiftLocationPing();
     });
 
     _startAutomaticGpsStream();
@@ -100,9 +105,27 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
   void dispose() {
     _gpsSubscription?.cancel();
     _clockTimer?.cancel();
+    _locationPingTimer?.cancel();
     _blinkCtrl.dispose();
     _qrCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _sendShiftLocationPing() async {
+    if (!mounted) return;
+    final day = widget.controller.homeData;
+    if (day == null || !day.checkedIn) return;
+    final pos = _currentPosition;
+    if (pos == null || pos.isMocked) return;
+    try {
+      await widget.controller.api.sendLocationPing(
+        latitude: pos.latitude,
+        longitude: pos.longitude,
+        accuracyMeters: pos.accuracy,
+      );
+    } catch (_) {
+      // Transient failures or PDPL tracking-disabled notices fail silently on foreground timer.
+    }
   }
 
   Future<void> _startAutomaticGpsStream() async {
@@ -504,6 +527,9 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
       }
       await widget.controller.loadHome();
       await widget.controller.loadNotifications();
+      if (punchType == 'check-in' && res.status != 'rejected') {
+        unawaited(_sendShiftLocationPing());
+      }
 
       final fieldSuffix = res.fieldActivityCategory != null
           ? ' • ${res.fieldActivityCategory} (${res.fieldActivityStatus ?? 'pending'})'

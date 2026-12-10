@@ -56,8 +56,19 @@ import {
   User,
   Repeat,
 } from 'lucide-react';
+import { api } from '../api/client';
 import { translations, type Lang } from '../i18n/translations';
-import type { Company, MenuEntry, MenuGroupDTO, Principal, Role, ThemeMode } from '../types/api';
+import type {
+  Company,
+  ConnectionHealthState,
+  LiveConnectionsStatusDTO,
+  MenuEntry,
+  MenuGroupDTO,
+  Principal,
+  Role,
+  ThemeMode,
+  WorkflowNotificationDTO,
+} from '../types/api';
 import { CompanyLogo } from './CompanyLogo';
 import { EmployeeAvatar } from './EmployeeAvatar';
 import { ThemeSwitcher } from './ThemeSwitcher';
@@ -86,101 +97,107 @@ interface LayoutProps {
   children: ReactNode;
 }
 
-function renderIcon(iconName: string | undefined, size = 15) {
+function isMenuItemActive(itemPath: string, activePath: string): boolean {
+  if (itemPath === activePath) return true;
+  if (itemPath === '/teams/employees' && activePath.startsWith('/teams/employees/')) return true;
+  return false;
+}
+
+function renderIcon(iconName: string | undefined, size = 15, strokeWidth = 1.85) {
   switch (iconName) {
     case 'users':
-      return <Users size={size} aria-hidden="true" />;
+      return <Users size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'userPlus':
-      return <UserPlus size={size} aria-hidden="true" />;
+      return <UserPlus size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'userCheck':
-      return <UserCheck size={size} aria-hidden="true" />;
+      return <UserCheck size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'userMinus':
-      return <UserMinus size={size} aria-hidden="true" />;
+      return <UserMinus size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'clock':
-      return <Clock size={size} aria-hidden="true" />;
+      return <Clock size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'layoutDashboard':
-      return <LayoutDashboard size={size} aria-hidden="true" />;
+      return <LayoutDashboard size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'listChecks':
-      return <ListChecks size={size} aria-hidden="true" />;
+      return <ListChecks size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'fileCheck':
-      return <FileCheck2 size={size} aria-hidden="true" />;
+      return <FileCheck2 size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'fileText':
-      return <FileText size={size} aria-hidden="true" />;
+      return <FileText size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'fileSignature':
-      return <FileSignature size={size} aria-hidden="true" />;
+      return <FileSignature size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'fingerprint':
-      return <Fingerprint size={size} aria-hidden="true" />;
+      return <Fingerprint size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'alertTriangle':
-      return <AlertTriangle size={size} aria-hidden="true" />;
+      return <AlertTriangle size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'logOut':
-      return <LogOut size={size} aria-hidden="true" />;
+      return <LogOut size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'barChart':
-      return <BarChart3 size={size} aria-hidden="true" />;
+      return <BarChart3 size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'sliders':
-      return <SlidersHorizontal size={size} aria-hidden="true" />;
+      return <SlidersHorizontal size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'calendar':
     case 'calendarDays':
-      return <CalendarDays size={size} aria-hidden="true" />;
+      return <CalendarDays size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'calendarPlus':
-      return <CalendarPlus size={size} aria-hidden="true" />;
+      return <CalendarPlus size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'clipboardCheck':
-      return <ClipboardCheck size={size} aria-hidden="true" />;
+      return <ClipboardCheck size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'clipboardList':
-      return <ClipboardList size={size} aria-hidden="true" />;
+      return <ClipboardList size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'layers':
-      return <Layers size={size} aria-hidden="true" />;
+      return <Layers size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'scale':
-      return <Scale size={size} aria-hidden="true" />;
+      return <Scale size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'ban':
-      return <Ban size={size} aria-hidden="true" />;
+      return <Ban size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'wallet':
-      return <Wallet size={size} aria-hidden="true" />;
+      return <Wallet size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'receipt':
-      return <Receipt size={size} aria-hidden="true" />;
+      return <Receipt size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'banknote':
-      return <Banknote size={size} aria-hidden="true" />;
+      return <Banknote size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'creditCard':
-      return <CreditCard size={size} aria-hidden="true" />;
+      return <CreditCard size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'badgeAlert':
-      return <BadgeAlert size={size} aria-hidden="true" />;
+      return <BadgeAlert size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'folderKanban':
-      return <FolderKanban size={size} aria-hidden="true" />;
+      return <FolderKanban size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'table':
-      return <Table2 size={size} aria-hidden="true" />;
+      return <Table2 size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'checkSquare':
-      return <CheckSquare size={size} aria-hidden="true" />;
+      return <CheckSquare size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'package':
-      return <Package size={size} aria-hidden="true" />;
+      return <Package size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'building':
-      return <Building2 size={size} aria-hidden="true" />;
+      return <Building2 size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'share2':
-      return <Share2 size={size} aria-hidden="true" />;
+      return <Share2 size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'history':
-      return <History size={size} aria-hidden="true" />;
+      return <History size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'settings':
-      return <Settings size={size} aria-hidden="true" />;
+      return <Settings size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'mapPin':
-      return <MapPin size={size} aria-hidden="true" />;
+      return <MapPin size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'mail':
-      return <Mail size={size} aria-hidden="true" />;
+      return <Mail size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'shield':
-      return <ShieldCheck size={size} aria-hidden="true" />;
+      return <ShieldCheck size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'refreshCw':
-      return <RefreshCw size={size} aria-hidden="true" />;
+      return <RefreshCw size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'rotateCcw':
-      return <RotateCcw size={size} aria-hidden="true" />;
+      return <RotateCcw size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'fileSpreadsheet':
-      return <FileSpreadsheet size={size} aria-hidden="true" />;
+      return <FileSpreadsheet size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'userCog':
-      return <UserCog size={size} aria-hidden="true" />;
+      return <UserCog size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'lock':
-      return <Lock size={size} aria-hidden="true" />;
+      return <Lock size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'database':
-      return <Database size={size} aria-hidden="true" />;
+      return <Database size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'smartphone':
-      return <Smartphone size={size} aria-hidden="true" />;
+      return <Smartphone size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     default:
-      return <FileCheck2 size={size} aria-hidden="true" />;
+      return <FileCheck2 size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
   }
 }
 
@@ -208,6 +225,13 @@ function deriveGroupsFromFlatMenu(menu: MenuEntry[]): MenuGroupDTO[] {
     .sort((a, b) => a.order - b.order);
 }
 
+interface FlyoutAnchor {
+  groupId: string;
+  top: number;
+  left?: number;
+  right?: number;
+}
+
 export function Layout({
   lang,
   onToggleLang,
@@ -224,7 +248,6 @@ export function Layout({
   onSelectCompany,
   directMode,
   onSwitchDirectRole,
-  onOpenSecurity,
   onLogout,
   children,
 }: LayoutProps) {
@@ -236,19 +259,48 @@ export function Layout({
   const [searchQuery, setSearchQuery] = useState('');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [profileDropdownOpen, setProfileDropdownOpen] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [notifLoading, setNotifLoading] = useState(false);
+  const [notifError, setNotifError] = useState('');
+  const [notifications, setNotifications] = useState<WorkflowNotificationDTO[]>([]);
+  const [liveStatus, setLiveStatus] = useState<LiveConnectionsStatusDTO | null>(null);
+
   const profileMenuRef = useRef<HTMLDivElement>(null);
+  const notifContainerRef = useRef<HTMLDivElement>(null);
+  const flyoutPanelRef = useRef<HTMLDivElement>(null);
+  const sidebarNavRef = useRef<HTMLElement>(null);
+  const flyoutCloseTimerRef = useRef<number | null>(null);
 
-  const sidebarPinnedKey = `sa_sidebar_pinned_${user.userId}`;
-  const sidebarCollapsedKey = `sa_sidebar_collapsed_${user.userId}`;
-
-  const [sidebarPinned, setSidebarPinned] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem(sidebarPinnedKey);
-      return saved !== null ? saved === 'true' : true;
-    } catch {
-      return true;
+  useEffect(() => {
+    if (user.role !== 'SuperAdmin') {
+      setLiveStatus(null);
+      return;
     }
-  });
+    let cancelled = false;
+    const fetchLive = async () => {
+      try {
+        const res = await api.getLiveConnectionsStatus();
+        if (!cancelled) setLiveStatus(res);
+      } catch {
+        // Keep last snapshot cleanly
+      }
+    };
+    void fetchLive();
+    const timer = window.setInterval(() => {
+      void fetchLive();
+    }, 20_000);
+    const onUpdated = () => {
+      void fetchLive();
+    };
+    window.addEventListener('sa:connections-updated', onUpdated);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener('sa:connections-updated', onUpdated);
+    };
+  }, [user.role, user.userId]);
+
+  const sidebarCollapsedKey = `sa_sidebar_collapsed_${user.userId}`;
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
@@ -258,35 +310,126 @@ export function Layout({
     }
   });
 
-  function toggleSidebarPinned() {
-    setSidebarPinned((prev) => {
-      const next = !prev;
-      try {
-        localStorage.setItem(sidebarPinnedKey, String(next));
-      } catch {}
-      return next;
-    });
-  }
-
   function toggleSidebarCollapse() {
     setSidebarCollapsed((prev) => {
       const next = !prev;
       try {
         localStorage.setItem(sidebarCollapsedKey, String(next));
       } catch {}
+      setFlyoutAnchor(null);
       return next;
     });
   }
 
+  const [flyoutAnchor, setFlyoutAnchor] = useState<FlyoutAnchor | null>(null);
+
+  function cancelFlyoutClose() {
+    if (flyoutCloseTimerRef.current !== null) {
+      window.clearTimeout(flyoutCloseTimerRef.current);
+      flyoutCloseTimerRef.current = null;
+    }
+  }
+
+  function scheduleFlyoutClose() {
+    cancelFlyoutClose();
+    flyoutCloseTimerRef.current = window.setTimeout(() => {
+      setFlyoutAnchor(null);
+    }, 150);
+  }
+
+  function openFlyoutForElement(groupId: string, triggerEl: HTMLElement | null) {
+    if (!triggerEl) return;
+    cancelFlyoutClose();
+    const rect = triggerEl.getBoundingClientRect();
+    const rtl = isAr || (typeof document !== 'undefined' && document.dir === 'rtl');
+    const estimatedMaxHeight = 360;
+    const clampedTop = Math.max(12, Math.min(rect.top, Math.max(12, window.innerHeight - estimatedMaxHeight - 12)));
+    if (rtl) {
+      setFlyoutAnchor({
+        groupId,
+        top: clampedTop,
+        right: Math.max(8, window.innerWidth - rect.left + 8),
+      });
+    } else {
+      setFlyoutAnchor({
+        groupId,
+        top: clampedTop,
+        left: Math.min(rect.right + 8, Math.max(8, window.innerWidth - 260)),
+      });
+    }
+  }
+
   useEffect(() => {
-    function handleClickOutside(e: MouseEvent) {
-      if (profileMenuRef.current && !profileMenuRef.current.contains(e.target as Node)) {
+    return () => {
+      cancelFlyoutClose();
+    };
+  }, []);
+
+  useEffect(() => {
+    function handleOutsidePointerDown(e: PointerEvent) {
+      const target = e.target as Node;
+      if (profileMenuRef.current && !profileMenuRef.current.contains(target)) {
         setProfileDropdownOpen(false);
       }
+      if (notifContainerRef.current && !notifContainerRef.current.contains(target)) {
+        setNotifOpen(false);
+      }
+      if (
+        flyoutPanelRef.current &&
+        !flyoutPanelRef.current.contains(target) &&
+        (!sidebarNavRef.current || !sidebarNavRef.current.contains(target))
+      ) {
+        setFlyoutAnchor(null);
+      }
     }
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
+    function handleEscape(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setFlyoutAnchor(null);
+        setProfileDropdownOpen(false);
+        setNotifOpen(false);
+      }
+    }
+    document.addEventListener('pointerdown', handleOutsidePointerDown);
+    document.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('pointerdown', handleOutsidePointerDown);
+      document.removeEventListener('keydown', handleEscape);
+    };
   }, []);
+
+  async function loadNotifications() {
+    setNotifLoading(true);
+    setNotifError('');
+    try {
+      const res = await api.workflowNotifications();
+      setNotifications(res.items || []);
+    } catch (err) {
+      setNotifError(err instanceof Error ? err.message : 'Unable to load notifications');
+    } finally {
+      setNotifLoading(false);
+    }
+  }
+
+  function toggleNotifPopover() {
+    setNotifOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        void loadNotifications();
+      }
+      return next;
+    });
+  }
+
+  function handleNotificationClick(item: WorkflowNotificationDTO) {
+    setNotifOpen(false);
+    if (item.category === 'field_activity') {
+      onNavigate('/attendance/field-activities');
+    } else if (item.category === 'approval') {
+      onNavigate('/attendance/daily-approvals');
+    } else if (item.category === 'photo') {
+      onNavigate('/teams/photo-reviews');
+    }
+  }
 
   const groups = useMemo<MenuGroupDTO[]>(() => {
     if (menuGroups && menuGroups.length > 0) return menuGroups;
@@ -305,7 +448,7 @@ export function Layout({
   });
 
   useEffect(() => {
-    const activeGroup = groups.find((g) => g.items.some((item) => item.path === activePath));
+    const activeGroup = groups.find((g) => g.items.some((item) => isMenuItemActive(item.path, activePath)));
     if (activeGroup) {
       setExpandedGroups((prev) => {
         if (prev[activeGroup.groupId]) return prev;
@@ -352,17 +495,20 @@ export function Layout({
   const resolveMenuLabel = (item: MenuEntry) => (lang === 'ar' ? item.labelAr : item.labelEn);
   const resolveGroupLabel = (g: MenuGroupDTO) => (lang === 'ar' ? g.labelAr : g.labelEn);
 
-  const currentEntry = menu.find((m) => m.path === activePath);
-  const currentGroup = groups.find((g) => g.items.some((m) => m.path === activePath));
+  const currentEntry = menu.find((m) => isMenuItemActive(m.path, activePath));
+  const currentGroup = groups.find((g) => g.items.some((m) => isMenuItemActive(m.path, activePath)));
   const pageTitle = currentEntry ? resolveMenuLabel(currentEntry) : appTitle;
   const companyDisplayName =
     lang === 'ar' && activeCompany?.nameAr ? activeCompany.nameAr : activeCompany?.name || appTitle;
 
+  const activeFlyoutGroup = useMemo(
+    () => (sidebarCollapsed && flyoutAnchor ? groups.find((g) => g.groupId === flyoutAnchor.groupId) ?? null : null),
+    [sidebarCollapsed, flyoutAnchor, groups],
+  );
+
   function handleSelectItem(path: string) {
     setDrawerOpen(false);
-    if (!sidebarPinned) {
-      setSidebarCollapsed(true);
-    }
+    setFlyoutAnchor(null);
     onNavigate(path);
   }
 
@@ -372,6 +518,8 @@ export function Layout({
     { role: 'Manager', label: 'Manager' },
     { role: 'Employee', label: 'Employee' },
   ];
+
+  const unreadCount = notifications.filter((n) => !n.read).length;
 
   return (
     <div className={styles.shell}>
@@ -383,63 +531,92 @@ export function Layout({
         />
       )}
 
-      <aside className={`${styles.sidebar} ${sidebarCollapsed ? styles.sidebarCollapsed : ''} ${drawerOpen ? styles.sidebarOpen : ''}`}>
+      <aside
+        className={`${styles.sidebar} ${sidebarCollapsed ? styles.sidebarCollapsedRail : ''} ${drawerOpen ? styles.sidebarOpen : ''}`}
+      >
         <div className={styles.brandRow}>
-          <div className={styles.brand}>
+          <div
+            className={styles.brand}
+            onClick={() => sidebarCollapsed && toggleSidebarCollapse()}
+            style={{ cursor: sidebarCollapsed ? 'pointer' : 'default' }}
+            title={sidebarCollapsed ? (isAr ? 'توسيع القائمة' : 'Expand sidebar') : undefined}
+          >
             <CompanyLogo company={activeCompany} size="sm" />
-            <div className={styles.brandText}>
-              <span className={styles.brandName}>{companyDisplayName}</span>
-              {activeCompany?.name && <span className={styles.brandSub}>{appTitle}</span>}
-            </div>
+            {!sidebarCollapsed && (
+              <div className={styles.brandText}>
+                <span className={styles.brandName}>{companyDisplayName}</span>
+                <span className={styles.brandSub}>{isAr ? 'مساحة العمل · Workspace' : 'Workspace'}</span>
+              </div>
+            )}
           </div>
-          <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
-            <button
-              type="button"
-              className={styles.pinBtn}
-              onClick={toggleSidebarPinned}
-              aria-label="Pin sidebar"
-              title={sidebarPinned ? 'Sidebar pinned' : 'Sidebar unpinned'}
-              style={{
-                background: sidebarPinned ? 'var(--color-primary-soft)' : 'transparent',
-                border: '1px solid var(--color-border)',
-                borderRadius: 4,
-                padding: 4,
-                cursor: 'pointer',
-                color: sidebarPinned ? 'var(--color-primary)' : 'var(--color-text-muted)',
-              }}
-            >
-              <Pin size={14} />
-            </button>
-            <button
-              type="button"
-              className={styles.mobileCloseBtn}
-              onClick={() => setDrawerOpen(false)}
-              aria-label={t.cancel}
-            >
-              <X size={16} aria-hidden="true" />
-            </button>
-          </div>
+          <button
+            type="button"
+            className={styles.mobileCloseBtn}
+            onClick={() => setDrawerOpen(false)}
+            aria-label={t.cancel}
+          >
+            <X size={16} aria-hidden="true" />
+          </button>
         </div>
 
-        <div className={styles.searchWrap}>
-          <Search size={14} className={styles.searchIcon} aria-hidden="true" />
-          <input
-            type="search"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder={t.navSearchPlaceholder}
-            aria-label={t.navSearchPlaceholder}
-            className={styles.searchInput}
-          />
-        </div>
+        {!sidebarCollapsed && (
+          <div className={styles.searchWrap}>
+            <Search size={14} className={styles.searchIcon} aria-hidden="true" />
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder={t.navSearchPlaceholder}
+              aria-label={t.navSearchPlaceholder}
+              className={styles.searchInput}
+            />
+          </div>
+        )}
 
-        <nav className={styles.nav} aria-label="Main navigation">
+        <nav ref={sidebarNavRef} className={styles.nav} aria-label="Main navigation">
           {filteredGroups.length === 0 ? (
-            <div className={styles.navEmpty}>{t.navNoMatches}</div>
+            !sidebarCollapsed && <div className={styles.navEmpty}>{t.navNoMatches}</div>
           ) : (
             filteredGroups.map((group) => {
+              const groupLabel = resolveGroupLabel(group);
               const isExpanded = Boolean(normalizedSearch || expandedGroups[group.groupId]);
               const subGroupTitle = lang === 'ar' ? group.subGroupAr : group.subGroup;
+              const groupActive = group.items.some((i) => isMenuItemActive(i.path, activePath));
+
+              if (sidebarCollapsed) {
+                const flyoutOpen = flyoutAnchor?.groupId === group.groupId;
+                return (
+                  <div
+                    key={group.groupId}
+                    className={styles.railGroupContainer}
+                    onMouseEnter={(e) => {
+                      const btn = e.currentTarget.querySelector('button');
+                      openFlyoutForElement(group.groupId, btn);
+                    }}
+                    onMouseLeave={scheduleFlyoutClose}
+                  >
+                    <button
+                      type="button"
+                      className={`${styles.railGroupBtn} ${groupActive ? styles.railGroupActive : ''} ${flyoutOpen ? styles.railGroupHovered : ''}`}
+                      title={groupLabel}
+                      aria-label={groupLabel}
+                      aria-expanded={flyoutOpen}
+                      aria-haspopup="menu"
+                      data-rail-group={group.groupId}
+                      onClick={(e) => {
+                        if (flyoutOpen) {
+                          setFlyoutAnchor(null);
+                        } else {
+                          openFlyoutForElement(group.groupId, e.currentTarget);
+                        }
+                      }}
+                    >
+                      {renderIcon(group.icon || group.items[0]?.icon, 20, 2)}
+                    </button>
+                  </div>
+                );
+              }
+
               return (
                 <div key={group.groupId} className={styles.navGroup} data-group-id={group.groupId}>
                   <button
@@ -449,8 +626,8 @@ export function Layout({
                     onClick={() => toggleGroup(group.groupId)}
                   >
                     <span className={styles.groupToggleLeft}>
-                      {renderIcon(group.icon, 15)}
-                      <span className={styles.groupLabel}>{resolveGroupLabel(group)}</span>
+                      {renderIcon(group.icon, 16)}
+                      <span className={styles.groupLabel}>{groupLabel}</span>
                     </span>
                     <span className={styles.groupChevron}>
                       {isExpanded ? (
@@ -467,7 +644,7 @@ export function Layout({
                     <div className={styles.groupItems}>
                       {subGroupTitle && <div className={styles.subGroupLabel}>{subGroupTitle}</div>}
                       {group.items.map((item) => {
-                        const isActive = activePath === item.path;
+                        const isActive = isMenuItemActive(item.path, activePath);
                         const showSoon = item.status === 'placeholder' && !shouldHideSoon;
                         return (
                           <button
@@ -493,7 +670,21 @@ export function Layout({
           )}
         </nav>
 
-        {directMode && onSwitchDirectRole && (
+        {sidebarCollapsed && (
+          <div className={styles.railFooter}>
+            <button
+              type="button"
+              className={styles.railExpandBtn}
+              onClick={toggleSidebarCollapse}
+              title={isAr ? 'توسيع الشريط الجانبي' : 'Expand sidebar'}
+              aria-label={isAr ? 'توسيع الشريط الجانبي' : 'Expand sidebar'}
+            >
+              {isAr ? <ChevronLeft size={18} /> : <ChevronRight size={18} />}
+            </button>
+          </div>
+        )}
+
+        {!sidebarCollapsed && directMode && onSwitchDirectRole && (
           <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', padding: '8px 0', borderTop: '1px solid var(--color-border)' }}>
             {directRoles.map((r) => (
               <Button
@@ -513,6 +704,48 @@ export function Layout({
         )}
       </aside>
 
+      {/* Non-clipped fixed-position fly-out menu for collapsed sidebar rail */}
+      {sidebarCollapsed && activeFlyoutGroup && flyoutAnchor && (
+        <div
+          ref={flyoutPanelRef}
+          className={styles.railFlyout}
+          role="menu"
+          aria-label={resolveGroupLabel(activeFlyoutGroup)}
+          onMouseEnter={cancelFlyoutClose}
+          onMouseLeave={scheduleFlyoutClose}
+          style={{
+            top: flyoutAnchor.top,
+            ...(flyoutAnchor.left !== undefined ? { left: flyoutAnchor.left } : {}),
+            ...(flyoutAnchor.right !== undefined ? { right: flyoutAnchor.right } : {}),
+          }}
+        >
+          <div className={styles.railFlyoutHeader}>
+            <span className={styles.railFlyoutHeaderIcon}>{renderIcon(activeFlyoutGroup.icon, 15, 2)}</span>
+            <span className={styles.railFlyoutTitle}>{resolveGroupLabel(activeFlyoutGroup)}</span>
+          </div>
+          <div className={styles.railFlyoutList}>
+            {activeFlyoutGroup.items.map((item) => {
+              const isActive = isMenuItemActive(item.path, activePath);
+              const showSoon = item.status === 'placeholder' && !shouldHideSoon;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="menuitem"
+                  onClick={() => handleSelectItem(item.path)}
+                  className={`${styles.railFlyoutItem} ${isActive ? styles.navActive : ''}`}
+                  data-flyout-path={item.path}
+                >
+                  {renderIcon(item.icon, 15)}
+                  <span className={styles.railFlyoutItemLabel}>{resolveMenuLabel(item)}</span>
+                  {showSoon && <span className={styles.soonBadge}>{t.navSoonBadge}</span>}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       <div className={styles.main}>
         <header className={styles.topbar}>
           <div className={styles.topbarLeft}>
@@ -527,7 +760,7 @@ export function Layout({
                 }
               }}
               aria-label={t.navToggleMenu}
-              title="Toggle sidebar"
+              title={isAr ? 'طي/توسيع القائمة' : 'Toggle sidebar'}
             >
               <Menu size={18} aria-hidden="true" />
             </button>
@@ -558,13 +791,73 @@ export function Layout({
               </select>
             )}
 
-            <button
-              type="button"
-              style={{ background: 'none', border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)', padding: 6, cursor: 'pointer', color: 'var(--color-text)' }}
-              title="Notifications"
-            >
-              <Bell size={16} />
-            </button>
+            {user.role === 'SuperAdmin' && liveStatus && (
+              <HeaderConnectionDots
+                isAr={isAr}
+                status={liveStatus}
+                onOpenConnections={() => onNavigate('/settings/data-connections')}
+              />
+            )}
+
+            <div className={styles.notifContainer} ref={notifContainerRef}>
+              <button
+                type="button"
+                className={styles.notifTriggerBtn}
+                onClick={toggleNotifPopover}
+                aria-label={isAr ? 'الإشعارات' : 'Notifications'}
+                aria-expanded={notifOpen}
+                title={isAr ? 'الإشعارات' : 'Notifications'}
+              >
+                <Bell size={16} aria-hidden="true" />
+                {unreadCount > 0 && (
+                  <span className={styles.notifBadge} aria-label={`${unreadCount} unread`}>
+                    {unreadCount > 9 ? '9+' : unreadCount}
+                  </span>
+                )}
+              </button>
+
+              {notifOpen && (
+                <div className={styles.notifPopover} role="dialog" aria-label={isAr ? 'الإشعارات' : 'Notifications'}>
+                  <div className={styles.notifPopoverHead}>
+                    <span>{isAr ? 'إشعارات سير العمل' : 'Workflow notifications'}</span>
+                    <button
+                      type="button"
+                      className={styles.notifRefreshBtn}
+                      onClick={() => void loadNotifications()}
+                      aria-label={isAr ? 'تحديث' : 'Refresh'}
+                    >
+                      <RefreshCw size={13} />
+                    </button>
+                  </div>
+                  <div className={styles.notifPopoverBody}>
+                    {notifLoading ? (
+                      <div className={styles.notifEmpty}>{isAr ? 'جارٍ التحميل...' : 'Loading...'}</div>
+                    ) : notifError ? (
+                      <div className={styles.notifEmpty}>{notifError}</div>
+                    ) : notifications.length === 0 ? (
+                      <div className={styles.notifEmpty}>
+                        {isAr ? 'لا توجد إشعارات حالياً.' : 'No notifications right now.'}
+                      </div>
+                    ) : (
+                      notifications.slice(0, 12).map((n) => (
+                        <button
+                          key={n.id}
+                          type="button"
+                          className={`${styles.notifItem} ${!n.read ? styles.notifItemUnread : ''}`}
+                          onClick={() => handleNotificationClick(n)}
+                        >
+                          <div className={styles.notifItemTitle}>{n.title}</div>
+                          <div className={styles.notifItemMsg}>{n.message}</div>
+                          <div className={styles.notifItemTime}>
+                            {new Date(n.createdAtUtc).toLocaleString()}
+                          </div>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
 
             <ThemeSwitcher lang={lang} value={themeMode} onChange={onChangeTheme} />
             <Button variant="secondary" size="sm" onClick={onToggleLang}>
@@ -606,7 +899,7 @@ export function Layout({
                   style={{
                     position: 'absolute',
                     top: 'calc(100% + 6px)',
-                    right: 0,
+                    insetInlineEnd: 0,
                     minWidth: 200,
                     backgroundColor: 'var(--color-surface)',
                     border: '1px solid var(--color-border)',
@@ -632,7 +925,7 @@ export function Layout({
                       background: 'none',
                       border: 'none',
                       borderRadius: 4,
-                      textAlign: 'left',
+                      textAlign: 'start',
                       fontSize: 13,
                       cursor: 'pointer',
                       color: 'var(--color-text)',
@@ -656,7 +949,7 @@ export function Layout({
                       background: 'none',
                       border: 'none',
                       borderRadius: 4,
-                      textAlign: 'left',
+                      textAlign: 'start',
                       fontSize: 13,
                       cursor: 'pointer',
                       color: 'var(--color-text)',
@@ -682,7 +975,7 @@ export function Layout({
                       background: 'none',
                       border: 'none',
                       borderRadius: 4,
-                      textAlign: 'left',
+                      textAlign: 'start',
                       fontSize: 13,
                       cursor: 'pointer',
                       color: 'var(--color-danger)',
@@ -709,3 +1002,117 @@ export function Layout({
     </div>
   );
 }
+
+function dotClassForStatus(status: ConnectionHealthState): string {
+  if (status === 'connected') return styles.dotConnected;
+  if (status === 'degraded') return styles.dotDegraded;
+  if (status === 'error') return styles.dotError;
+  return styles.dotOff;
+}
+
+function formatChipLabel(label: string, isAr: boolean): string {
+  if (!isAr) return label;
+  if (label === 'Redis cache') return 'ذاكرة Redis المؤقتة';
+  if (label === 'Memory') return 'الذاكرة';
+  return label;
+}
+
+function formatStateText(
+  status: ConnectionHealthState,
+  isAr: boolean,
+  stateLabel?: string,
+): string {
+  if (stateLabel === 'Cache off') return isAr ? 'التخزين المؤقت متوقف' : 'Cache off';
+  if (status === 'connected') return isAr ? 'متصل' : 'Connected';
+  if (status === 'degraded') return isAr ? 'بطيء' : 'Slow';
+  if (status === 'error') return isAr ? 'خطأ' : 'Error';
+  return isAr ? 'غير مهيأ' : 'Not configured';
+}
+
+function HeaderConnectionDots({
+  isAr,
+  status,
+  onOpenConnections,
+}: {
+  isAr: boolean;
+  status: LiveConnectionsStatusDTO;
+  onOpenConnections: () => void;
+}) {
+  const db = status.primaryDb;
+  const cache = status.cache;
+  const cacheEnabled = status.items?.redis?.enabled !== false && cache.stateLabel !== 'Cache off';
+  const dbEngine = formatChipLabel(db.label, isAr);
+  const cacheEngine = formatChipLabel(cache.label, isAr);
+  const dbState = formatStateText(db.status, isAr, db.stateLabel);
+  const cacheState = formatStateText(cache.status, isAr, cache.stateLabel);
+
+  const dbTitle = `${dbEngine}: ${dbState}${db.databaseName ? ` · ${db.databaseName}` : ''}${db.latencyMs != null ? ` · ${db.latencyMs}ms` : ''}`;
+  const cacheTitle = `${cacheEngine}: ${cacheState}${cache.latencyMs != null ? ` · ${cache.latencyMs}ms` : ''}${cache.hitRate != null && cacheEnabled ? ` · ${cache.hitRate}% hit` : ''}`;
+  const combinedTitle = `${dbTitle} | ${cacheTitle}`;
+
+  return (
+    <div className={styles.connDotsWrap}>
+      <button
+        type="button"
+        className={styles.connDotsTrigger}
+        onClick={onOpenConnections}
+        title={combinedTitle}
+        aria-label={combinedTitle}
+        data-testid="header-connection-dots"
+      >
+        <span className={styles.connDotPair}>
+          <span className={`${styles.connDot} ${dotClassForStatus(db.status)}`} aria-hidden="true" />
+          <span className={`${styles.connDot} ${dotClassForStatus(cache.status)}`} aria-hidden="true" />
+        </span>
+      </button>
+
+      <div className={styles.connTooltip} role="tooltip">
+        <div className={styles.connTooltipRow}>
+          <span className={`${styles.connDot} ${dotClassForStatus(db.status)}`} style={{ marginTop: 4 }} aria-hidden="true" />
+          <div className={styles.connTooltipText}>
+            <span className={styles.connTooltipTitle}>
+              {dbEngine} · {dbState}
+              {db.live ? (isAr ? ' · مباشر' : ' · Live') : ''}
+            </span>
+            <span className={styles.connTooltipSub}>
+              {[
+                db.databaseName,
+                db.latencyMs != null ? `${db.latencyMs} ms` : null,
+                db.serverVersion,
+                db.status === 'error' && db.errorType ? db.errorType : null,
+                db.usingFallback ? (isAr ? 'وضع احتياطي' : 'Using fallback') : null,
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </span>
+          </div>
+        </div>
+
+        <div className={styles.connTooltipRow}>
+          <span className={`${styles.connDot} ${dotClassForStatus(cache.status)}`} style={{ marginTop: 4 }} aria-hidden="true" />
+          <div className={styles.connTooltipText}>
+            <span className={styles.connTooltipTitle}>
+              {cacheEngine} · {cacheState}
+              {cache.live ? (isAr ? ' · مباشر' : ' · Live') : ''}
+            </span>
+            <span className={styles.connTooltipSub}>
+              {cacheEnabled
+                ? [
+                    cache.latencyMs != null ? `${cache.latencyMs} ms` : null,
+                    cache.hitRate != null ? `${cache.hitRate}% ${isAr ? 'إصابة' : 'hit rate'}` : null,
+                    cache.status === 'error' && cache.errorType ? cache.errorType : null,
+                    cache.usingFallback ? (isAr ? 'وضع احتياطي' : 'Using fallback') : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ') || (isAr ? 'جارٍ التهيئة' : 'Initializing')
+                : isAr
+                  ? 'التخزين المؤقت متوقف'
+                  : 'Cache off'}
+            </span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+

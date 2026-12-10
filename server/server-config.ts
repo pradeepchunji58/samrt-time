@@ -4,21 +4,53 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { FieldCipher } from './crypto.ts';
+import type { ConnectionFailureType, ConnectionTestStep } from './modules/cache.ts';
 
 export type DbAdapterKind = 'memory' | 'mongo' | 'mysql' | 'postgres';
 
-export type ConnectionHealthState = 'connected' | 'not_configured' | 'error';
+export type ConnectionItemKey = 'mongo' | 'postgres' | 'mysql' | 'memory' | 'redis' | 'google_sheets';
+
+export type ConnectionHealthState = 'connected' | 'degraded' | 'not_configured' | 'error';
 
 export interface ConnectionTestTelemetry {
   status: ConnectionHealthState;
   latencyMs?: number | null;
   testedAtUtc?: string;
   message?: string;
+  errorType?: ConnectionFailureType;
+  advice?: string;
+  serverVersion?: string;
+  steps?: ConnectionTestStep[];
+}
+
+export interface ItemCheckHistoryEntry {
+  checkedAtUtc: string;
+  status: ConnectionHealthState;
+  latencyMs: number | null;
+  message: string;
+  errorType?: ConnectionFailureType;
+  source: 'manual' | 'background' | 'switch';
+  serverVersion?: string;
+}
+
+export interface MobilePackageInfo {
+  version: string;
+  buildNumber: number;
+  zipFileName: string;
+  apkFileName: string;
+  apkIncluded: boolean;
+  sha256: string;
+  sizeBytes: number;
+  publicAppUrl: string;
+  minimumAndroidVersion: string;
+  minimumAppVersion: string;
+  builtAtUtc: string;
 }
 
 export interface StoredServerConfig {
   setupLocked: boolean;
   dbAdapter: DbAdapterKind;
+  previousDbAdapter?: DbAdapterKind;
   mongoDb: string;
   mongoUriEncrypted?: string;
   mysqlHost?: string;
@@ -33,7 +65,10 @@ export interface StoredServerConfig {
   postgresUser?: string;
   postgresPasswordEncrypted?: string;
   postgresUriEncrypted?: string;
+  postgresDirectUriEncrypted?: string;
   postgresTls?: boolean;
+  postgresAllowSelfSigned?: boolean;
+  postgresMaxConnections?: number;
   redisEnabled?: boolean;
   redisHost?: string;
   redisPort?: number;
@@ -41,17 +76,22 @@ export interface StoredServerConfig {
   redisPasswordEncrypted?: string;
   redisUrlEncrypted?: string;
   redisTls?: boolean;
+  redisAllowSelfSigned?: boolean;
   sheetsEnabled?: boolean;
   sheetsSpreadsheetId?: string;
   sheetsServiceAccountEmail?: string;
   sheetsPrivateKeyEncrypted?: string;
   sheetsTabPrefix?: string;
   sheetsSyncIntervalMinutes?: number;
+  publicAppUrl?: string;
+  mobilePackageInfo?: MobilePackageInfo;
   lastTests?: {
     database?: ConnectionTestTelemetry;
     redis?: ConnectionTestTelemetry;
     googleSheets?: ConnectionTestTelemetry;
   };
+  itemTests?: Partial<Record<ConnectionItemKey, ConnectionTestTelemetry>>;
+  itemHistories?: Partial<Record<ConnectionItemKey, ItemCheckHistoryEntry[]>>;
   smtpPasswordsEncrypted?: Record<string, string>;
   updatedAtUtc: string;
 }
@@ -59,6 +99,7 @@ export interface StoredServerConfig {
 export interface PublicServerConfigStatus {
   setupLocked: boolean;
   dbAdapter: DbAdapterKind;
+  previousDbAdapter?: DbAdapterKind;
   mongoDb: string;
   hasMongoUri: boolean;
   uriMasked?: string;
@@ -75,7 +116,11 @@ export interface PublicServerConfigStatus {
   postgresHasPassword: boolean;
   postgresHasUri: boolean;
   postgresUriMasked?: string;
+  postgresHasDirectUri: boolean;
+  postgresDirectUriMasked?: string;
   postgresTls?: boolean;
+  postgresAllowSelfSigned: boolean;
+  postgresMaxConnections?: number;
   redisEnabled: boolean;
   redisHost?: string;
   redisPort?: number;
@@ -84,12 +129,15 @@ export interface PublicServerConfigStatus {
   redisHasUrl: boolean;
   redisUrlMasked?: string;
   redisTls?: boolean;
+  redisAllowSelfSigned: boolean;
   sheetsEnabled: boolean;
   sheetsSpreadsheetId?: string;
   sheetsServiceAccountEmail?: string;
   sheetsHasPrivateKey: boolean;
   sheetsTabPrefix?: string;
   sheetsSyncIntervalMinutes: number;
+  publicAppUrl?: string;
+  mobilePackageInfo?: MobilePackageInfo;
   envOverrides: {
     database: boolean;
     redis: boolean;
@@ -100,6 +148,8 @@ export interface PublicServerConfigStatus {
     redis?: ConnectionTestTelemetry;
     googleSheets?: ConnectionTestTelemetry;
   };
+  itemTests: Partial<Record<ConnectionItemKey, ConnectionTestTelemetry>>;
+  itemHistories: Partial<Record<ConnectionItemKey, ItemCheckHistoryEntry[]>>;
 }
 
 export function loadOrCreateServerKey(envKey: string | undefined, keyFilePath: string): Buffer {
@@ -187,6 +237,19 @@ function normalizeAdapterKind(raw: unknown): DbAdapterKind {
   return 'memory';
 }
 
+export function normalizePublicAppUrlInput(raw: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    if (!parsed.hostname) return '';
+    return parsed.origin + (parsed.pathname && parsed.pathname !== '/' ? parsed.pathname.replace(/\/+$/, '') : '');
+  } catch {
+    return '';
+  }
+}
+
 export class ServerConfigStore {
   private filePath: string;
   private cipher: FieldCipher;
@@ -198,6 +261,7 @@ export class ServerConfigStore {
     this.data = {
       setupLocked: false,
       dbAdapter: detectEnvAdapter(),
+      previousDbAdapter: undefined,
       mongoDb: process.env.DB_NAME?.trim() || process.env.MONGODB_DB?.trim() || 'smart_attendance',
       mysqlHost: process.env.MYSQL_HOST?.trim() || '',
       mysqlPort: Number(process.env.MYSQL_PORT || 3306) || 3306,
@@ -209,15 +273,21 @@ export class ServerConfigStore {
       postgresDatabase: process.env.POSTGRES_DATABASE?.trim() || process.env.POSTGRES_DB?.trim() || 'smart_attendance',
       postgresUser: process.env.POSTGRES_USER?.trim() || '',
       postgresTls: process.env.POSTGRES_TLS === 'true',
+      postgresAllowSelfSigned: process.env.POSTGRES_ALLOW_SELF_SIGNED === 'true',
+      postgresMaxConnections: Number(process.env.PG_POOL_MAX || 10) || 10,
       redisEnabled: Boolean(process.env.REDIS_URL?.trim() || process.env.REDIS_HOST?.trim()),
       redisHost: process.env.REDIS_HOST?.trim() || '',
       redisPort: Number(process.env.REDIS_PORT || 6379) || 6379,
       redisDb: Number(process.env.REDIS_DB || 0) || 0,
       redisTls: process.env.REDIS_TLS === 'true',
+      redisAllowSelfSigned: process.env.REDIS_ALLOW_SELF_SIGNED === 'true',
       sheetsEnabled: false,
       sheetsTabPrefix: 'SA_',
       sheetsSyncIntervalMinutes: 15,
+      publicAppUrl: normalizePublicAppUrlInput(process.env.PUBLIC_APP_URL || process.env.APP_URL || '') || undefined,
       lastTests: {},
+      itemTests: {},
+      itemHistories: {},
       smtpPasswordsEncrypted: {},
       updatedAtUtc: new Date().toISOString(),
     };
@@ -229,6 +299,7 @@ export class ServerConfigStore {
           ...this.data,
           setupLocked: Boolean(parsed.setupLocked),
           dbAdapter: process.env.DB_ADAPTER ? detectEnvAdapter() : parsedAdapter,
+          previousDbAdapter: parsed.previousDbAdapter ? normalizeAdapterKind(parsed.previousDbAdapter) : undefined,
           mongoDb: typeof parsed.mongoDb === 'string' && parsed.mongoDb.trim() ? parsed.mongoDb.trim() : this.data.mongoDb,
           mongoUriEncrypted: typeof parsed.mongoUriEncrypted === 'string' ? parsed.mongoUriEncrypted : undefined,
           mysqlHost: typeof parsed.mysqlHost === 'string' ? parsed.mysqlHost : this.data.mysqlHost,
@@ -252,7 +323,17 @@ export class ServerConfigStore {
             typeof parsed.postgresPasswordEncrypted === 'string' ? parsed.postgresPasswordEncrypted : undefined,
           postgresUriEncrypted:
             typeof parsed.postgresUriEncrypted === 'string' ? parsed.postgresUriEncrypted : undefined,
+          postgresDirectUriEncrypted:
+            typeof parsed.postgresDirectUriEncrypted === 'string' ? parsed.postgresDirectUriEncrypted : undefined,
           postgresTls: typeof parsed.postgresTls === 'boolean' ? parsed.postgresTls : this.data.postgresTls,
+          postgresAllowSelfSigned:
+            typeof parsed.postgresAllowSelfSigned === 'boolean'
+              ? parsed.postgresAllowSelfSigned
+              : this.data.postgresAllowSelfSigned,
+          postgresMaxConnections:
+            typeof parsed.postgresMaxConnections === 'number' && parsed.postgresMaxConnections >= 1
+              ? parsed.postgresMaxConnections
+              : this.data.postgresMaxConnections,
           redisEnabled: typeof parsed.redisEnabled === 'boolean' ? parsed.redisEnabled : this.data.redisEnabled,
           redisHost: typeof parsed.redisHost === 'string' ? parsed.redisHost : this.data.redisHost,
           redisPort: typeof parsed.redisPort === 'number' && parsed.redisPort > 0 ? parsed.redisPort : this.data.redisPort,
@@ -262,6 +343,8 @@ export class ServerConfigStore {
           redisUrlEncrypted:
             typeof parsed.redisUrlEncrypted === 'string' ? parsed.redisUrlEncrypted : undefined,
           redisTls: typeof parsed.redisTls === 'boolean' ? parsed.redisTls : this.data.redisTls,
+          redisAllowSelfSigned:
+            typeof parsed.redisAllowSelfSigned === 'boolean' ? parsed.redisAllowSelfSigned : this.data.redisAllowSelfSigned,
           sheetsEnabled: typeof parsed.sheetsEnabled === 'boolean' ? parsed.sheetsEnabled : this.data.sheetsEnabled,
           sheetsSpreadsheetId:
             typeof parsed.sheetsSpreadsheetId === 'string' ? parsed.sheetsSpreadsheetId : undefined,
@@ -277,7 +360,17 @@ export class ServerConfigStore {
             typeof parsed.sheetsSyncIntervalMinutes === 'number' && parsed.sheetsSyncIntervalMinutes >= 1
               ? parsed.sheetsSyncIntervalMinutes
               : this.data.sheetsSyncIntervalMinutes,
+          publicAppUrl:
+            typeof parsed.publicAppUrl === 'string' && parsed.publicAppUrl.trim()
+              ? normalizePublicAppUrlInput(parsed.publicAppUrl) || this.data.publicAppUrl
+              : this.data.publicAppUrl,
+          mobilePackageInfo:
+            parsed.mobilePackageInfo && typeof parsed.mobilePackageInfo === 'object'
+              ? parsed.mobilePackageInfo
+              : undefined,
           lastTests: parsed.lastTests && typeof parsed.lastTests === 'object' ? parsed.lastTests : {},
+          itemTests: parsed.itemTests && typeof parsed.itemTests === 'object' ? parsed.itemTests : {},
+          itemHistories: parsed.itemHistories && typeof parsed.itemHistories === 'object' ? parsed.itemHistories : {},
           smtpPasswordsEncrypted:
             parsed.smtpPasswordsEncrypted && typeof parsed.smtpPasswordsEncrypted === 'object'
               ? parsed.smtpPasswordsEncrypted
@@ -340,17 +433,23 @@ export class ServerConfigStore {
 
   getDecryptedPostgresConfig(): {
     uri: string;
+    directUri: string;
     host: string;
     port: number;
     database: string;
     user: string;
     password: string;
     tls: boolean;
+    allowSelfSigned: boolean;
+    maxConnections: number;
   } {
     const envUri = process.env.DATABASE_URL?.trim() || process.env.POSTGRES_URI?.trim() || '';
     const storedUri = this.safeDecrypt(this.data.postgresUriEncrypted);
+    const envDirectUri = process.env.POSTGRES_DIRECT_URI?.trim() || '';
+    const storedDirectUri = this.safeDecrypt(this.data.postgresDirectUriEncrypted);
     return {
       uri: envUri || storedUri,
+      directUri: envDirectUri || storedDirectUri,
       host: process.env.POSTGRES_HOST?.trim() || this.data.postgresHost?.trim() || '',
       port: Number(process.env.POSTGRES_PORT || 0) || this.data.postgresPort || 5432,
       database:
@@ -361,6 +460,9 @@ export class ServerConfigStore {
       user: process.env.POSTGRES_USER?.trim() || this.data.postgresUser?.trim() || '',
       password: process.env.POSTGRES_PASSWORD || this.safeDecrypt(this.data.postgresPasswordEncrypted),
       tls: process.env.POSTGRES_TLS === 'true' || Boolean(this.data.postgresTls),
+      allowSelfSigned:
+        process.env.POSTGRES_ALLOW_SELF_SIGNED === 'true' || Boolean(this.data.postgresAllowSelfSigned),
+      maxConnections: Number(process.env.PG_POOL_MAX || 0) || this.data.postgresMaxConnections || 10,
     };
   }
 
@@ -372,6 +474,7 @@ export class ServerConfigStore {
     db: number;
     password: string;
     tls: boolean;
+    allowSelfSigned: boolean;
   } | null {
     const envUrl = process.env.REDIS_URL?.trim() || '';
     const envHost = process.env.REDIS_HOST?.trim() || '';
@@ -388,6 +491,8 @@ export class ServerConfigStore {
       db: Number(process.env.REDIS_DB ?? this.data.redisDb ?? 0) || 0,
       password: process.env.REDIS_PASSWORD || this.safeDecrypt(this.data.redisPasswordEncrypted),
       tls: process.env.REDIS_TLS === 'true' || Boolean(this.data.redisTls),
+      allowSelfSigned:
+        process.env.REDIS_ALLOW_SELF_SIGNED === 'true' || Boolean(this.data.redisAllowSelfSigned),
     };
   }
 
@@ -434,6 +539,7 @@ export class ServerConfigStore {
     return {
       setupLocked: this.data.setupLocked,
       dbAdapter: this.getActiveAdapter(),
+      previousDbAdapter: this.data.previousDbAdapter,
       mongoDb: mongo.mongoDb,
       hasMongoUri: Boolean(mongo.mongoUri),
       uriMasked: mongo.mongoUri ? maskConnectionUri(mongo.mongoUri) : undefined,
@@ -450,7 +556,11 @@ export class ServerConfigStore {
       postgresHasPassword: Boolean(pg.password),
       postgresHasUri: Boolean(pg.uri),
       postgresUriMasked: pg.uri ? maskConnectionUri(pg.uri) : undefined,
+      postgresHasDirectUri: Boolean(pg.directUri),
+      postgresDirectUriMasked: pg.directUri ? maskConnectionUri(pg.directUri) : undefined,
       postgresTls: pg.tls,
+      postgresAllowSelfSigned: pg.allowSelfSigned,
+      postgresMaxConnections: pg.maxConnections,
       redisEnabled: Boolean(envRedisOverride || this.data.redisEnabled),
       redisHost: process.env.REDIS_HOST?.trim() || this.data.redisHost || '',
       redisPort: Number(process.env.REDIS_PORT || 0) || this.data.redisPort || 6379,
@@ -459,19 +569,61 @@ export class ServerConfigStore {
       redisHasUrl: Boolean(redisUrl),
       redisUrlMasked: redisUrl ? maskConnectionUri(redisUrl) : undefined,
       redisTls: process.env.REDIS_TLS === 'true' || Boolean(this.data.redisTls),
+      redisAllowSelfSigned:
+        process.env.REDIS_ALLOW_SELF_SIGNED === 'true' || Boolean(this.data.redisAllowSelfSigned),
       sheetsEnabled: sheets.enabled,
       sheetsSpreadsheetId: sheets.spreadsheetId,
       sheetsServiceAccountEmail: sheets.serviceAccountEmail,
       sheetsHasPrivateKey: Boolean(sheets.privateKeyJson),
       sheetsTabPrefix: sheets.tabPrefix,
       sheetsSyncIntervalMinutes: sheets.syncIntervalMinutes,
+      publicAppUrl: this.getPublicAppUrl() || undefined,
+      mobilePackageInfo: this.data.mobilePackageInfo,
       envOverrides: {
         database: envDbOverride,
         redis: envRedisOverride,
         googleSheets: envSheetsOverride,
       },
       lastTests: this.data.lastTests ?? {},
+      itemTests: this.data.itemTests ?? {},
+      itemHistories: this.data.itemHistories ?? {},
     };
+  }
+
+  getPublicAppUrl(fallbackOrigin?: string): string {
+    const stored = normalizePublicAppUrlInput(this.data.publicAppUrl || '');
+    if (stored) return stored;
+    const fromEnv = normalizePublicAppUrlInput(process.env.PUBLIC_APP_URL || process.env.APP_URL || '');
+    if (fromEnv) return fromEnv;
+    return normalizePublicAppUrlInput(fallbackOrigin || '');
+  }
+
+  setPublicAppUrl(rawUrl: string): string {
+    const clean = rawUrl.trim();
+    if (!clean) {
+      this.data.publicAppUrl = undefined;
+      this.data.updatedAtUtc = new Date().toISOString();
+      this.persist();
+      return '';
+    }
+    const normalized = normalizePublicAppUrlInput(clean);
+    if (!normalized) {
+      throw new Error('PUBLIC_APP_URL must be a valid http:// or https:// URL');
+    }
+    this.data.publicAppUrl = normalized;
+    this.data.updatedAtUtc = new Date().toISOString();
+    this.persist();
+    return normalized;
+  }
+
+  getMobilePackageInfo(): MobilePackageInfo | null {
+    return this.data.mobilePackageInfo ?? null;
+  }
+
+  saveMobilePackageInfo(info: MobilePackageInfo): void {
+    this.data.mobilePackageInfo = info;
+    this.data.updatedAtUtc = new Date().toISOString();
+    this.persist();
   }
 
   saveDatabaseConfig(opts: {
@@ -485,15 +637,27 @@ export class ServerConfigStore {
     mysqlPassword?: string;
     mysqlTls?: boolean;
     postgresUri?: string;
+    postgresDirectUri?: string;
     postgresHost?: string;
     postgresPort?: number;
     postgresDatabase?: string;
     postgresUser?: string;
     postgresPassword?: string;
     postgresTls?: boolean;
+    postgresAllowSelfSigned?: boolean;
+    postgresMaxConnections?: number;
     lockSetup?: boolean;
+    setActiveAdapter?: boolean;
+    recordPreviousAdapter?: DbAdapterKind;
   }): void {
-    this.data.dbAdapter = normalizeAdapterKind(opts.adapter);
+    const nextAdapter = normalizeAdapterKind(opts.adapter);
+    if (opts.setActiveAdapter) {
+      const prev = opts.recordPreviousAdapter ?? this.data.dbAdapter;
+      if (prev && prev !== nextAdapter) {
+        this.data.previousDbAdapter = prev;
+      }
+      this.data.dbAdapter = nextAdapter;
+    }
     if (opts.mongoDb && opts.mongoDb.trim()) {
       this.data.mongoDb = opts.mongoDb.trim();
     }
@@ -521,6 +685,9 @@ export class ServerConfigStore {
     if (typeof opts.postgresUri === 'string' && opts.postgresUri.trim()) {
       this.data.postgresUriEncrypted = this.cipher.encrypt(opts.postgresUri.trim());
     }
+    if (typeof opts.postgresDirectUri === 'string' && opts.postgresDirectUri.trim()) {
+      this.data.postgresDirectUriEncrypted = this.cipher.encrypt(opts.postgresDirectUri.trim());
+    }
     if (typeof opts.postgresHost === 'string' && opts.postgresHost.trim()) {
       this.data.postgresHost = opts.postgresHost.trim();
     }
@@ -539,6 +706,12 @@ export class ServerConfigStore {
     if (typeof opts.postgresTls === 'boolean') {
       this.data.postgresTls = opts.postgresTls;
     }
+    if (typeof opts.postgresAllowSelfSigned === 'boolean') {
+      this.data.postgresAllowSelfSigned = opts.postgresAllowSelfSigned;
+    }
+    if (typeof opts.postgresMaxConnections === 'number' && opts.postgresMaxConnections >= 1 && opts.postgresMaxConnections <= 50) {
+      this.data.postgresMaxConnections = Math.floor(opts.postgresMaxConnections);
+    }
     if (opts.lockSetup) {
       this.data.setupLocked = true;
     }
@@ -554,6 +727,7 @@ export class ServerConfigStore {
     db?: number;
     password?: string;
     tls?: boolean;
+    allowSelfSigned?: boolean;
   }): void {
     if (typeof opts.enabled === 'boolean') {
       this.data.redisEnabled = opts.enabled;
@@ -577,6 +751,9 @@ export class ServerConfigStore {
     }
     if (typeof opts.tls === 'boolean') {
       this.data.redisTls = opts.tls;
+    }
+    if (typeof opts.allowSelfSigned === 'boolean') {
+      this.data.redisAllowSelfSigned = opts.allowSelfSigned;
     }
     this.data.updatedAtUtc = new Date().toISOString();
     this.persist();
@@ -606,20 +783,45 @@ export class ServerConfigStore {
     this.persist();
   }
 
-  clearServiceConfig(service: 'database' | 'redis' | 'google_sheets'): void {
+  clearServiceConfig(
+    service: 'database' | 'redis' | 'google_sheets',
+    adapter?: DbAdapterKind,
+  ): void {
     if (service === 'database') {
-      this.data.dbAdapter = 'memory';
-      this.data.mongoUriEncrypted = undefined;
-      this.data.mysqlHost = '';
-      this.data.mysqlUser = '';
-      this.data.mysqlPasswordEncrypted = undefined;
-      this.data.mysqlTls = false;
-      this.data.postgresHost = '';
-      this.data.postgresUser = '';
-      this.data.postgresPasswordEncrypted = undefined;
-      this.data.postgresUriEncrypted = undefined;
-      this.data.postgresTls = false;
-      if (this.data.lastTests) delete this.data.lastTests.database;
+      const clearAll = !adapter;
+      if (clearAll || adapter === 'mongo') {
+        this.data.mongoUriEncrypted = undefined;
+        this.data.mongoDb = 'smart_attendance';
+        if (this.data.itemTests) delete this.data.itemTests.mongo;
+        if (this.data.itemHistories) delete this.data.itemHistories.mongo;
+      }
+      if (clearAll || adapter === 'mysql') {
+        this.data.mysqlHost = '';
+        this.data.mysqlUser = '';
+        this.data.mysqlDatabase = 'time_db';
+        this.data.mysqlPasswordEncrypted = undefined;
+        this.data.mysqlTls = false;
+        if (this.data.itemTests) delete this.data.itemTests.mysql;
+        if (this.data.itemHistories) delete this.data.itemHistories.mysql;
+      }
+      if (clearAll || adapter === 'postgres') {
+        this.data.postgresHost = '';
+        this.data.postgresUser = '';
+        this.data.postgresDatabase = 'smart_attendance';
+        this.data.postgresPasswordEncrypted = undefined;
+        this.data.postgresUriEncrypted = undefined;
+        this.data.postgresDirectUriEncrypted = undefined;
+        this.data.postgresTls = false;
+        this.data.postgresAllowSelfSigned = false;
+        this.data.postgresMaxConnections = 10;
+        if (this.data.itemTests) delete this.data.itemTests.postgres;
+        if (this.data.itemHistories) delete this.data.itemHistories.postgres;
+      }
+      if (clearAll || this.data.dbAdapter === adapter) {
+        this.data.dbAdapter = 'memory';
+        this.data.previousDbAdapter = undefined;
+        if (this.data.lastTests) delete this.data.lastTests.database;
+      }
     } else if (service === 'redis') {
       this.data.redisEnabled = false;
       this.data.redisHost = '';
@@ -628,13 +830,18 @@ export class ServerConfigStore {
       this.data.redisPasswordEncrypted = undefined;
       this.data.redisUrlEncrypted = undefined;
       this.data.redisTls = false;
+      this.data.redisAllowSelfSigned = false;
       if (this.data.lastTests) delete this.data.lastTests.redis;
+      if (this.data.itemTests) delete this.data.itemTests.redis;
+      if (this.data.itemHistories) delete this.data.itemHistories.redis;
     } else if (service === 'google_sheets') {
       this.data.sheetsEnabled = false;
       this.data.sheetsSpreadsheetId = '';
       this.data.sheetsServiceAccountEmail = '';
       this.data.sheetsPrivateKeyEncrypted = undefined;
       if (this.data.lastTests) delete this.data.lastTests.googleSheets;
+      if (this.data.itemTests) delete this.data.itemTests.google_sheets;
+      if (this.data.itemHistories) delete this.data.itemHistories.google_sheets;
     }
     this.data.updatedAtUtc = new Date().toISOString();
     this.persist();
@@ -643,11 +850,44 @@ export class ServerConfigStore {
   recordConnectionTest(
     service: 'database' | 'redis' | 'googleSheets',
     telemetry: ConnectionTestTelemetry,
+    itemKey?: ConnectionItemKey,
+    historySource?: 'manual' | 'background' | 'switch' | 'skip',
   ): void {
     if (!this.data.lastTests) this.data.lastTests = {};
     this.data.lastTests[service] = telemetry;
+    if (itemKey) {
+      this.recordItemTelemetry(itemKey, telemetry, historySource);
+    }
     this.data.updatedAtUtc = new Date().toISOString();
     this.persist();
+  }
+
+  recordItemTelemetry(
+    itemKey: ConnectionItemKey,
+    telemetry: ConnectionTestTelemetry,
+    historySource: 'manual' | 'background' | 'switch' | 'skip' = 'manual',
+    persistImmediately = false,
+  ): void {
+    if (!this.data.itemTests) this.data.itemTests = {};
+    this.data.itemTests[itemKey] = telemetry;
+    if (historySource !== 'skip') {
+      if (!this.data.itemHistories) this.data.itemHistories = {};
+      const existing = Array.isArray(this.data.itemHistories[itemKey]) ? this.data.itemHistories[itemKey]! : [];
+      const entry: ItemCheckHistoryEntry = {
+        checkedAtUtc: telemetry.testedAtUtc || new Date().toISOString(),
+        status: telemetry.status,
+        latencyMs: telemetry.latencyMs ?? null,
+        message: telemetry.message || telemetry.status,
+        ...(telemetry.errorType ? { errorType: telemetry.errorType } : {}),
+        source: historySource,
+        ...(telemetry.serverVersion ? { serverVersion: telemetry.serverVersion } : {}),
+      };
+      this.data.itemHistories[itemKey] = [entry, ...existing].slice(0, 10);
+    }
+    if (persistImmediately) {
+      this.data.updatedAtUtc = new Date().toISOString();
+      this.persist();
+    }
   }
 
   saveSmtpPassword(companySlug: string, password: string): void {
