@@ -22,7 +22,9 @@ import { PayrollReportsPage } from '../pages/ReportsAndAccessPages';
 import { RolesPermissionsPage } from '../pages/settings/RolesPermissionsPage';
 import { DocumentVaultPage } from '../pages/settings/DocumentVaultPage';
 import { DataConnectionsPage } from '../pages/settings/DataConnectionsPage';
+import { MobileApplicationPage } from '../pages/settings/MobileApplicationPage';
 import { MobileEmulatorPage } from '../pages/settings/MobileEmulatorPage';
+import { ManagementPresentationPage } from '../pages/ManagementPresentationPage';
 import { ShiftsPage } from '../pages/attendance/ShiftsPage';
 import { ShiftRosterPage } from '../pages/attendance/ShiftRosterPage';
 import { AttendanceAppealsPage } from '../pages/attendance/AttendanceAppealsPage';
@@ -222,6 +224,7 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
     <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="attendance" permission="attendance.bulk">
       <BulkAttendancePage
         lang={ctx.lang}
+        userId={ctx.user.userId}
         company={ctx.company}
         workSites={ctx.workSites}
         onClose={() => ctx.onNavigate('/attendance/records')}
@@ -292,7 +295,7 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
   ),
   '/attendance/report': (ctx) => (
     <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="attendance" permission="attendance:report_read">
-      <AttendanceReportPage lang={ctx.lang} workSites={ctx.workSites} />
+      <AttendanceReportPage lang={ctx.lang} workSites={ctx.workSites} employees={ctx.employees} />
     </RouteGuard>
   ),
   '/attendance/time-policy': (ctx) => (
@@ -490,6 +493,17 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
       />
     </RouteGuard>
   ),
+  '/settings/mobile-application': (ctx) => (
+    <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="system" permission="system:updates">
+      <MobileApplicationPage
+        lang={ctx.lang}
+        user={ctx.user}
+        company={ctx.company}
+        onNavigate={ctx.onNavigate}
+        onRefreshWorkspace={() => ctx.onRefresh(ctx.activeCompanyId)}
+      />
+    </RouteGuard>
+  ),
   '/settings/mobile-emulator': (ctx) => (
     <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="companies" permission="mobile_emulator:use">
       <MobileEmulatorPage
@@ -497,6 +511,11 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
         user={ctx.user}
         company={ctx.company}
       />
+    </RouteGuard>
+  ),
+  '/management-presentation': (ctx) => (
+    <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="companies" permission="companies:read">
+      <ManagementPresentationPage lang={ctx.lang} />
     </RouteGuard>
   ),
 
@@ -591,6 +610,7 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
     <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="assets" permission="assets:read">
       <AssetsSystemLogPage
         lang={ctx.lang}
+        userId={ctx.user.userId}
         company={ctx.company}
         onNavigate={ctx.onNavigate}
       />
@@ -613,6 +633,7 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
     <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="audit" permission="audit:read">
       <AuditLogPage
         lang={ctx.lang}
+        userId={ctx.user.userId}
         entries={ctx.auditLogs}
         loading={ctx.loadingData}
         hasMore={ctx.auditHasMore}
@@ -622,7 +643,7 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
   ),
   '/hello': (ctx) => (
     <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="hello" permission="hello:read">
-      <HelloPage lang={ctx.lang} />
+      <HelloPage lang={ctx.lang} userId={ctx.user.userId} />
     </RouteGuard>
   ),
 };

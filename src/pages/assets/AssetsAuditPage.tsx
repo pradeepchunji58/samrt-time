@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { Camera, Download, FileText, Printer, RefreshCw, RotateCcw } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { Camera, CheckCircle2, Download, FileText, Printer, RefreshCw, RotateCcw, XCircle } from 'lucide-react';
 import { api } from '../../api/client';
 import { PdfViewerModal } from '../../components/PdfViewerModal';
 import { CameraQrScannerModal } from '../../components/assets/CameraQrScannerModal';
@@ -10,6 +10,7 @@ import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { SelectField, TextAreaField, TextField } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
+import { Table, type Column } from '../../components/ui/Table';
 import { Tabs } from '../../components/ui/Tabs';
 import type { Lang } from '../../i18n/translations';
 import type {
@@ -350,90 +351,130 @@ export function AssetsAuditPage({ lang, user, company, workSites }: Props) {
         ]}
       />
 
-      <div className={styles.tableWrap}>
-        <table className={styles.table}>
-          <thead>
-            <tr>
-              <th>Tag</th>
-              <th>Description & Serial</th>
-              <th>Project / Location</th>
-              <th>Custodian</th>
-              <th>Verification Status</th>
-              <th>Method / Checked By</th>
-              {canAudit && !isArchivedView && <th>Actions</th>}
-            </tr>
-          </thead>
-          <tbody>
-            {loading ? (
-              <tr>
-                <td colSpan={7} style={{ textAlign: 'center', padding: 24 }}>
-                  {isAr ? 'جارٍ التحميل...' : 'Loading audit entries...'}
-                </td>
-              </tr>
-            ) : items.length === 0 ? (
-              <tr>
-                <td colSpan={7} style={{ textAlign: 'center', padding: 24, color: 'var(--color-text-muted)' }}>
-                  {isAr ? 'لا توجد عناصر.' : 'No entries in this view.'}
-                </td>
-              </tr>
-            ) : (
-              items.map((item) => (
-                <tr key={item.id}>
-                  <td><strong>{item.assetTag}</strong></td>
-                  <td>
-                    <div>{item.description}</div>
-                    <div className={styles.mutedText}>{item.serialNumber || '—'}</div>
-                  </td>
-                  <td>{item.projectName || '—'}{item.locationName ? ` · ${item.locationName}` : ''}</td>
-                  <td>{item.custodianName || '—'}</td>
-                  <td>
-                    <span
-                      className={styles.statusBadge}
-                      style={assetBadgeStyle(item.status === 'verified' ? 'emerald' : item.status === 'not_found' ? 'red' : 'amber')}
-                    >
-                      {item.status}
-                    </span>
-                    {item.verifiedCondition && <div className={styles.mutedText}>Cond: {item.verifiedCondition}</div>}
-                  </td>
-                  <td>
-                    <div>{item.checkedByName || '—'}</div>
-                    {item.checkedAtUtc && (
-                      <div className={styles.mutedText}>
-                        {item.scanMethod} · {formatDateShort(item.checkedAtUtc)}
-                      </div>
-                    )}
-                  </td>
-                  {canAudit && !isArchivedView && (
-                    <td>
-                      <div className={styles.actionsRow}>
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          onClick={() => {
-                            setVerifyTarget({ assetId: item.assetId, tag: item.assetTag, condition: item.condition || 'Good' });
-                            setVerifyCondition(item.condition || 'Good');
-                            setVerifyNote(item.note || '');
-                          }}
-                        >
-                          {isAr ? 'تحقق' : 'Verify'}
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="danger"
-                          disabled={busy}
-                          onClick={() => void handleMark(item.assetId, 'not_found', 'manual', item.condition)}
-                        >
-                          Not Found
-                        </Button>
-                      </div>
-                    </td>
+      <Table
+        tableId="assets-audit-entries"
+        userId={user.userId}
+        columns={(() => {
+          const cols: Column<AssetAuditEntryDTO>[] = [
+            {
+              key: 'assetTag',
+              header: 'Tag',
+              filterType: 'text',
+              sortValue: (item) => item.assetTag,
+              render: (item) => <strong>{item.assetTag}</strong>,
+            },
+            {
+              key: 'description',
+              header: 'Description & Serial',
+              filterType: 'text',
+              sortValue: (item) => `${item.description || ''} ${item.serialNumber || ''}`,
+              render: (item) => (
+                <div>
+                  <div>{item.description}</div>
+                  <div className={styles.mutedText}>{item.serialNumber || '—'}</div>
+                </div>
+              ),
+            },
+            {
+              key: 'projectName',
+              header: 'Project / Location',
+              filterType: 'select',
+              filterValue: (item) => item.projectName || '',
+              sortValue: (item) => `${item.projectName || ''} ${item.locationName || ''}`,
+              render: (item) => (
+                <span>
+                  {item.projectName || '—'}
+                  {item.locationName ? ` · ${item.locationName}` : ''}
+                </span>
+              ),
+            },
+            {
+              key: 'custodianName',
+              header: 'Custodian',
+              filterType: 'text',
+              sortValue: (item) => item.custodianName || '',
+              render: (item) => item.custodianName || '—',
+            },
+            {
+              key: 'status',
+              header: 'Verification Status',
+              filterType: 'select',
+              filterValue: (item) => item.status,
+              sortValue: (item) => item.status,
+              render: (item) => (
+                <div>
+                  <span
+                    className={styles.statusBadge}
+                    style={assetBadgeStyle(item.status === 'verified' ? 'emerald' : item.status === 'not_found' ? 'red' : 'amber')}
+                  >
+                    {item.status}
+                  </span>
+                  {item.verifiedCondition && <div className={styles.mutedText}>Cond: {item.verifiedCondition}</div>}
+                </div>
+              ),
+            },
+            {
+              key: 'checkedAtUtc',
+              header: 'Method / Checked By',
+              filterType: 'date',
+              sortType: 'date',
+              sortValue: (item) => item.checkedAtUtc || '',
+              render: (item) => (
+                <div>
+                  <div>{item.checkedByName || '—'}</div>
+                  {item.checkedAtUtc && (
+                    <div className={styles.mutedText}>
+                      {item.scanMethod} · {formatDateShort(item.checkedAtUtc)}
+                    </div>
                   )}
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
+                </div>
+              ),
+            },
+          ];
+          if (canAudit && !isArchivedView) {
+            cols.push({
+              key: 'actions',
+              header: 'Actions',
+              sortable: false,
+              filterType: 'none',
+              render: (item) => (
+                <div className={styles.iconActionGroup}>
+                  <button
+                    type="button"
+                    className={`${styles.iconActionBtn} ${styles.iconActionBtnSuccess}`}
+                    title={isAr ? 'تحقق من الأصل' : 'Verify Asset'}
+                    aria-label={isAr ? `تحقق من ${item.assetTag}` : `Verify ${item.assetTag}`}
+                    onClick={() => {
+                      setVerifyTarget({ assetId: item.assetId, tag: item.assetTag, condition: item.condition || 'Good' });
+                      setVerifyCondition(item.condition || 'Good');
+                      setVerifyNote(item.note || '');
+                    }}
+                  >
+                    <CheckCircle2 size={15} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className={`${styles.iconActionBtn} ${styles.iconActionBtnDanger}`}
+                    disabled={busy}
+                    title={isAr ? 'غير موجود' : 'Mark Not Found'}
+                    aria-label={isAr ? `تعيين ${item.assetTag} غير موجود` : `Mark ${item.assetTag} Not Found`}
+                    onClick={() => void handleMark(item.assetId, 'not_found', 'manual', item.condition)}
+                  >
+                    <XCircle size={15} aria-hidden="true" />
+                  </button>
+                </div>
+              ),
+            });
+          }
+          return cols;
+        })()}
+        rows={items}
+        rowKey={(item) => item.id}
+        loading={loading}
+        loadingText={isAr ? 'جارٍ التحميل...' : 'Loading audit entries...'}
+        emptyText={isAr ? 'لا توجد عناصر.' : 'No entries in this view.'}
+        searchPlaceholder="Search tag, description, serial, custodian..."
+      />
 
       {/* Manual Verify Modal */}
       <Modal

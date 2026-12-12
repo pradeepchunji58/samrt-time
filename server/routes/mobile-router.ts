@@ -1,10 +1,24 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import type { AppContext } from '../app-context.ts';
 import { hashPassword, sha256Hex, uuidv7, verifyPassword } from '../crypto.ts';
-import { buildZipBuffer, sha256HexBuffer } from '../modules/zip-builder.ts';
-import { normalizePublicAppUrlInput, type MobilePackageInfo } from '../server-config.ts';
+import {
+  DEFAULT_PUBLIC_APP_URL,
+  normalizePublicAppUrlInput,
+} from '../server-config.ts';
+import {
+  fetchAndCountCurrentReleaseZip,
+  makeMobileReleaseCurrent,
+  MINIMUM_ANDROID_VERSION,
+  MINIMUM_MOBILE_APP_VERSION,
+  MOBILE_RELEASE_MAX_BYTES,
+  MOBILE_RELEASE_RETENTION_LIMIT,
+  MobileReleaseError,
+  publishUploadedMobileZip,
+  readPubspecVersion,
+  resolvePublicMobileState,
+  writeMobileAppEnv,
+} from '../modules/mobile-releases.ts';
 import {
   evaluateGeofenceCheck,
   type GeofenceZone,
@@ -80,8 +94,6 @@ export interface MobileRouterDeps {
   requirePermission?: (permission: string) => express.RequestHandler;
 }
 
-const MINIMUM_MOBILE_APP_VERSION = '1.0.0';
-const MINIMUM_ANDROID_VERSION = '6.0 (API 23)';
 const SUPPORTED_LANGUAGES: Array<'en' | 'ar'> = ['en', 'ar'];
 
 function deriveRequestOrigin(req: express.Request): string {
@@ -91,163 +103,63 @@ function deriveRequestOrigin(req: express.Request): string {
   return host ? `${proto}://${host}` : '';
 }
 
-function readPubspecVersion(): { version: string; buildNumber: number } {
-  try {
-    const pubspecPath = path.resolve(process.cwd(), 'mobile/pubspec.yaml');
-    if (fs.existsSync(pubspecPath)) {
-      const content = fs.readFileSync(pubspecPath, 'utf8');
-      const m = content.match(/^version:\s*([0-9]+\.[0-9]+\.[0-9]+)(?:\+([0-9]+))?/m);
-      if (m) {
-        return {
-          version: m[1],
-          buildNumber: Number(m[2] || 1) || 1,
-        };
-      }
-    }
-  } catch {
-    // fallback to defaults
-  }
-  return { version: '1.0.0', buildNumber: 1 };
-}
+function parseMultipartZipUpload(
+  bodyBuf: Buffer,
+  contentType: string,
+): { fileBuffer: Buffer; fileName?: string; version?: string } | null {
+  const match = contentType.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
+  const boundary = match?.[1] || match?.[2];
+  if (!boundary) return null;
 
-export function buildAndWriteMobileZip(
-  ctx: AppContext,
-  opts?: { publicAppUrl?: string; requestOrigin?: string },
-): MobilePackageInfo {
-  const { version, buildNumber } = readPubspecVersion();
-  const resolvedUrl =
-    (opts?.publicAppUrl ? normalizePublicAppUrlInput(opts.publicAppUrl) : '') ||
-    ctx.serverConfig?.getPublicAppUrl(opts?.requestOrigin) ||
-    normalizePublicAppUrlInput(opts?.requestOrigin || '') ||
-    'http://localhost:3000';
+  const delim = Buffer.from(`--${boundary}`, 'latin1');
+  const crlfCrlf = Buffer.from('\r\n\r\n', 'latin1');
+  let fileBuffer: Buffer | null = null;
+  let fileName: string | undefined;
+  let version: string | undefined;
 
-  const nowIso = new Date().toISOString();
-  const dateStr = nowIso.slice(0, 10);
-  const apkFileName = `smart-attendance-v${version}.apk`;
-  const zipFileName = `smart-attendance-android-v${version}.zip`;
-
-  // Persist mobile/app.env alongside mobile/app.env.example for local Flutter CLI builds
-  const mobileDir = path.resolve(process.cwd(), 'mobile');
-  if (fs.existsSync(mobileDir)) {
-    fs.writeFileSync(
-      path.join(mobileDir, 'app.env'),
-      `# Auto-generated from Web UI / Server settings\nPUBLIC_APP_URL=${resolvedUrl}\nAPI_BASE_URL=${resolvedUrl}\nAPP_VERSION=${version}\nAPP_BUILD_NUMBER=${buildNumber}\n`,
-      'utf8',
-    );
-  }
-
-  // Locate prebuilt APK if present on disk
-  const candidateApks = [
-    path.resolve(process.cwd(), 'mobile/build/app/outputs/flutter-apk/app-release.apk'),
-    path.resolve(process.cwd(), 'mobile/build/app/outputs/apk/release/app-release.apk'),
-    path.resolve(process.cwd(), 'mobile/dist', apkFileName),
-  ];
-  let apkBuffer: Buffer | null = null;
-  for (const candidate of candidateApks) {
-    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-      apkBuffer = fs.readFileSync(candidate);
+  let pos = bodyBuf.indexOf(delim);
+  while (pos >= 0) {
+    const partStart = pos + delim.length;
+    if (bodyBuf[partStart] === 0x2d && bodyBuf[partStart + 1] === 0x2d) {
       break;
     }
+    const afterSep =
+      bodyBuf[partStart] === 0x0d && bodyBuf[partStart + 1] === 0x0a
+        ? partStart + 2
+        : partStart;
+    const nextPos = bodyBuf.indexOf(delim, afterSep);
+    if (nextPos < 0) break;
+
+    const headerEnd = bodyBuf.indexOf(crlfCrlf, afterSep);
+    if (headerEnd > 0 && headerEnd < nextPos) {
+      const headersRaw = bodyBuf.subarray(afterSep, headerEnd).toString('utf8');
+      const dataStart = headerEnd + 4;
+      let dataEnd = nextPos;
+      if (dataEnd >= 2 && bodyBuf[dataEnd - 2] === 0x0d && bodyBuf[dataEnd - 1] === 0x0a) {
+        dataEnd -= 2;
+      }
+      const partData = bodyBuf.subarray(dataStart, Math.max(dataStart, dataEnd));
+      const dispLine = headersRaw
+        .split(/\r?\n/)
+        .find((l) => /^content-disposition:/i.test(l)) || '';
+      const nameMatch = dispLine.match(/name="([^"]+)"/i);
+      const fileMatch = dispLine.match(/filename="([^"]*)"/i);
+      const fieldName = nameMatch?.[1] || '';
+
+      if (fileMatch || fieldName === 'file' || fieldName === 'package' || fieldName === 'zip') {
+        fileBuffer = partData;
+        if (fileMatch?.[1]) {
+          fileName = fileMatch[1];
+        }
+      } else if (fieldName === 'version') {
+        version = partData.toString('utf8').trim();
+      }
+    }
+    pos = nextPos;
   }
 
-  const apkIncluded = Boolean(apkBuffer && apkBuffer.length > 0);
-  const apkSha256 = apkBuffer ? sha256HexBuffer(apkBuffer) : '';
-
-  const versionJsonObj = {
-    appName: 'Smart Attendance',
-    version,
-    buildNumber,
-    date: dateStr,
-    builtAtUtc: nowIso,
-    minimumAndroidVersion: MINIMUM_ANDROID_VERSION,
-    minimumAppVersion: MINIMUM_MOBILE_APP_VERSION,
-    publicAppUrl: resolvedUrl,
-    apiBaseUrl: resolvedUrl,
-    downloadEndpoint: `${resolvedUrl}/api/v1/mobile/download`,
-    apkFileName,
-    apkIncluded,
-    ...(apkSha256 ? { apkSha256 } : {}),
-  };
-
-  const appConfigObj = {
-    apiBaseUrl: resolvedUrl,
-    configEndpoint: `${resolvedUrl}/api/v1/mobile/config`,
-    appInfoEndpoint: `${resolvedUrl}/api/v1/mobile/app-info`,
-    downloadEndpoint: `${resolvedUrl}/api/v1/mobile/download`,
-    minimumAppVersion: MINIMUM_MOBILE_APP_VERSION,
-    minimumAndroidVersion: MINIMUM_ANDROID_VERSION,
-    supportedLanguages: ['en', 'ar'],
-    generatedAtUtc: nowIso,
-  };
-
-  const installReadme = [
-    `# Smart Attendance Android Package (v${version}+${buildNumber})`,
-    '',
-    `Hosted Server URL: ${resolvedUrl}`,
-    `Download Endpoint: ${resolvedUrl}/api/v1/mobile/download`,
-    `Minimum Android: ${MINIMUM_ANDROID_VERSION}`,
-    `APK Embedded in Archive: ${apkIncluded ? `Yes (${apkFileName})` : 'No pre-compiled APK found in container; build via scripts/package-mobile.ps1 or GitHub Actions.'}`,
-    '',
-    '## Build Signed Release APK Locally (Windows PowerShell)',
-    '```powershell',
-    `./scripts/package-mobile.ps1 -PublicAppUrl "${resolvedUrl}"`,
-    '```',
-    '',
-    '## Install Instructions (English)',
-    '1. Extract this ZIP archive.',
-    `2. Transfer ${apkFileName} to the Android device.`,
-    '3. Allow installing apps from this source if prompted by Android.',
-    '4. Open Smart Attendance, enter your Company Code, Employee ID (or email), and password.',
-    '',
-    '## تعليمات التثبيت (العربية)',
-    '1. قم بفك ضغط هذا الملف.',
-    `2. انقل ملف ${apkFileName} إلى جهاز الأندرويد.`,
-    '3. فعّل خيار السماح بتثبيت التطبيقات عند الطلب.',
-    '4. افتح التطبيق وأدخل رمز الشركة والرقم الوظيفي (أو البريد الإلكتروني) وكلمة المرور.',
-    '',
-  ].join('\n');
-
-  const entries: Array<{ name: string; content: Buffer }> = [];
-  if (apkBuffer) {
-    entries.push({ name: apkFileName, content: apkBuffer });
-  }
-  entries.push(
-    { name: 'version.json', content: Buffer.from(JSON.stringify(versionJsonObj, null, 2), 'utf8') },
-    { name: 'app-config.json', content: Buffer.from(JSON.stringify(appConfigObj, null, 2), 'utf8') },
-    { name: 'INSTALL_README.md', content: Buffer.from(installReadme, 'utf8') },
-  );
-
-  const checksumLines = entries.map((e) => `${sha256HexBuffer(e.content)}  ${e.name}`);
-  entries.push({ name: 'SHA256SUMS.txt', content: Buffer.from(`${checksumLines.join('\n')}\n`, 'utf8') });
-
-  const zipBuffer = buildZipBuffer(entries);
-  const zipSha256 = sha256HexBuffer(zipBuffer);
-
-  const mobileDistDir = path.resolve(process.cwd(), 'mobile/dist');
-  const serverDownloadsDir = path.resolve(process.cwd(), 'server/downloads');
-  fs.mkdirSync(mobileDistDir, { recursive: true });
-  fs.mkdirSync(serverDownloadsDir, { recursive: true });
-
-  fs.writeFileSync(path.join(mobileDistDir, zipFileName), zipBuffer);
-  fs.writeFileSync(path.join(serverDownloadsDir, zipFileName), zipBuffer);
-  fs.writeFileSync(path.join(mobileDistDir, 'version.json'), JSON.stringify({ ...versionJsonObj, zipFileName, zipSha256 }, null, 2), 'utf8');
-  fs.writeFileSync(path.join(mobileDistDir, 'SHA256SUMS.txt'), `${zipSha256}  ${zipFileName}\n${checksumLines.join('\n')}\n`, 'utf8');
-
-  const info: MobilePackageInfo = {
-    version,
-    buildNumber,
-    zipFileName,
-    apkFileName,
-    apkIncluded,
-    sha256: zipSha256,
-    sizeBytes: zipBuffer.length,
-    publicAppUrl: resolvedUrl,
-    minimumAndroidVersion: MINIMUM_ANDROID_VERSION,
-    minimumAppVersion: MINIMUM_MOBILE_APP_VERSION,
-    builtAtUtc: nowIso,
-  };
-  ctx.serverConfig?.saveMobilePackageInfo(info);
-  return info;
+  if (!fileBuffer) return null;
+  return { fileBuffer, fileName, version };
 }
 
 function validatePasswordAgainstPolicy(password: string, policy: Company['signInPolicy']): string | null {
@@ -650,7 +562,7 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
   });
 
   // -------------------------------------------------------------------------
-  // 1. Public Server Configuration / Discovery (GET /api/v1/mobile/config)
+  // 1. Public Server Configuration, Release Info & APK Download
   // -------------------------------------------------------------------------
   router.get(
     '/config',
@@ -663,8 +575,7 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
       }
       const c = withCompanyLogoUrl(resolved.company);
       const reqOrigin = deriveRequestOrigin(req);
-      const publicAppUrl = ctx.serverConfig?.getPublicAppUrl(reqOrigin) || reqOrigin;
-      const pkg = ctx.serverConfig?.getMobilePackageInfo();
+      const state = await resolvePublicMobileState(ctx, reqOrigin, c.id);
       res.json({
         companyId: c.id,
         companyCode: c.code || null,
@@ -673,12 +584,13 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
         companyNameAr: c.nameAr || c.name,
         appName: c.appName || 'Smart Attendance',
         logoUrl: c.logoUrl || null,
-        publicAppUrl,
-        downloadUrl: `${publicAppUrl ? publicAppUrl : ''}/api/v1/mobile/download`,
+        publicAppUrl: state.publicAppUrl,
+        downloadUrl: state.fullDownloadUrl,
+        publicPageUrl: state.fullPublicPageUrl,
         supportedLanguages: SUPPORTED_LANGUAGES,
         defaultLanguage: c.defaultLanguage || 'en',
-        minimumAppVersion: pkg?.minimumAppVersion || MINIMUM_MOBILE_APP_VERSION,
-        minimumAndroidVersion: pkg?.minimumAndroidVersion || MINIMUM_ANDROID_VERSION,
+        minimumAppVersion: state.minimumAppVersion,
+        minimumAndroidVersion: state.minimumAndroidVersion,
         signInPolicy: {
           allowEmail: c.signInPolicy?.allowEmail !== false,
           allowEmployeeId: c.signInPolicy?.allowEmployeeId !== false,
@@ -690,30 +602,284 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
     }),
   );
 
-  // Public mobile app metadata, packaging, and ZIP download (Task E1)
+  // Public mobile app metadata (no sign-in required)
   router.get(
     '/app-info',
     asyncHandler(async (req, res) => {
-      const { version, buildNumber } = readPubspecVersion();
       const reqOrigin = deriveRequestOrigin(req);
-      const publicAppUrl = ctx.serverConfig?.getPublicAppUrl(reqOrigin) || reqOrigin;
-      let pkg = ctx.serverConfig?.getMobilePackageInfo() ?? null;
-      if (pkg) {
-        const expectedPath = path.resolve(process.cwd(), 'server/downloads', path.basename(pkg.zipFileName));
-        if (!fs.existsSync(expectedPath)) {
-          pkg = null;
+      const state = await resolvePublicMobileState(ctx, reqOrigin);
+      res.json({
+        appName: state.appName,
+        version: state.version,
+        buildNumber: state.buildNumber,
+        minimumAppVersion: state.minimumAppVersion,
+        minimumAndroidVersion: state.minimumAndroidVersion,
+        publicAppUrl: state.publicAppUrl,
+        downloadUrl: state.downloadUrl,
+        publicPageUrl: state.publicPageUrl,
+        packageReady: state.packageReady,
+        downloadCount: state.downloadCount,
+        source: state.source,
+        packageInfo: state.packageInfo,
+      });
+    }),
+  );
+
+  // Public APK-only ZIP download stream with persistent download counting
+  router.get(
+    '/download',
+    asyncHandler(async (_req, res) => {
+      const downloaded = await fetchAndCountCurrentReleaseZip(ctx);
+      if (!downloaded) {
+        res.status(404).json({
+          error: 'No Android APK release is published yet. Upload one in Settings > Mobile Application or place the APK-only ZIP in public/downloads.',
+          code: 'PACKAGE_NOT_FOUND',
+        });
+        return;
+      }
+
+      const safeFileName = path.basename(downloaded.zipFileName).replace(/[^a-zA-Z0-9._-]/g, '_');
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
+      res.setHeader('Content-Length', String(downloaded.buffer.length));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(downloaded.buffer);
+    }),
+  );
+
+  // SuperAdmin enforcement helper for Settings > Mobile Application
+  const requireSuperAdmin: express.RequestHandler = (req: MobileRequest, res, next) => {
+    const p = req.principal;
+    if (!p || p.role !== 'SuperAdmin') {
+      res.status(403).json({
+        error: 'Only SuperAdmin can manage Mobile Application releases',
+        code: 'SUPERADMIN_REQUIRED',
+      });
+      return;
+    }
+    next();
+  };
+
+  const superAdminHandlers: express.RequestHandler[] = [];
+  if (deps.authMiddleware) superAdminHandlers.push(deps.authMiddleware);
+  if (deps.requirePermission) superAdminHandlers.push(deps.requirePermission('system:updates'));
+  superAdminHandlers.push(requireSuperAdmin);
+
+  const rawZipUploadMiddleware: express.RequestHandler = (req, res, next) => {
+    if (Buffer.isBuffer(req.body)) {
+      next();
+      return;
+    }
+    express.raw({
+      limit: MOBILE_RELEASE_MAX_BYTES + 2 * 1024 * 1024,
+      type: () => true,
+    })(req, res, (err) => {
+      if (err) {
+        const type = (err as { type?: string }).type;
+        if (type === 'entity.too.large') {
+          res.status(413).json({
+            error: 'Uploaded ZIP exceeds the maximum allowed size of 200 MB.',
+            code: 'FILE_TOO_LARGE',
+          });
+          return;
+        }
+        res.status(400).json({ error: 'Invalid upload request payload', code: 'INVALID_UPLOAD' });
+        return;
+      }
+      next();
+    });
+  };
+
+  router.get(
+    '/releases',
+    ...superAdminHandlers,
+    asyncHandler(async (req: MobileRequest, res) => {
+      const reqOrigin = deriveRequestOrigin(req);
+      const state = await resolvePublicMobileState(ctx, reqOrigin, req.principal?.activeCompanyId);
+      res.json({
+        publicAppUrl: state.publicAppUrl,
+        defaultPublicAppUrl: DEFAULT_PUBLIC_APP_URL,
+        publicPageUrl: state.publicPageUrl,
+        downloadUrl: state.downloadUrl,
+        maxUploadBytes: MOBILE_RELEASE_MAX_BYTES,
+        maxRetained: MOBILE_RELEASE_RETENTION_LIMIT,
+        currentRelease: state.currentRelease,
+        packageInfo: state.packageInfo,
+        releases: state.releases,
+        fallbackRelease: state.fallbackRelease
+          ? {
+              version: state.fallbackRelease.version,
+              apkFileName: state.fallbackRelease.apkFileName,
+              zipFileName: state.fallbackRelease.zipFileName,
+              sizeBytes: state.fallbackRelease.sizeBytes,
+              sha256: state.fallbackRelease.sha256,
+              releasedAtUtc: state.fallbackRelease.releasedAtUtc,
+              downloadCount: state.fallbackRelease.downloadCount,
+            }
+          : null,
+        storage: state.storage,
+      });
+    }),
+  );
+
+  router.post(
+    '/releases/upload',
+    ...superAdminHandlers,
+    rawZipUploadMiddleware,
+    asyncHandler(async (req: MobileRequest, res) => {
+      const p = req.principal!;
+      const contentType = String(req.headers['content-type'] || '').toLowerCase();
+      const rawBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+
+      let zipBuffer = rawBuf;
+      let originalFileName = String(
+        req.headers['x-file-name'] || req.query.fileName || '',
+      ).trim();
+      if (originalFileName) {
+        try {
+          originalFileName = decodeURIComponent(originalFileName);
+        } catch {
+          // use as-is
         }
       }
+      let explicitVersion = String(
+        req.headers['x-app-version'] || req.query.version || '',
+      ).trim();
+
+      if (contentType.includes('multipart/form-data')) {
+        const parsed = parseMultipartZipUpload(rawBuf, String(req.headers['content-type'] || ''));
+        if (!parsed) {
+          res.status(400).json({
+            error: 'Multipart upload must include a .zip file field.',
+            code: 'INVALID_UPLOAD',
+          });
+          return;
+        }
+        zipBuffer = parsed.fileBuffer;
+        if (parsed.fileName) originalFileName = parsed.fileName;
+        if (parsed.version && !explicitVersion) explicitVersion = parsed.version;
+      }
+
+      try {
+        const result = await publishUploadedMobileZip(ctx, {
+          buffer: zipBuffer,
+          originalFileName,
+          explicitVersion,
+          preferredCompanyId: p.activeCompanyId,
+          actorUserId: p.userId,
+          actorName: p.fullName,
+        });
+
+        await ctx.getStore().appendAudit({
+          companyId: p.activeCompanyId,
+          actorUserId: p.userId,
+          actorRole: p.role,
+          action: 'mobile.release_uploaded',
+          targetType: 'mobile_release',
+          targetId: result.release.id,
+          summary: `Published Android release v${result.release.version} (${result.release.zipFileName}) to ${result.vaultTarget.providerLabel}`,
+          after: {
+            version: result.release.version,
+            sizeBytes: result.release.sizeBytes,
+            sha256: result.release.sha256,
+            storageProvider: result.release.storageProvider,
+            storageKey: result.release.storageKey,
+          },
+        });
+
+        const state = await resolvePublicMobileState(ctx, deriveRequestOrigin(req), p.activeCompanyId);
+        res.status(201).json({
+          ok: true,
+          release: result.release,
+          releases: state.releases,
+          storage: state.storage,
+          packageInfo: state.packageInfo,
+        });
+      } catch (err) {
+        if (err instanceof MobileReleaseError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code });
+          return;
+        }
+        if (err instanceof VaultProviderError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code, provider: err.provider });
+          return;
+        }
+        throw err;
+      }
+    }),
+  );
+
+  router.post(
+    '/releases/:releaseId/make-current',
+    ...superAdminHandlers,
+    asyncHandler(async (req: MobileRequest, res) => {
+      const p = req.principal!;
+      const releaseId = String(req.params.releaseId || '').trim();
+      try {
+        const result = await makeMobileReleaseCurrent(ctx, releaseId);
+        await ctx.getStore().appendAudit({
+          companyId: p.activeCompanyId,
+          actorUserId: p.userId,
+          actorRole: p.role,
+          action: 'mobile.release_activated',
+          targetType: 'mobile_release',
+          targetId: releaseId,
+          summary: `Set Android release v${result.current.version} as current`,
+          after: { version: result.current.version, sha256: result.current.sha256 },
+        });
+        const state = await resolvePublicMobileState(ctx, deriveRequestOrigin(req), p.activeCompanyId);
+        res.json({
+          ok: true,
+          currentRelease: result.current,
+          releases: state.releases,
+          packageInfo: state.packageInfo,
+        });
+      } catch (err) {
+        if (err instanceof MobileReleaseError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code });
+          return;
+        }
+        throw err;
+      }
+    }),
+  );
+
+  router.put(
+    '/public-url',
+    ...superAdminHandlers,
+    asyncHandler(async (req: MobileRequest, res) => {
+      const p = req.principal!;
+      const rawUrl = typeof req.body?.publicAppUrl === 'string' ? req.body.publicAppUrl.trim() : '';
+      const targetUrl = rawUrl || DEFAULT_PUBLIC_APP_URL;
+      const normalized = normalizePublicAppUrlInput(targetUrl);
+      if (!normalized) {
+        res.status(400).json({
+          error: 'Hosted URL must be a valid http:// or https:// address',
+          code: 'INVALID_PUBLIC_URL',
+        });
+        return;
+      }
+      const savedUrl = ctx.serverConfig ? ctx.serverConfig.setPublicAppUrl(normalized) : normalized;
+      const pubspec = readPubspecVersion();
+      writeMobileAppEnv(savedUrl, pubspec.version, pubspec.buildNumber);
+
+      await ctx.getStore().appendAudit({
+        companyId: p.activeCompanyId,
+        actorUserId: p.userId,
+        actorRole: p.role,
+        action: 'mobile.public_url_updated',
+        targetType: 'server_config',
+        targetId: 'PUBLIC_APP_URL',
+        summary: `Updated PUBLIC_APP_URL to ${savedUrl}`,
+        after: { publicAppUrl: savedUrl },
+      });
+
+      const state = await resolvePublicMobileState(ctx, deriveRequestOrigin(req), p.activeCompanyId);
       res.json({
-        appName: 'Smart Attendance',
-        version: pkg?.version || version,
-        buildNumber: pkg?.buildNumber || buildNumber,
-        minimumAppVersion: pkg?.minimumAppVersion || MINIMUM_MOBILE_APP_VERSION,
-        minimumAndroidVersion: pkg?.minimumAndroidVersion || MINIMUM_ANDROID_VERSION,
-        publicAppUrl,
-        downloadUrl: `${publicAppUrl ? publicAppUrl : ''}/api/v1/mobile/download`,
-        packageReady: Boolean(pkg),
-        packageInfo: pkg,
+        ok: true,
+        publicAppUrl: savedUrl,
+        packageInfo: state.packageInfo,
       });
     }),
   );
@@ -727,7 +893,7 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
     ...packageAuthHandlers,
     asyncHandler(async (req: MobileRequest, res) => {
       const body = (req.body ?? {}) as { publicAppUrl?: unknown };
-      let nextUrl = '';
+      let nextUrl = ctx.serverConfig?.getPublicAppUrl() || DEFAULT_PUBLIC_APP_URL;
       if (typeof body.publicAppUrl === 'string' && body.publicAppUrl.trim()) {
         const normalized = normalizePublicAppUrlInput(body.publicAppUrl);
         if (!normalized) {
@@ -739,70 +905,33 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
         }
         nextUrl = ctx.serverConfig ? ctx.serverConfig.setPublicAppUrl(normalized) : normalized;
       }
-      const reqOrigin = deriveRequestOrigin(req);
-      const info = buildAndWriteMobileZip(ctx, {
-        ...(nextUrl ? { publicAppUrl: nextUrl } : {}),
-        requestOrigin: reqOrigin,
-      });
+
+      const pubspec = readPubspecVersion();
+      writeMobileAppEnv(nextUrl, pubspec.version, pubspec.buildNumber);
 
       const p = req.principal;
       if (p) {
-        const store = ctx.getStore();
-        await store.appendAudit({
+        await ctx.getStore().appendAudit({
           companyId: p.activeCompanyId,
           actorUserId: p.userId,
           actorRole: p.role,
-          action: 'mobile.package_built',
+          action: 'mobile.public_url_updated',
           targetType: 'mobile_package',
-          targetId: info.zipFileName,
-          summary: `Built Android package ${info.zipFileName} for ${info.publicAppUrl}`,
-          after: {
-            version: info.version,
-            buildNumber: info.buildNumber,
-            publicAppUrl: info.publicAppUrl,
-            sha256: info.sha256,
-            apkIncluded: info.apkIncluded,
-          },
+          targetId: 'PUBLIC_APP_URL',
+          summary: `Updated PUBLIC_APP_URL to ${nextUrl}`,
+          after: { publicAppUrl: nextUrl },
         });
       }
 
+      const state = await resolvePublicMobileState(ctx, deriveRequestOrigin(req), p?.activeCompanyId);
       res.json({
         ok: true,
-        publicAppUrl: info.publicAppUrl,
-        downloadUrl: `${info.publicAppUrl}/api/v1/mobile/download`,
+        publicAppUrl: nextUrl,
+        downloadUrl: `${nextUrl}/api/v1/mobile/download`,
         relativeDownloadUrl: '/api/v1/mobile/download',
-        packageInfo: info,
+        packageReady: state.packageReady,
+        packageInfo: state.packageInfo,
       });
-    }),
-  );
-
-  router.get(
-    '/download',
-    asyncHandler(async (req, res) => {
-      const reqOrigin = deriveRequestOrigin(req);
-      const downloadsDir = path.resolve(process.cwd(), 'server/downloads');
-      let pkg = ctx.serverConfig?.getMobilePackageInfo() ?? null;
-      let resolvedFile = pkg
-        ? path.resolve(downloadsDir, path.basename(pkg.zipFileName))
-        : '';
-
-      if (!pkg || !resolvedFile || !fs.existsSync(resolvedFile)) {
-        pkg = buildAndWriteMobileZip(ctx, { requestOrigin: reqOrigin });
-        resolvedFile = path.resolve(downloadsDir, path.basename(pkg.zipFileName));
-      }
-
-      if (!resolvedFile.startsWith(downloadsDir + path.sep) || !fs.existsSync(resolvedFile)) {
-        res.status(404).json({ error: 'Android package archive not found', code: 'PACKAGE_NOT_FOUND' });
-        return;
-      }
-
-      const safeFileName = path.basename(pkg.zipFileName).replace(/[^a-zA-Z0-9._-]/g, '_');
-      const buf = fs.readFileSync(resolvedFile);
-      res.setHeader('Content-Type', 'application/zip');
-      res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Cache-Control', 'no-store');
-      res.send(buf);
     }),
   );
 

@@ -69,6 +69,12 @@ import type {
   BulkAttendanceSaveEntryInput,
   BulkAttendanceSaveBatchResult,
   DocumentVaultOverviewDTO,
+  EmployeeStoredDocumentDTO,
+  GoogleDriveAccessMode,
+  GoogleDriveSharingInfoDTO,
+  UnassignedDriveFileRecord,
+  UnassignedDriveFilesResponseDTO,
+  UnassignedDriveSyncStateDTO,
   VaultMigrationJobDTO,
   VaultProvider,
   VaultProviderSummaryDTO,
@@ -691,6 +697,34 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ decision, comment }),
     }),
+  unassignedDriveDocuments: () =>
+    request<UnassignedDriveFilesResponseDTO>('/employees/documents/unassigned'),
+  syncUnassignedDriveDocuments: (googleAccessToken?: string) =>
+    request<{
+      syncedAtUtc: string;
+      scannedCount: number;
+      unassignedCount: number;
+      items: UnassignedDriveFileRecord[];
+      syncState: UnassignedDriveSyncStateDTO;
+    }>('/employees/documents/unassigned/sync', {
+      method: 'POST',
+      headers: googleAccessToken ? { 'X-Google-Access-Token': googleAccessToken } : undefined,
+      body: '{}',
+    }),
+  assignUnassignedDriveDocument: (
+    itemId: string,
+    body: { employeeId: string; docType: string; renameInDrive?: boolean },
+    googleAccessToken?: string,
+  ) =>
+    request<{
+      document: EmployeeStoredDocumentDTO;
+      renamedInDrive: boolean;
+      unassignedCount: number;
+    }>(`/employees/documents/unassigned/${encodeURIComponent(itemId)}/assign`, {
+      method: 'POST',
+      headers: googleAccessToken ? { 'X-Google-Access-Token': googleAccessToken } : undefined,
+      body: JSON.stringify(body),
+    }),
   fetchProtectedBlob: async (urlPath: string): Promise<Blob> => {
     const url = urlPath.startsWith('/api/') ? urlPath : `/api/v1${urlPath.startsWith('/') ? urlPath : `/${urlPath}`}`;
     const res = await fetch(url, {
@@ -1259,11 +1293,39 @@ export const api = {
     }),
 
   // Audit & Hello
-  auditLogs: (params?: { cursor?: string; limit?: number; action?: string }) => {
+  auditLogs: (params?: {
+    cursor?: string;
+    limit?: number;
+    page?: number;
+    pageSize?: number;
+    action?: string;
+    q?: string;
+    actor?: string;
+    target?: string;
+    summary?: string;
+    diff?: string;
+    reason?: string;
+    dateFrom?: string;
+    dateTo?: string;
+    sortBy?: string;
+    sortDir?: 'asc' | 'desc' | 'none';
+  }) => {
     const qs = new URLSearchParams();
     if (params?.cursor) qs.set('cursor', params.cursor);
     if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.page) qs.set('page', String(params.page));
+    if (params?.pageSize) qs.set('pageSize', String(params.pageSize));
     if (params?.action) qs.set('action', params.action);
+    if (params?.q) qs.set('q', params.q);
+    if (params?.actor) qs.set('actor', params.actor);
+    if (params?.target) qs.set('target', params.target);
+    if (params?.summary) qs.set('summary', params.summary);
+    if (params?.diff) qs.set('diff', params.diff);
+    if (params?.reason) qs.set('reason', params.reason);
+    if (params?.dateFrom) qs.set('dateFrom', params.dateFrom);
+    if (params?.dateTo) qs.set('dateTo', params.dateTo);
+    if (params?.sortBy) qs.set('sortBy', params.sortBy);
+    if (params?.sortDir) qs.set('sortDir', params.sortDir);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return request<PageResult<AuditEntry>>(`/audit${suffix}`);
   },
@@ -1371,6 +1433,11 @@ export const api = {
   deleteCompanyRole: (id: string) => request<void>(`/company/roles/${id}`, { method: 'DELETE' }),
   getRoleUsers: (id: string) => request<{ users: any[] }>(`/company/roles/${id}/users`),
   updatePermissionCell: (body: any) => request<any>('/company/permissions/cell', { method: 'PUT', body: JSON.stringify(body) }),
+  updatePermissionBatch: (body: { roleKey: string; pageIds: string[]; selectAll: boolean }) =>
+    request<{ ok: boolean; permissionVersion: number; updatedCells: Record<string, any>; lockoutPreserved?: string[] }>(
+      '/company/permissions/batch',
+      { method: 'PUT', body: JSON.stringify(body) },
+    ),
 
   // Shifts & Roster (N4)
   getCompanyShifts: () => request<{ items: any[] }>('/company/shifts'),
@@ -1413,6 +1480,58 @@ export const api = {
       `/companies/${encodeURIComponent(companyId)}/document-vault/migration/start`,
       { method: 'POST', body: '{}' },
     ),
+  switchGoogleDriveAccessMode: (
+    companyId: string,
+    accessMode: GoogleDriveAccessMode,
+    rootFolderId?: string,
+  ) =>
+    request<{ provider: VaultProviderSummaryDTO; overview: DocumentVaultOverviewDTO }>(
+      `/companies/${encodeURIComponent(companyId)}/document-vault/google_drive/access-mode`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ accessMode, ...(rootFolderId !== undefined ? { rootFolderId } : {}) }),
+      },
+    ),
+  connectPersonalGoogleDrive: (
+    companyId: string,
+    body: {
+      accessToken: string;
+      accessMode?: GoogleDriveAccessMode;
+      rootFolderId: string;
+      grantedScope?: string;
+      connectedEmail?: string;
+      syncIntervalMinutes?: number;
+      autoSyncEnabled?: boolean;
+    },
+  ) =>
+    request<{
+      provider: VaultProviderSummaryDTO;
+      overview: DocumentVaultOverviewDTO;
+      sharing: GoogleDriveSharingInfoDTO;
+    }>(`/companies/${encodeURIComponent(companyId)}/document-vault/google_drive/connect`, {
+      method: 'POST',
+      headers: body.accessToken ? { 'X-Google-Access-Token': body.accessToken } : undefined,
+      body: JSON.stringify(body),
+    }),
+  getGoogleDriveSharing: (companyId: string, googleAccessToken?: string) =>
+    request<GoogleDriveSharingInfoDTO>(
+      `/companies/${encodeURIComponent(companyId)}/document-vault/google_drive/sharing`,
+      {
+        headers: googleAccessToken ? { 'X-Google-Access-Token': googleAccessToken } : undefined,
+      },
+    ),
+  syncGoogleDriveFolder: (companyId: string, googleAccessToken?: string) =>
+    request<{
+      syncedAtUtc: string;
+      scannedCount: number;
+      unassignedCount: number;
+      items: UnassignedDriveFileRecord[];
+      overview: DocumentVaultOverviewDTO;
+    }>(`/companies/${encodeURIComponent(companyId)}/document-vault/google_drive/sync`, {
+      method: 'POST',
+      headers: googleAccessToken ? { 'X-Google-Access-Token': googleAccessToken } : undefined,
+      body: '{}',
+    }),
 
   // Assets & Custody Module (Tasks A1–A8)
   publicAssetQr: async (token: string): Promise<PublicAssetQrDTO> => {
@@ -1474,8 +1593,20 @@ export const api = {
     missingBill?: boolean;
     missingOracle?: boolean;
     missingMandatory?: boolean;
+    colTag?: string;
+    colDescription?: string;
+    colSerial?: string;
+    colCategory?: string;
+    colStatus?: string;
+    colProject?: string;
+    colCustodian?: string;
+    colWarranty?: string;
+    colValue?: string;
+    colFlags?: string;
+    warrantyFrom?: string;
+    warrantyTo?: string;
     sortBy?: string;
-    sortDir?: 'asc' | 'desc';
+    sortDir?: 'asc' | 'desc' | 'none';
     page?: number;
     pageSize?: number;
   }) => {
@@ -1706,14 +1837,34 @@ export const api = {
     if (!res.ok) throw new Error(`Export failed (${res.status})`);
     return res.text();
   },
-  listAssetSystemLog: (params?: { action?: string; assetId?: string; q?: string; page?: number; pageSize?: number }) => {
+  listAssetSystemLog: (params?: {
+    action?: string;
+    assetId?: string;
+    assetTag?: string;
+    summary?: string;
+    actorName?: string;
+    dateFrom?: string;
+    dateTo?: string;
+    sortBy?: string;
+    sortDir?: 'asc' | 'desc' | 'none';
+    q?: string;
+    page?: number;
+    pageSize?: number;
+  }) => {
     const qs = new URLSearchParams();
     if (params?.action) qs.set('action', params.action);
     if (params?.assetId) qs.set('assetId', params.assetId);
+    if (params?.assetTag) qs.set('assetTag', params.assetTag);
+    if (params?.summary) qs.set('summary', params.summary);
+    if (params?.actorName) qs.set('actorName', params.actorName);
+    if (params?.dateFrom) qs.set('dateFrom', params.dateFrom);
+    if (params?.dateTo) qs.set('dateTo', params.dateTo);
+    if (params?.sortBy) qs.set('sortBy', params.sortBy);
+    if (params?.sortDir) qs.set('sortDir', params.sortDir);
     if (params?.q) qs.set('q', params.q);
     if (params?.page) qs.set('page', String(params.page));
     if (params?.pageSize) qs.set('pageSize', String(params.pageSize));
-    return request<{ items: AssetActivityDTO[]; total: number; page: number; pageSize: number }>(
+    return request<{ items: AssetActivityDTO[]; total: number; page: number; pageSize: number; actions?: string[] }>(
       `/assets/system-log${qs.toString() ? `?${qs.toString()}` : ''}`,
     );
   },
@@ -1734,9 +1885,15 @@ export const api = {
   // Shared PDF fetch helper (Task C1)
   fetchPdfBlob: async (path: string): Promise<Blob> => {
     const url = path.startsWith('/api/') ? path : `/api/v1${path.startsWith('/') ? path : `/${path}`}`;
+    const headers: Record<string, string> = {};
+    if (activeCompanyHeader) headers['X-Company-ID'] = activeCompanyHeader;
+    if (directWorkspaceMode) {
+      headers['X-Direct-Workspace'] = '1';
+      headers['X-Direct-Role'] = directWorkspaceRole;
+    }
     const res = await fetch(url, {
       credentials: 'include',
-      headers: activeCompanyHeader ? { 'X-Company-ID': activeCompanyHeader } : undefined,
+      headers,
     });
     if (!res.ok) {
       let msg = `Failed to load PDF (${res.status})`;
@@ -2049,18 +2206,132 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  // TASK E1: Mobile App Packaging, Hosted Public URL & Download
+  // TASK E1 & E1b: Mobile App Packaging, Releases, Hosted Public URL & Download
   mobileAppInfo: () => request<import('../types/api').MobileAppInfoDTO>('/mobile/app-info'),
+  mobileReleases: () => request<import('../types/api').MobileReleasesResponseDTO>('/mobile/releases'),
+  uploadMobileRelease: async (
+    file: File,
+    version?: string,
+    onProgress?: (percent: number) => void,
+  ): Promise<{
+    ok: boolean;
+    release: import('../types/api').MobileReleaseRecordDTO;
+    releases: import('../types/api').MobileReleaseRecordDTO[];
+    storage: import('../types/api').MobileReleasesResponseDTO['storage'];
+    packageInfo: import('../types/api').MobilePackageInfoDTO | null;
+  }> => {
+    const csrfTok = await ensureCsrf().catch(() => '');
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/v1/mobile/releases/upload', true);
+      xhr.withCredentials = true;
+      xhr.setRequestHeader('Content-Type', 'application/zip');
+      xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
+      if (version && version.trim()) {
+        xhr.setRequestHeader('X-App-Version', version.trim());
+      }
+      if (csrfTok) {
+        xhr.setRequestHeader('X-CSRF-Token', csrfTok);
+      }
+      if (activeCompanyHeader) {
+        xhr.setRequestHeader('X-Company-ID', activeCompanyHeader);
+      }
+      if (directWorkspaceMode) {
+        xhr.setRequestHeader('X-Direct-Workspace', '1');
+        xhr.setRequestHeader('X-Direct-Role', directWorkspaceRole);
+      }
+      xhr.upload.onprogress = (evt) => {
+        if (evt.lengthComputable && onProgress) {
+          onProgress(Math.min(100, Math.round((evt.loaded / evt.total) * 100)));
+        }
+      };
+      xhr.onload = () => {
+        let parsed: Record<string, unknown> = {};
+        try {
+          parsed = JSON.parse(xhr.responseText || '{}') as Record<string, unknown>;
+        } catch {
+          // ignore
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(
+            parsed as {
+              ok: boolean;
+              release: import('../types/api').MobileReleaseRecordDTO;
+              releases: import('../types/api').MobileReleaseRecordDTO[];
+              storage: import('../types/api').MobileReleasesResponseDTO['storage'];
+              packageInfo: import('../types/api').MobilePackageInfoDTO | null;
+            },
+          );
+          return;
+        }
+        const err = new Error(
+          typeof parsed.error === 'string' ? parsed.error : `Upload failed (${xhr.status})`,
+        ) as ApiError;
+        err.code = typeof parsed.code === 'string' ? parsed.code : undefined;
+        err.status = xhr.status;
+        reject(err);
+      };
+      xhr.onerror = () => {
+        reject(new Error('Network error while uploading the mobile release ZIP'));
+      };
+      xhr.send(file);
+    });
+  },
+  makeCurrentMobileRelease: (releaseId: string) =>
+    request<{
+      ok: boolean;
+      currentRelease: import('../types/api').MobileReleaseRecordDTO;
+      releases: import('../types/api').MobileReleaseRecordDTO[];
+      packageInfo: import('../types/api').MobilePackageInfoDTO | null;
+    }>(`/mobile/releases/${encodeURIComponent(releaseId)}/make-current`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  updateMobilePublicUrl: (publicAppUrl: string) =>
+    request<{
+      ok: boolean;
+      publicAppUrl: string;
+      packageInfo: import('../types/api').MobilePackageInfoDTO | null;
+    }>('/mobile/public-url', {
+      method: 'PUT',
+      body: JSON.stringify({ publicAppUrl }),
+    }),
   buildMobilePackage: (publicAppUrl?: string) =>
     request<{
       ok: boolean;
       publicAppUrl: string;
       downloadUrl: string;
       relativeDownloadUrl: string;
-      packageInfo: import('../types/api').MobilePackageInfoDTO;
+      packageReady?: boolean;
+      packageInfo: import('../types/api').MobilePackageInfoDTO | null;
     }>('/mobile/package', {
       method: 'POST',
       body: JSON.stringify(publicAppUrl?.trim() ? { publicAppUrl: publicAppUrl.trim() } : {}),
     }),
   mobileDownloadUrl: () => '/api/v1/mobile/download',
+
+  // Management Presentation PDF export (with embedded Figtree & Newsreader fonts)
+  downloadPresentationPdf: async (): Promise<Blob> => {
+    const headers: Record<string, string> = {};
+    if (activeCompanyHeader) headers['X-Company-ID'] = activeCompanyHeader;
+    if (directWorkspaceMode) {
+      headers['X-Direct-Workspace'] = '1';
+      headers['X-Direct-Role'] = directWorkspaceRole;
+    }
+    const res = await fetch('/api/v1/presentation/pdf', {
+      credentials: 'include',
+      headers,
+    });
+    if (!res.ok) {
+      let msg = `Failed to export PDF (${res.status})`;
+      try {
+        const d = (await res.json()) as { error?: string };
+        if (d.error) msg = d.error;
+      } catch {
+        // ignore non-JSON body
+      }
+      throw new Error(msg);
+    }
+    return res.blob();
+  },
 };

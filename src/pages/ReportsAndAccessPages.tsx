@@ -3,7 +3,7 @@ import { api } from '../api/client';
 import { ReportHeader } from '../components/ReportHeader';
 import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
-import { SelectField, TextField } from '../components/ui/Input';
+import { SelectField } from '../components/ui/Input';
 import { StatusText } from '../components/ui/StatusText';
 import { Table, type Column } from '../components/ui/Table';
 import { translations, type Lang } from '../i18n/translations';
@@ -143,7 +143,6 @@ export function RolesAccessPage({ lang, user, company, onNavigate }: RolesAccess
   const t = translations[lang];
   const [catalog, setCatalog] = useState<Array<{ code: string; moduleId: string; description: string }>>([]);
   const [rolePerms, setRolePerms] = useState<string[]>([]);
-  const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
@@ -158,23 +157,15 @@ export function RolesAccessPage({ lang, user, company, onNavigate }: RolesAccess
       .finally(() => setLoading(false));
   }, [user.role]);
 
-  const filtered = catalog.filter((p) => {
-    const q = search.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      p.code.toLowerCase().includes(q) ||
-      p.moduleId.toLowerCase().includes(q) ||
-      p.description.toLowerCase().includes(q)
-    );
-  });
-
   const columns: Column<{ code: string; moduleId: string; description: string }>[] = [
-    { key: 'code', header: 'Permission', render: (p) => <span className={pagesStyles.monoCell}>{p.code}</span> },
-    { key: 'mod', header: 'Module', render: (p) => p.moduleId },
-    { key: 'desc', header: 'Description', render: (p) => p.description },
+    { key: 'code', header: 'Permission', filterType: 'text', render: (p) => <span className={pagesStyles.monoCell}>{p.code}</span> },
+    { key: 'mod', header: 'Module', filterType: 'select', render: (p) => p.moduleId },
+    { key: 'desc', header: 'Description', filterType: 'text', render: (p) => p.description },
     {
       key: 'granted',
       header: `Your Role (${user.role})`,
+      filterType: 'select',
+      filterValue: (p) => (rolePerms.includes('*') || rolePerms.includes(p.code) ? 'Granted' : 'Not granted'),
       render: (p) => {
         const granted = rolePerms.includes('*') || rolePerms.includes(p.code);
         return <StatusText tone={granted ? 'success' : 'neutral'} label={granted ? 'Granted' : 'Not granted'} />;
@@ -202,20 +193,15 @@ export function RolesAccessPage({ lang, user, company, onNavigate }: RolesAccess
         }
       >
         <div className={pagesStyles.toolbar}>
-          <TextField
-            id="roles-perm-search"
-            label="Filter permissions"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="attendance, payroll, leave, settings..."
-          />
           <div className={pagesStyles.policyMetaEnd}>
             Active role: <strong>{user.role}</strong> · Menu navigation & direct routes are filtered and enforced server-side.
           </div>
         </div>
         <Table
+          tableId="roles-permissions-catalog"
+          userId={user.userId}
           columns={columns}
-          rows={filtered}
+          rows={catalog}
           rowKey={(p) => p.code}
           loading={loading}
           loadingText={t.loading}

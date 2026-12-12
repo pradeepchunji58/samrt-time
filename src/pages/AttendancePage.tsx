@@ -351,6 +351,8 @@ export function AttendancePage({ lang, user, company, workSites = [], records, l
     {
       key: 'sel',
       header: 'Sel',
+      sortable: false,
+      filterType: 'none',
       render: (r) => (
         <input
           type="checkbox"
@@ -364,6 +366,10 @@ export function AttendancePage({ lang, user, company, workSites = [], records, l
     {
       key: 'emp',
       header: t.employee,
+      sortValue: (r) => r.employeeName,
+      filterType: 'text',
+      filterValue: (r) => `${r.employeeName} ${r.employeeCode || r.employeeId} ${r.workSiteName}`,
+      searchValue: (r) => `${r.employeeName} ${r.employeeCode || r.employeeId} ${r.workSiteName}`,
       render: (r) => (
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
           <EmployeeAvatar name={r.employeeName} photoUrl={r.processedPhotoUrl} photoStatus={r.photoStatus} size="sm" />
@@ -379,6 +385,11 @@ export function AttendancePage({ lang, user, company, workSites = [], records, l
     {
       key: 'date',
       header: 'Date / Mins',
+      sortType: 'date',
+      sortValue: (r) => r.workDateLocal,
+      filterType: 'date',
+      filterValue: (r) => r.workDateLocal,
+      searchValue: (r) => `${r.workDateLocal} ${r.workedMinutes}m ${(r as { sourceLabel?: string }).sourceLabel || r.source || 'web'}`,
       render: (r) => (
         <div>
           <div className={styles.monoCell}>{r.workDateLocal}</div>
@@ -389,6 +400,9 @@ export function AttendancePage({ lang, user, company, workSites = [], records, l
     {
       key: 'exceptions',
       header: 'Exceptions',
+      sortValue: (r) => (r.exceptionFlags.length > 0 ? r.exceptionFlags.join(' ') : 'Clean'),
+      filterType: 'select',
+      filterValue: (r) => (r.exceptionFlags.length > 0 ? r.exceptionFlags.map((f) => f.replace('_', ' ')) : 'Clean'),
       render: (r) =>
         r.exceptionFlags.length > 0 ? (
           <StatusText tone="warning" label={r.exceptionFlags.map((f) => f.replace('_', ' ')).join(' · ')} />
@@ -399,6 +413,10 @@ export function AttendancePage({ lang, user, company, workSites = [], records, l
     {
       key: 'state',
       header: 'Approval State',
+      sortValue: (r) => r.state,
+      filterType: 'select',
+      filterValue: (r) => r.state,
+      searchValue: (r) => `${r.state} ${r.returnedComment || ''} ${r.rejectedReason || ''}`,
       render: (r) => (
         <div>
           <StatusText
@@ -419,6 +437,8 @@ export function AttendancePage({ lang, user, company, workSites = [], records, l
     {
       key: 'actions',
       header: t.actions,
+      sortable: false,
+      filterType: 'none',
       render: (r) => (
         <div className={styles.actionRow}>
           {canStage1 && !r.lockedForPayroll && (r.state === 'Pending' || r.state === 'Returned') && (
@@ -489,6 +509,10 @@ export function AttendancePage({ lang, user, company, workSites = [], records, l
     {
       key: 'emp',
       header: t.employee,
+      sortValue: (fa) => fa.employeeName,
+      filterType: 'text',
+      filterValue: (fa) => `${fa.employeeName} ${fa.workSiteName} ${fa.workDateLocal}`,
+      searchValue: (fa) => `${fa.employeeName} ${fa.workSiteName} ${fa.workDateLocal}`,
       render: (fa) => (
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
           <EmployeeAvatar name={fa.employeeName} photoUrl={fa.processedPhotoUrl} photoStatus={fa.photoStatus} size="sm" />
@@ -502,6 +526,10 @@ export function AttendancePage({ lang, user, company, workSites = [], records, l
     {
       key: 'cat',
       header: 'Category & Reason',
+      sortValue: (fa) => fa.category,
+      filterType: 'select',
+      filterValue: (fa) => fa.category,
+      searchValue: (fa) => `${fa.category} ${fa.comment} ${fa.attachmentName || ''}`,
       render: (fa) => (
         <div>
           <div style={{ fontWeight: 600 }}>{fa.category}</div>
@@ -517,6 +545,10 @@ export function AttendancePage({ lang, user, company, workSites = [], records, l
     {
       key: 'status',
       header: t.status,
+      sortValue: (fa) => fa.status,
+      filterType: 'select',
+      filterValue: (fa) => fa.status,
+      searchValue: (fa) => `${fa.status} ${fa.reviewComment || ''}`,
       render: (fa) => (
         <div>
           <StatusText
@@ -530,6 +562,8 @@ export function AttendancePage({ lang, user, company, workSites = [], records, l
     {
       key: 'actions',
       header: t.actions,
+      sortable: false,
+      filterType: 'none',
       render: (fa) =>
         fa.status === 'Pending' && (canStage2 || canStage1 || canReview) ? (
           <div className={styles.actionRow}>
@@ -568,10 +602,21 @@ export function AttendancePage({ lang, user, company, workSites = [], records, l
   ];
 
   const columns: Column<AttendanceRecord>[] = [
-    { key: 'emp', header: t.employee, render: (r) => r.employeeName },
+    {
+      key: 'emp',
+      header: t.employee,
+      sortValue: (r) => r.employeeName,
+      filterType: 'text',
+      filterValue: (r) => r.employeeName,
+      render: (r) => r.employeeName,
+    },
     {
       key: 'site',
       header: t.site,
+      sortValue: (r) => r.workSiteName,
+      filterType: 'select',
+      filterValue: (r) => r.workSiteName,
+      searchValue: (r) => `${r.workSiteName} ${r.siteTimezone} ${r.checkedZoneName || ''}`,
       render: (r) => (
         <div>
           <div>{r.workSiteName} · {r.siteTimezone}</div>
@@ -586,6 +631,10 @@ export function AttendancePage({ lang, user, company, workSites = [], records, l
     {
       key: 'mode',
       header: t.mode,
+      sortValue: (r) => `${r.sourceLabel || r.source || ''} ${r.mode}`,
+      filterType: 'select',
+      filterValue: (r) => (r.mode === 'remote_no_biometric' ? t.remoteNoBiometric : t.officeGeofence),
+      searchValue: (r) => `${r.sourceLabel || r.source || ''} ${r.mode} ${r.remoteNote || ''}`,
       render: (r) => (
         <div>
           <div>{r.sourceLabel || r.source || (r.mode === 'remote_no_biometric' ? 'mobile' : 'web')} · {r.mode === 'remote_no_biometric' ? t.remoteNoBiometric : t.officeGeofence}</div>
@@ -600,17 +649,30 @@ export function AttendancePage({ lang, user, company, workSites = [], records, l
       key: 'in',
       header: t.checkInTime,
       numeric: true,
+      sortType: 'date',
+      sortValue: (r) => r.checkInUtc,
+      filterType: 'date',
+      filterValue: (r) => r.checkInUtc,
+      searchValue: (r) => formatUtcInTimezone(r.checkInUtc, r.siteTimezone, lang),
       render: (r) => formatUtcInTimezone(r.checkInUtc, r.siteTimezone, lang),
     },
     {
       key: 'out',
       header: t.checkOutTime,
       numeric: true,
+      sortType: 'date',
+      sortValue: (r) => r.checkOutUtc || '',
+      filterType: 'date',
+      filterValue: (r) => r.checkOutUtc || '',
+      searchValue: (r) => formatUtcInTimezone(r.checkOutUtc, r.siteTimezone, lang),
       render: (r) => formatUtcInTimezone(r.checkOutUtc, r.siteTimezone, lang),
     },
     {
       key: 'approval',
       header: t.approval,
+      sortValue: (r) => (r.supersededAtUtc ? 'replaced' : r.approvalStatus.replace('_', ' ')),
+      filterType: 'select',
+      filterValue: (r) => (r.supersededAtUtc ? 'replaced' : r.approvalStatus.replace('_', ' ')),
       render: (r) => (
         <StatusText
           tone={
@@ -632,6 +694,8 @@ export function AttendancePage({ lang, user, company, workSites = [], records, l
     columns.push({
       key: 'actions',
       header: t.actions,
+      sortable: false,
+      filterType: 'none',
       render: (r) =>
         r.approvalStatus === 'pending_review' ? (
           <div className={styles.actionRow}>
@@ -649,11 +713,29 @@ export function AttendancePage({ lang, user, company, workSites = [], records, l
   }
 
   const timelineCols: Column<DailySummaryDTO>[] = [
-    { key: 'date', header: 'Date', render: (s) => <span className={styles.monoCell}>{s.workDateLocal}</span> },
-    { key: 'emp', header: 'Employee ID', render: (s) => <span className={styles.monoCell}>{s.employeeId.slice(0, 8)}</span> },
+    {
+      key: 'date',
+      header: 'Date',
+      sortType: 'date',
+      sortValue: (s) => s.workDateLocal,
+      filterType: 'date',
+      filterValue: (s) => s.workDateLocal,
+      render: (s) => <span className={styles.monoCell}>{s.workDateLocal}</span>,
+    },
+    {
+      key: 'emp',
+      header: 'Employee ID',
+      sortValue: (s) => s.employeeId,
+      filterType: 'text',
+      filterValue: (s) => s.employeeId,
+      render: (s) => <span className={styles.monoCell}>{s.employeeId.slice(0, 8)}</span>,
+    },
     {
       key: 'status',
       header: t.status,
+      sortValue: (s) => s.status,
+      filterType: 'select',
+      filterValue: (s) => s.status,
       render: (s) => (
         <StatusText
           tone={
@@ -671,11 +753,19 @@ export function AttendancePage({ lang, user, company, workSites = [], records, l
       key: 'mins',
       header: 'Worked / Break / OT',
       numeric: true,
+      sortType: 'number',
+      sortValue: (s) => s.workedMinutes,
+      filterType: 'text',
+      filterValue: (s) => `${s.workedMinutes}m ${s.breakMinutes}m +${s.overtimeMinutes}m`,
       render: (s) => <span className={styles.monoCell}>{s.workedMinutes}m · {s.breakMinutes}m · +{s.overtimeMinutes}m</span>,
     },
     {
       key: 'ver',
       header: 'History',
+      sortType: 'number',
+      sortValue: (s) => s.version,
+      filterType: 'text',
+      filterValue: (s) => `v${s.version} ${s.history[s.history.length - 1]?.reason || 'punch'}`,
       render: (s) => (
         <span className={styles.moduleMeta}>
           v{s.version} · {s.history[s.history.length - 1]?.reason || 'punch'}
@@ -688,6 +778,8 @@ export function AttendancePage({ lang, user, company, workSites = [], records, l
     timelineCols.push({
       key: 'recalc',
       header: t.actions,
+      sortable: false,
+      filterType: 'none',
       render: (s) => (
         <Button size="sm" variant="secondary" disabled={busyId === s.id || monthLocked} onClick={() => void handleRecalculate(s)}>
           Recalculate
@@ -787,6 +879,8 @@ export function AttendancePage({ lang, user, company, workSites = [], records, l
             </div>
 
             <Table
+              tableId="attendance-approvals"
+              userId={user.userId}
               columns={approvalCols}
               rows={dailyApprovals}
               rowKey={(r) => r.id}
@@ -812,6 +906,8 @@ export function AttendancePage({ lang, user, company, workSites = [], records, l
               />
             </div>
             <Table
+              tableId="attendance-field"
+              userId={user.userId}
               columns={fieldCols}
               rows={fieldActivities}
               rowKey={(f) => f.id}
@@ -839,6 +935,8 @@ export function AttendancePage({ lang, user, company, workSites = [], records, l
               </Button>
             </div>
             <Table
+              tableId="attendance-raw"
+              userId={user.userId}
               columns={columns}
               rows={filtered}
               rowKey={(r) => r.id}
@@ -884,6 +982,8 @@ export function AttendancePage({ lang, user, company, workSites = [], records, l
             )}
 
             <Table
+              tableId="attendance-timeline"
+              userId={user.userId}
               columns={timelineCols}
               rows={summaries}
               rowKey={(s) => s.id}

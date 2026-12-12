@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
-import { FileText, Printer, RefreshCw, Upload } from 'lucide-react';
+import { ArrowRightLeft, Building2, FileText, Printer, RefreshCw, RotateCcw, Upload } from 'lucide-react';
 import { api, fileToBase64, type ApiError } from '../../api/client';
 import { PdfViewerModal } from '../../components/PdfViewerModal';
 import { HandoverFormPrintModal } from '../../components/assets/HandoverFormPrintModal';
@@ -9,6 +9,7 @@ import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { SelectField, TextAreaField, TextField } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
+import { Table, type Column } from '../../components/ui/Table';
 import { Tabs } from '../../components/ui/Tabs';
 import type { Lang } from '../../i18n/translations';
 import type {
@@ -375,195 +376,300 @@ export function AssetsHandoverPage({ lang, user, company, workSites, employees }
               : `Employee Custody Forms — One Form Per Employee (${employeeForms.length})`
           }
         >
-          <div className={styles.tableWrap}>
-            <table className={styles.table}>
-              <thead>
-                <tr>
-                  <th>{isAr ? 'رقم النموذج والمراجعة' : 'Form # / Rev'}</th>
-                  <th>{isAr ? 'الموظف المستلم' : 'Primary Custodian (TDC)'}</th>
-                  <th>{isAr ? 'المشروع' : 'Project'}</th>
-                  <th>{isAr ? 'عدد الأصول' : 'Assets Held'}</th>
-                  {canViewValue && <th>{isAr ? 'القيمة الإجمالية' : 'Total Value'}</th>}
-                  <th>{isAr ? 'تاريخ الإصدار' : 'Last Updated'}</th>
-                  <th>{isAr ? 'نموذج PDF والطباعة' : 'Custody Form PDF'}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {employeeForms.map((ef) => (
-                  <tr key={ef.primaryEmployeeId}>
-                    <td>
+          <Table
+            tableId="assets-handover-forms"
+            userId={user.userId}
+            columns={(() => {
+              const cols: Column<EmployeeHandoverFormDTO>[] = [
+                {
+                  key: 'formNumber',
+                  header: isAr ? 'رقم النموذج والمراجعة' : 'Form # / Rev',
+                  filterType: 'text',
+                  sortValue: (ef) => `${ef.formNumber} ${ef.revisionNumber}`,
+                  render: (ef) => (
+                    <div>
                       <strong>{ef.formNumber}</strong>
                       <div className={styles.mutedText}>Rev {ef.revisionNumber}</div>
-                    </td>
-                    <td>
+                    </div>
+                  ),
+                },
+                {
+                  key: 'primaryEmployeeName',
+                  header: isAr ? 'الموظف المستلم' : 'Primary Custodian (TDC)',
+                  filterType: 'text',
+                  sortValue: (ef) => ef.primaryEmployeeName,
+                  render: (ef) => (
+                    <div>
                       <div style={{ fontWeight: 600 }}>{ef.primaryEmployeeName}</div>
                       <div className={styles.mutedText}>
                         {ef.primaryEmployeeCode || '—'}
                         {ef.primaryEmployeeDepartment ? ` · ${ef.primaryEmployeeDepartment}` : ''}
                       </div>
-                    </td>
-                    <td>
+                    </div>
+                  ),
+                },
+                {
+                  key: 'projectName',
+                  header: isAr ? 'المشروع' : 'Project',
+                  filterType: 'select',
+                  filterValue: (ef) => ef.projectName,
+                  sortValue: (ef) => ef.projectName,
+                  render: (ef) => (
+                    <div>
                       <div>{ef.projectName}</div>
                       {ef.locationName && <div className={styles.mutedText}>{ef.locationName}</div>}
-                    </td>
-                    <td>
-                      <strong>{ef.assetCount}</strong>
-                    </td>
-                    {canViewValue && <td>{formatMoney(ef.totalValue)}</td>}
-                    <td>{formatDateShort(ef.issueDate)}</td>
-                    <td>
-                      <div className={styles.actionsRow}>
-                        <Button size="sm" onClick={() => openEmployeePdf(ef, true)}>
-                          <FileText size={13} /> {isAr ? 'عرض / إصدار PDF' : 'View / Issue PDF'}
-                        </Button>
-                        <Button size="sm" variant="secondary" onClick={() => setPrintCustodies(ef.custodies)}>
-                          <Printer size={13} /> {isAr ? 'معاينة A4' : 'Print A4'}
-                        </Button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                    </div>
+                  ),
+                },
+                {
+                  key: 'assetCount',
+                  header: isAr ? 'عدد الأصول' : 'Assets Held',
+                  numeric: true,
+                  sortType: 'number',
+                  sortValue: (ef) => ef.assetCount,
+                  render: (ef) => <strong>{ef.assetCount}</strong>,
+                },
+              ];
+              if (canViewValue) {
+                cols.push({
+                  key: 'totalValue',
+                  header: isAr ? 'القيمة الإجمالية' : 'Total Value',
+                  numeric: true,
+                  sortType: 'number',
+                  sortValue: (ef) => ef.totalValue ?? 0,
+                  render: (ef) => formatMoney(ef.totalValue),
+                });
+              }
+              cols.push(
+                {
+                  key: 'issueDate',
+                  header: isAr ? 'تاريخ الإصدار' : 'Last Updated',
+                  filterType: 'date',
+                  sortType: 'date',
+                  sortValue: (ef) => ef.issueDate,
+                  render: (ef) => formatDateShort(ef.issueDate),
+                },
+                {
+                  key: 'actions',
+                  header: isAr ? 'إجراءات' : 'Actions',
+                  sortable: false,
+                  filterType: 'none',
+                  render: (ef) => (
+                    <div className={styles.iconActionGroup}>
+                      <button
+                        type="button"
+                        className={styles.iconActionBtn}
+                        title={isAr ? 'عرض / إصدار PDF' : 'View / Issue PDF'}
+                        aria-label={isAr ? `عرض PDF ${ef.formNumber}` : `View PDF ${ef.formNumber}`}
+                        onClick={() => openEmployeePdf(ef, true)}
+                      >
+                        <FileText size={15} aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className={styles.iconActionBtn}
+                        title={isAr ? 'معاينة الطباعة A4' : 'Print A4'}
+                        aria-label={isAr ? `طباعة ${ef.formNumber}` : `Print ${ef.formNumber}`}
+                        onClick={() => setPrintCustodies(ef.custodies)}
+                      >
+                        <Printer size={15} aria-hidden="true" />
+                      </button>
+                    </div>
+                  ),
+                },
+              );
+              return cols;
+            })()}
+            rows={employeeForms}
+            rowKey={(ef) => ef.primaryEmployeeId}
+            emptyText={isAr ? 'لا توجد نماذج عهدة.' : 'No employee custody forms.'}
+          />
         </Card>
       )}
 
-      <div className={styles.tableWrap}>
-        <table className={styles.table}>
-          <thead>
-            <tr>
-              <th>{isAr ? 'رقم التسليم' : 'Handover #'}</th>
-              <th>{isAr ? 'الأصل' : 'Asset'}</th>
-              <th>{isAr ? 'المستلم الأساسي (TDC)' : 'Primary Custodian'}</th>
-              <th>{isAr ? 'المستلم الفرعي' : 'Secondary'}</th>
-              <th>{isAr ? 'المشروع والموقع' : 'Project / Location'}</th>
-              <th>{isAr ? 'تاريخ الصرف' : 'Deploy Date'}</th>
-              <th>{isAr ? 'النسخة الموقعة' : 'Signed Copy'}</th>
-              <th>{isAr ? 'إجراءات' : 'Actions'}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {loading ? (
-              <tr>
-                <td colSpan={8} style={{ textAlign: 'center', padding: 24 }}>
-                  {isAr ? 'جارٍ التحميل...' : 'Loading handovers...'}
-                </td>
-              </tr>
-            ) : items.length === 0 ? (
-              <tr>
-                <td colSpan={8} style={{ textAlign: 'center', padding: 24, color: 'var(--color-text-muted)' }}>
-                  {isAr ? 'لا توجد سجلات عهدة.' : 'No custody records found.'}
-                </td>
-              </tr>
-            ) : (
-              items.map((c) => (
-                <tr key={c.id}>
-                  <td>
-                    <strong>{c.handoverNumber}</strong>
-                    <div className={styles.mutedText}>{c.status}</div>
-                  </td>
-                  <td>
-                    <div style={{ fontWeight: 600 }}>{c.assetTag}</div>
-                    <div className={styles.mutedText}>{c.assetDescription || '—'}</div>
-                  </td>
-                  <td>
-                    <div style={{ fontWeight: 600 }}>{c.primaryEmployeeName}</div>
-                    <div className={styles.mutedText}>{c.primaryEmployeeCode || '—'}</div>
-                  </td>
-                  <td>
-                    {c.secondaryEmployeeName ? (
-                      <div>
-                        <div>{c.secondaryEmployeeName}</div>
-                        <div className={styles.mutedText}>
-                          {c.secondaryEmployeeType} {c.secondaryContractorName ? `· ${c.secondaryContractorName}` : ''}
-                        </div>
-                      </div>
-                    ) : (
-                      '—'
-                    )}
-                  </td>
-                  <td>
-                    <div>{c.projectName}</div>
-                    {c.locationName && <div className={styles.mutedText}>{c.locationName}</div>}
-                  </td>
-                  <td>
-                    <div>{formatDateShort(c.deployDate)}</div>
-                    {c.returnedAtUtc && <div className={styles.mutedText}>Ret: {formatDateShort(c.returnedAtUtc)}</div>}
-                  </td>
-                  <td>
-                    {c.signedCopyDocId ? (
-                      <span className={styles.statusBadge} style={assetBadgeStyle('emerald')}>
-                        {c.signedCopyName || 'Signed'}
-                      </span>
-                    ) : (
-                      <label style={{ cursor: 'pointer', fontSize: 12, color: 'var(--color-primary)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                        <Upload size={13} /> {isAr ? 'رفع نسخة' : 'Upload'}
-                        <input
-                          type="file"
-                          style={{ display: 'none' }}
-                          onChange={(e) => {
-                            const f = e.target.files?.[0];
-                            if (f) void handleSignedCopyUpload(c, f);
-                          }}
-                        />
-                      </label>
-                    )}
-                  </td>
-                  <td>
-                    <div className={styles.actionsRow}>
-                      <Button size="sm" variant="secondary" onClick={() => openPrintGroup(c)}>
-                        <Printer size={13} /> {isAr ? 'طباعة' : 'Print'}
-                      </Button>
-                      {canTransfer && c.status === 'active' && (
-                        <>
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            onClick={() => {
-                              setTpTarget(c);
-                              setTpPrimaryEmpId(tdcEmployees.find((e) => e.id !== c.primaryEmployeeId)?.id || c.primaryEmployeeId);
-                              setTpSecondaryEmpId('');
-                              setTpReason('');
-                            }}
-                          >
-                            {isAr ? 'نقل لشخص' : 'Person'}
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            onClick={() => {
-                              setPjTarget(c);
-                              setPjProjectId(workSites.find((w) => w.id !== c.projectId)?.id || c.projectId);
-                              setPjLocationId('');
-                              setPjPrimaryEmpId('');
-                              setPjReason('');
-                            }}
-                          >
-                            {isAr ? 'نقل لمشروع' : 'Project'}
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="danger"
-                            onClick={() => {
-                              setRetTarget(c);
-                              setRetStatus('In store');
-                              setRetCondition(c.assetCondition || 'Good');
-                              setRetNote('');
-                            }}
-                          >
-                            {isAr ? 'إرجاع' : 'Return'}
-                          </Button>
-                        </>
-                      )}
-                    </div>
-                  </td>
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
+      <Table
+        tableId="assets-handover-items"
+        userId={user.userId}
+        columns={[
+          {
+            key: 'handoverNumber',
+            header: isAr ? 'رقم التسليم' : 'Handover #',
+            filterType: 'select',
+            filterValue: (c) => c.status,
+            sortValue: (c) => c.handoverNumber,
+            render: (c) => (
+              <div>
+                <strong>{c.handoverNumber}</strong>
+                <div className={styles.mutedText}>{c.status}</div>
+              </div>
+            ),
+          },
+          {
+            key: 'assetTag',
+            header: isAr ? 'الأصل' : 'Asset',
+            filterType: 'text',
+            sortValue: (c) => `${c.assetTag} ${c.assetDescription || ''}`,
+            render: (c) => (
+              <div>
+                <div style={{ fontWeight: 600 }}>{c.assetTag}</div>
+                <div className={styles.mutedText}>{c.assetDescription || '—'}</div>
+              </div>
+            ),
+          },
+          {
+            key: 'primaryEmployeeName',
+            header: isAr ? 'المستلم الأساسي (TDC)' : 'Primary Custodian',
+            filterType: 'text',
+            sortValue: (c) => c.primaryEmployeeName,
+            render: (c) => (
+              <div>
+                <div style={{ fontWeight: 600 }}>{c.primaryEmployeeName}</div>
+                <div className={styles.mutedText}>{c.primaryEmployeeCode || '—'}</div>
+              </div>
+            ),
+          },
+          {
+            key: 'secondaryEmployeeName',
+            header: isAr ? 'المستلم الفرعي' : 'Secondary',
+            filterType: 'text',
+            sortValue: (c) => c.secondaryEmployeeName || '',
+            render: (c) =>
+              c.secondaryEmployeeName ? (
+                <div>
+                  <div>{c.secondaryEmployeeName}</div>
+                  <div className={styles.mutedText}>
+                    {c.secondaryEmployeeType} {c.secondaryContractorName ? `· ${c.secondaryContractorName}` : ''}
+                  </div>
+                </div>
+              ) : (
+                '—'
+              ),
+          },
+          {
+            key: 'projectName',
+            header: isAr ? 'المشروع والموقع' : 'Project / Location',
+            filterType: 'select',
+            filterValue: (c) => c.projectName,
+            sortValue: (c) => `${c.projectName} ${c.locationName || ''}`,
+            render: (c) => (
+              <div>
+                <div>{c.projectName}</div>
+                {c.locationName && <div className={styles.mutedText}>{c.locationName}</div>}
+              </div>
+            ),
+          },
+          {
+            key: 'deployDate',
+            header: isAr ? 'تاريخ الصرف' : 'Deploy Date',
+            filterType: 'date',
+            sortType: 'date',
+            sortValue: (c) => c.deployDate,
+            render: (c) => (
+              <div>
+                <div>{formatDateShort(c.deployDate)}</div>
+                {c.returnedAtUtc && <div className={styles.mutedText}>Ret: {formatDateShort(c.returnedAtUtc)}</div>}
+              </div>
+            ),
+          },
+          {
+            key: 'signedCopy',
+            header: isAr ? 'النسخة الموقعة' : 'Signed Copy',
+            filterType: 'select',
+            filterValue: (c) => (c.signedCopyDocId ? 'Signed' : 'Pending Upload'),
+            sortValue: (c) => (c.signedCopyDocId ? c.signedCopyName || 'Signed' : ''),
+            render: (c) =>
+              c.signedCopyDocId ? (
+                <span className={styles.statusBadge} style={assetBadgeStyle('emerald')}>
+                  {c.signedCopyName || 'Signed'}
+                </span>
+              ) : (
+                <label style={{ cursor: 'pointer', fontSize: 12, color: 'var(--color-primary)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <Upload size={13} /> {isAr ? 'رفع نسخة' : 'Upload'}
+                  <input
+                    type="file"
+                    style={{ display: 'none' }}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) void handleSignedCopyUpload(c, f);
+                    }}
+                  />
+                </label>
+              ),
+          },
+          {
+            key: 'actions',
+            header: isAr ? 'إجراءات' : 'Actions',
+            sortable: false,
+            filterType: 'none',
+            render: (c) => (
+              <div className={styles.iconActionGroup}>
+                <button
+                  type="button"
+                  className={styles.iconActionBtn}
+                  title={isAr ? 'طباعة' : 'Print'}
+                  aria-label={isAr ? `طباعة ${c.handoverNumber}` : `Print ${c.handoverNumber}`}
+                  onClick={() => openPrintGroup(c)}
+                >
+                  <Printer size={15} aria-hidden="true" />
+                </button>
+                {canTransfer && c.status === 'active' && (
+                  <>
+                    <button
+                      type="button"
+                      className={styles.iconActionBtn}
+                      title={isAr ? 'نقل لموظف' : 'Transfer to Person'}
+                      aria-label={isAr ? `نقل ${c.assetTag} لموظف` : `Transfer ${c.assetTag} to person`}
+                      onClick={() => {
+                        setTpTarget(c);
+                        setTpPrimaryEmpId(tdcEmployees.find((e) => e.id !== c.primaryEmployeeId)?.id || c.primaryEmployeeId);
+                        setTpSecondaryEmpId('');
+                        setTpReason('');
+                      }}
+                    >
+                      <ArrowRightLeft size={15} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      className={styles.iconActionBtn}
+                      title={isAr ? 'نقل لمشروع' : 'Transfer to Project'}
+                      aria-label={isAr ? `نقل ${c.assetTag} لمشروع` : `Transfer ${c.assetTag} to project`}
+                      onClick={() => {
+                        setPjTarget(c);
+                        setPjProjectId(workSites.find((w) => w.id !== c.projectId)?.id || c.projectId);
+                        setPjLocationId('');
+                        setPjPrimaryEmpId('');
+                        setPjReason('');
+                      }}
+                    >
+                      <Building2 size={15} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      className={`${styles.iconActionBtn} ${styles.iconActionBtnDanger}`}
+                      title={isAr ? 'إرجاع إلى المخزن' : 'Return to Store'}
+                      aria-label={isAr ? `إرجاع ${c.assetTag}` : `Return ${c.assetTag}`}
+                      onClick={() => {
+                        setRetTarget(c);
+                        setRetStatus('In store');
+                        setRetCondition(c.assetCondition || 'Good');
+                        setRetNote('');
+                      }}
+                    >
+                      <RotateCcw size={15} aria-hidden="true" />
+                    </button>
+                  </>
+                )}
+              </div>
+            ),
+          },
+        ]}
+        rows={items}
+        rowKey={(c) => c.id}
+        loading={loading}
+        loadingText={isAr ? 'جارٍ التحميل...' : 'Loading handovers...'}
+        emptyText={isAr ? 'لا توجد سجلات عهدة.' : 'No custody records found.'}
+        searchPlaceholder={isAr ? 'بحث برقم التسليم أو الأصل أو المستلم...' : 'Search handover #, asset, custodian, project...'}
+      />
 
       {/* Deploy Handover Modal */}
       <Modal

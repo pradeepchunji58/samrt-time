@@ -7,6 +7,7 @@ import { assetBadgeStyle, downloadTextFile, formatDateShort, formatMoney, warran
 import styles from '../../components/assets/assets.module.css';
 import { Button } from '../../components/ui/Button';
 import { SelectField } from '../../components/ui/Input';
+import { Table } from '../../components/ui/Table';
 import { Tabs } from '../../components/ui/Tabs';
 import type { Lang } from '../../i18n/translations';
 import type { AssetValuationReportDTO, Company, Principal, ProjectLocationDTO, WorkSite } from '../../types/api';
@@ -153,177 +154,373 @@ export function AssetsValuationReportPage({ lang, user, company, workSites, onNa
         <div className={styles.mutedText}>Loading report...</div>
       ) : (
         report && (
-          <div className={styles.tableWrap}>
+          <>
             {tab === 'project_values' && (
-              <table className={styles.table}>
-                <thead>
-                  <tr>
-                    <th>Project</th>
-                    <th>Total Assets</th>
-                    <th>Movable</th>
-                    <th>Fixed</th>
-                    <th>Non-movable</th>
-                    {report.canViewValue && <th>Combined Value</th>}
-                    {report.canViewValue && <th>Book Value</th>}
-                  </tr>
-                </thead>
-                <tbody>
-                  {report.projectValues.map((row) => (
-                    <tr key={row.projectId}>
-                      <td><strong>{row.projectName}</strong></td>
-                      <td>{row.assetCount}</td>
-                      <td>{row.movableCount} {report.canViewValue ? `(${formatMoney(row.movableValue)})` : ''}</td>
-                      <td>{row.fixedCount} {report.canViewValue ? `(${formatMoney(row.fixedValue)})` : ''}</td>
-                      <td>{row.nonMovableCount} {report.canViewValue ? `(${formatMoney(row.nonMovableValue)})` : ''}</td>
-                      {report.canViewValue && <td><strong>{formatMoney(row.combinedTotalValue)}</strong></td>}
-                      {report.canViewValue && <td>{formatMoney(row.bookValue)}</td>}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              <Table
+                tableId="assets-val-project-values"
+                userId={user.userId}
+                columns={[
+                  {
+                    key: 'projectName',
+                    header: 'Project',
+                    filterType: 'select',
+                    filterValue: (r) => r.projectName,
+                    sortValue: (r) => r.projectName,
+                    render: (r) => <strong>{r.projectName}</strong>,
+                  },
+                  {
+                    key: 'assetCount',
+                    header: 'Total Assets',
+                    numeric: true,
+                    sortType: 'number',
+                    sortValue: (r) => r.assetCount,
+                    render: (r) => r.assetCount,
+                  },
+                  {
+                    key: 'movableCount',
+                    header: 'Movable',
+                    numeric: true,
+                    sortType: 'number',
+                    sortValue: (r) => r.movableCount,
+                    render: (r) => `${r.movableCount} ${report.canViewValue ? `(${formatMoney(r.movableValue)})` : ''}`,
+                  },
+                  {
+                    key: 'fixedCount',
+                    header: 'Fixed',
+                    numeric: true,
+                    sortType: 'number',
+                    sortValue: (r) => r.fixedCount,
+                    render: (r) => `${r.fixedCount} ${report.canViewValue ? `(${formatMoney(r.fixedValue)})` : ''}`,
+                  },
+                  {
+                    key: 'nonMovableCount',
+                    header: 'Non-movable',
+                    numeric: true,
+                    sortType: 'number',
+                    sortValue: (r) => r.nonMovableCount,
+                    render: (r) => `${r.nonMovableCount} ${report.canViewValue ? `(${formatMoney(r.nonMovableValue)})` : ''}`,
+                  },
+                  ...(report.canViewValue
+                    ? [
+                        {
+                          key: 'combinedTotalValue',
+                          header: 'Combined Value',
+                          numeric: true,
+                          sortType: 'number' as const,
+                          sortValue: (r: (typeof report.projectValues)[number]) => r.combinedTotalValue,
+                          render: (r: (typeof report.projectValues)[number]) => <strong>{formatMoney(r.combinedTotalValue)}</strong>,
+                        },
+                        {
+                          key: 'bookValue',
+                          header: 'Book Value',
+                          numeric: true,
+                          sortType: 'number' as const,
+                          sortValue: (r: (typeof report.projectValues)[number]) => r.bookValue,
+                          render: (r: (typeof report.projectValues)[number]) => formatMoney(r.bookValue),
+                        },
+                      ]
+                    : []),
+                ]}
+                rows={report.projectValues}
+                rowKey={(r) => r.projectId}
+                emptyText={isAr ? 'لا توجد بيانات مشاريع.' : 'No project valuation data.'}
+              />
             )}
 
             {tab === 'employee_custody' && (
-              <table className={styles.table}>
-                <thead>
-                  <tr>
-                    <th>TDC Employee</th>
-                    <th>Code & Department</th>
-                    <th>Project</th>
-                    <th>Active Assets</th>
-                    <th>Asset Tags</th>
-                    {report.canViewValue && <th>Total Value</th>}
-                    {report.canViewValue && <th>Book Value</th>}
-                  </tr>
-                </thead>
-                <tbody>
-                  {report.employeeCustody.map((row) => (
-                    <tr key={row.employeeId}>
-                      <td><strong>{row.employeeName}</strong></td>
-                      <td>{row.employeeCode || '—'} · {row.department}</td>
-                      <td>{row.projectName}</td>
-                      <td>{row.assetCount}</td>
-                      <td>{row.tags.join(', ')}</td>
-                      {report.canViewValue && <td>{formatMoney(row.totalValue)}</td>}
-                      {report.canViewValue && <td>{formatMoney(row.bookValue)}</td>}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              <Table
+                tableId="assets-val-employee-custody"
+                userId={user.userId}
+                columns={[
+                  {
+                    key: 'employeeName',
+                    header: 'TDC Employee',
+                    filterType: 'text',
+                    sortValue: (r) => r.employeeName,
+                    render: (r) => <strong>{r.employeeName}</strong>,
+                  },
+                  {
+                    key: 'department',
+                    header: 'Code & Department',
+                    filterType: 'select',
+                    filterValue: (r) => r.department,
+                    sortValue: (r) => `${r.employeeCode || ''} ${r.department}`,
+                    render: (r) => `${r.employeeCode || '—'} · ${r.department}`,
+                  },
+                  {
+                    key: 'projectName',
+                    header: 'Project',
+                    filterType: 'select',
+                    filterValue: (r) => r.projectName,
+                    sortValue: (r) => r.projectName,
+                    render: (r) => r.projectName,
+                  },
+                  {
+                    key: 'assetCount',
+                    header: 'Active Assets',
+                    numeric: true,
+                    sortType: 'number',
+                    sortValue: (r) => r.assetCount,
+                    render: (r) => r.assetCount,
+                  },
+                  {
+                    key: 'tags',
+                    header: 'Asset Tags',
+                    filterType: 'text',
+                    sortValue: (r) => r.tags.join(', '),
+                    render: (r) => r.tags.join(', '),
+                  },
+                  ...(report.canViewValue
+                    ? [
+                        {
+                          key: 'totalValue',
+                          header: 'Total Value',
+                          numeric: true,
+                          sortType: 'number' as const,
+                          sortValue: (r: (typeof report.employeeCustody)[number]) => r.totalValue,
+                          render: (r: (typeof report.employeeCustody)[number]) => formatMoney(r.totalValue),
+                        },
+                        {
+                          key: 'bookValue',
+                          header: 'Book Value',
+                          numeric: true,
+                          sortType: 'number' as const,
+                          sortValue: (r: (typeof report.employeeCustody)[number]) => r.bookValue,
+                          render: (r: (typeof report.employeeCustody)[number]) => formatMoney(r.bookValue),
+                        },
+                      ]
+                    : []),
+                ]}
+                rows={report.employeeCustody}
+                rowKey={(r) => r.employeeId}
+                emptyText={isAr ? 'لا توجد عهد لموظفين.' : 'No employee custody holdings found.'}
+              />
             )}
 
             {tab === 'contractor_assets' && (
-              <table className={styles.table}>
-                <thead>
-                  <tr>
-                    <th>Contractor Company</th>
-                    <th>Live Hardware Count</th>
-                    <th>Holder Count</th>
-                    <th>Assigned Personnel</th>
-                    <th>Asset Tags</th>
-                    {report.canViewValue && <th>Total Value</th>}
-                    {report.canViewValue && <th>Book Value</th>}
-                  </tr>
-                </thead>
-                <tbody>
-                  {report.contractorAssets.length === 0 ? (
-                    <tr>
-                      <td colSpan={7} style={{ textAlign: 'center', color: 'var(--color-text-muted)' }}>
-                        {isAr ? 'لا توجد أصول لدى مقاولين.' : 'No live assets held by contractor personnel.'}
-                      </td>
-                    </tr>
-                  ) : (
-                    report.contractorAssets.map((row) => (
-                      <tr key={row.contractorId}>
-                        <td><strong>{row.contractorName}</strong></td>
-                        <td>{row.liveHardwareCount}</td>
-                        <td>{row.holderCount}</td>
-                        <td>{row.holders.join(', ')}</td>
-                        <td>{row.tags.join(', ')}</td>
-                        {report.canViewValue && <td>{formatMoney(row.totalValue)}</td>}
-                        {report.canViewValue && <td>{formatMoney(row.bookValue)}</td>}
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
+              <Table
+                tableId="assets-val-contractor-assets"
+                userId={user.userId}
+                columns={[
+                  {
+                    key: 'contractorName',
+                    header: 'Contractor Company',
+                    filterType: 'text',
+                    sortValue: (r) => r.contractorName,
+                    render: (r) => <strong>{r.contractorName}</strong>,
+                  },
+                  {
+                    key: 'liveHardwareCount',
+                    header: 'Live Hardware Count',
+                    numeric: true,
+                    sortType: 'number',
+                    sortValue: (r) => r.liveHardwareCount,
+                    render: (r) => r.liveHardwareCount,
+                  },
+                  {
+                    key: 'holderCount',
+                    header: 'Holder Count',
+                    numeric: true,
+                    sortType: 'number',
+                    sortValue: (r) => r.holderCount,
+                    render: (r) => r.holderCount,
+                  },
+                  {
+                    key: 'holders',
+                    header: 'Assigned Personnel',
+                    filterType: 'text',
+                    sortValue: (r) => r.holders.join(', '),
+                    render: (r) => r.holders.join(', '),
+                  },
+                  {
+                    key: 'tags',
+                    header: 'Asset Tags',
+                    filterType: 'text',
+                    sortValue: (r) => r.tags.join(', '),
+                    render: (r) => r.tags.join(', '),
+                  },
+                  ...(report.canViewValue
+                    ? [
+                        {
+                          key: 'totalValue',
+                          header: 'Total Value',
+                          numeric: true,
+                          sortType: 'number' as const,
+                          sortValue: (r: (typeof report.contractorAssets)[number]) => r.totalValue,
+                          render: (r: (typeof report.contractorAssets)[number]) => formatMoney(r.totalValue),
+                        },
+                        {
+                          key: 'bookValue',
+                          header: 'Book Value',
+                          numeric: true,
+                          sortType: 'number' as const,
+                          sortValue: (r: (typeof report.contractorAssets)[number]) => r.bookValue,
+                          render: (r: (typeof report.contractorAssets)[number]) => formatMoney(r.bookValue),
+                        },
+                      ]
+                    : []),
+                ]}
+                rows={report.contractorAssets}
+                rowKey={(r) => r.contractorId}
+                emptyText={isAr ? 'لا توجد أصول لدى مقاولين.' : 'No live assets held by contractor personnel.'}
+              />
             )}
 
             {tab === 'warranty' && (
-              <table className={styles.table}>
-                <thead>
-                  <tr>
-                    <th>Tag</th>
-                    <th>Description</th>
-                    <th>Category</th>
-                    <th>Project</th>
-                    <th>Vendor</th>
-                    <th>Expiry</th>
-                    <th>Status</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {report.warrantyExpiry.map((row) => (
-                    <tr key={row.assetId}>
-                      <td>
-                        <button type="button" className={styles.linkBtn} onClick={() => onNavigate(`/assets/detail/${row.assetId}`)}>
-                          {row.tag}
-                        </button>
-                      </td>
-                      <td>{row.description}</td>
-                      <td>{row.categoryName}</td>
-                      <td>{row.projectName}</td>
-                      <td>{row.vendor || '—'}</td>
-                      <td>{formatDateShort(row.warrantyExpiry)}</td>
-                      <td>
-                        <span className={styles.statusBadge} style={assetBadgeStyle(row.warrantyColorToken)}>
-                          {warrantyLabel(row.warrantyStatus, row.daysRemaining, lang)}
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              <Table
+                tableId="assets-val-warranty"
+                userId={user.userId}
+                columns={[
+                  {
+                    key: 'tag',
+                    header: 'Tag',
+                    filterType: 'text',
+                    sortValue: (r) => r.tag,
+                    render: (r) => (
+                      <button type="button" className={styles.linkBtn} onClick={() => onNavigate(`/assets/detail/${r.assetId}`)}>
+                        {r.tag}
+                      </button>
+                    ),
+                  },
+                  {
+                    key: 'description',
+                    header: 'Description',
+                    filterType: 'text',
+                    sortValue: (r) => r.description,
+                    render: (r) => r.description,
+                  },
+                  {
+                    key: 'categoryName',
+                    header: 'Category',
+                    filterType: 'select',
+                    filterValue: (r) => r.categoryName,
+                    sortValue: (r) => r.categoryName,
+                    render: (r) => r.categoryName,
+                  },
+                  {
+                    key: 'projectName',
+                    header: 'Project',
+                    filterType: 'select',
+                    filterValue: (r) => r.projectName,
+                    sortValue: (r) => r.projectName,
+                    render: (r) => r.projectName,
+                  },
+                  {
+                    key: 'vendor',
+                    header: 'Vendor',
+                    filterType: 'text',
+                    sortValue: (r) => r.vendor || '',
+                    render: (r) => r.vendor || '—',
+                  },
+                  {
+                    key: 'warrantyExpiry',
+                    header: 'Expiry',
+                    filterType: 'date',
+                    sortType: 'date',
+                    sortValue: (r) => r.warrantyExpiry,
+                    render: (r) => formatDateShort(r.warrantyExpiry),
+                  },
+                  {
+                    key: 'warrantyStatus',
+                    header: 'Status',
+                    filterType: 'select',
+                    filterValue: (r) => r.warrantyStatus,
+                    sortValue: (r) => r.daysRemaining,
+                    sortType: 'number',
+                    render: (r) => (
+                      <span className={styles.statusBadge} style={assetBadgeStyle(r.warrantyColorToken)}>
+                        {warrantyLabel(r.warrantyStatus, r.daysRemaining, lang)}
+                      </span>
+                    ),
+                  },
+                ]}
+                rows={report.warrantyExpiry}
+                rowKey={(r) => r.assetId}
+                emptyText={isAr ? 'لا توجد بيانات ضمان.' : 'No warranty entries found.'}
+              />
             )}
 
             {tab === 'missing_docs' && (
-              <table className={styles.table}>
-                <thead>
-                  <tr>
-                    <th>Tag</th>
-                    <th>Description</th>
-                    <th>Project / Location</th>
-                    <th>Invoice #</th>
-                    <th>Oracle Ref #</th>
-                    <th>Missing Flags</th>
-                    {report.canViewValue && <th>Value</th>}
-                  </tr>
-                </thead>
-                <tbody>
-                  {report.missingDocs.map((row) => (
-                    <tr key={row.assetId}>
-                      <td>
-                        <button type="button" className={styles.linkBtn} onClick={() => onNavigate(`/assets/detail/${row.assetId}`)}>
-                          {row.tag}
-                        </button>
-                      </td>
-                      <td>{row.description}</td>
-                      <td>{row.projectName} {row.locationName ? `· ${row.locationName}` : ''}</td>
-                      <td>{row.invoiceNumber || '—'}</td>
-                      <td>{row.oracleRef || '—'}</td>
-                      <td>
-                        <div className={styles.actionsRow}>
-                          {row.missingBill && <span className={styles.statusBadge} style={assetBadgeStyle('red')}>Missing Bill</span>}
-                          {row.missingOracle && <span className={styles.statusBadge} style={assetBadgeStyle('amber')}>Missing Oracle</span>}
-                        </div>
-                      </td>
-                      {report.canViewValue && <td>{formatMoney(row.totalValue)}</td>}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              <Table
+                tableId="assets-val-missing-docs"
+                userId={user.userId}
+                columns={[
+                  {
+                    key: 'tag',
+                    header: 'Tag',
+                    filterType: 'text',
+                    sortValue: (r) => r.tag,
+                    render: (r) => (
+                      <button type="button" className={styles.linkBtn} onClick={() => onNavigate(`/assets/detail/${r.assetId}`)}>
+                        {r.tag}
+                      </button>
+                    ),
+                  },
+                  {
+                    key: 'description',
+                    header: 'Description',
+                    filterType: 'text',
+                    sortValue: (r) => r.description,
+                    render: (r) => r.description,
+                  },
+                  {
+                    key: 'projectName',
+                    header: 'Project / Location',
+                    filterType: 'select',
+                    filterValue: (r) => r.projectName,
+                    sortValue: (r) => `${r.projectName} ${r.locationName || ''}`,
+                    render: (r) => `${r.projectName} ${r.locationName ? `· ${r.locationName}` : ''}`,
+                  },
+                  {
+                    key: 'invoiceNumber',
+                    header: 'Invoice #',
+                    filterType: 'text',
+                    sortValue: (r) => r.invoiceNumber || '',
+                    render: (r) => r.invoiceNumber || '—',
+                  },
+                  {
+                    key: 'oracleRef',
+                    header: 'Oracle Ref #',
+                    filterType: 'text',
+                    sortValue: (r) => r.oracleRef || '',
+                    render: (r) => r.oracleRef || '—',
+                  },
+                  {
+                    key: 'missingFlags',
+                    header: 'Missing Flags',
+                    filterType: 'select',
+                    filterValue: (r) => [
+                      ...(r.missingBill ? ['Missing Bill'] : []),
+                      ...(r.missingOracle ? ['Missing Oracle'] : []),
+                    ],
+                    sortType: 'number',
+                    sortValue: (r) => (r.missingBill ? 1 : 0) + (r.missingOracle ? 1 : 0),
+                    render: (r) => (
+                      <div className={styles.actionsRow}>
+                        {r.missingBill && <span className={styles.statusBadge} style={assetBadgeStyle('red')}>Missing Bill</span>}
+                        {r.missingOracle && <span className={styles.statusBadge} style={assetBadgeStyle('amber')}>Missing Oracle</span>}
+                      </div>
+                    ),
+                  },
+                  ...(report.canViewValue
+                    ? [
+                        {
+                          key: 'totalValue',
+                          header: 'Value',
+                          numeric: true,
+                          sortType: 'number' as const,
+                          sortValue: (r: (typeof report.missingDocs)[number]) => r.totalValue,
+                          render: (r: (typeof report.missingDocs)[number]) => formatMoney(r.totalValue),
+                        },
+                      ]
+                    : []),
+                ]}
+                rows={report.missingDocs}
+                rowKey={(r) => r.assetId}
+                emptyText={isAr ? 'لا توجد وثائق مفقودة.' : 'No missing invoice/Oracle records found.'}
+              />
             )}
-          </div>
+          </>
         )
       )}
 

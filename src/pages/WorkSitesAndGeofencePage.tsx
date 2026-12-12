@@ -46,6 +46,8 @@ export function WorkSitesAndGeofencePage({
   const [locName, setLocName] = useState('');
   const [locCode, setLocCode] = useState('');
   const [locAddr, setLocAddr] = useState('');
+  const [deleteLocTarget, setDeleteLocTarget] = useState<ProjectLocationDTO | null>(null);
+  const [deletingLoc, setDeletingLoc] = useState(false);
 
   const canWrite = user.permissions.includes('*') || user.permissions.includes('worksites:write') || user.permissions.includes('assets:config');
 
@@ -96,21 +98,44 @@ export function WorkSitesAndGeofencePage({
     }
   }
 
+  async function confirmDeleteLocation() {
+    if (!deleteLocTarget) return;
+    setDeletingLoc(true);
+    setLocError(null);
+    try {
+      await api.deleteProjectLocation(deleteLocTarget.id);
+      setDeleteLocTarget(null);
+      await loadLocations();
+    } catch (err) {
+      setLocError(err instanceof Error ? err.message : 'Failed to delete location');
+    } finally {
+      setDeletingLoc(false);
+    }
+  }
+
   const locationColumns: Column<ProjectLocationDTO>[] = [
     {
       key: 'project',
       header: isAr ? 'المشروع' : 'Project',
+      filterType: 'select',
       render: (l) => workSites.find((w) => w.id === l.projectId)?.name || l.projectId,
     },
-    { key: 'type', header: isAr ? 'النوع' : 'Type', render: (l) => (l.type === 'camp' ? 'Camp' : 'Site') },
-    { key: 'name', header: isAr ? 'الاسم' : 'Location Name', render: (l) => l.name },
-    { key: 'code', header: isAr ? 'الرمز' : 'Code', render: (l) => l.code || '—' },
-    { key: 'addr', header: isAr ? 'العنوان' : 'Address', render: (l) => l.address || '—' },
+    {
+      key: 'type',
+      header: isAr ? 'النوع' : 'Type',
+      filterType: 'select',
+      render: (l) => (l.type === 'camp' ? 'Camp' : 'Site'),
+    },
+    { key: 'name', header: isAr ? 'الاسم' : 'Location Name', filterType: 'text', render: (l) => l.name },
+    { key: 'code', header: isAr ? 'الرمز' : 'Code', filterType: 'text', render: (l) => l.code || '—' },
+    { key: 'addr', header: isAr ? 'العنوان' : 'Address', filterType: 'text', render: (l) => l.address || '—' },
     ...(canWrite
       ? [
           {
             key: 'act',
             header: t.actions,
+            sortable: false,
+            filterType: 'none' as const,
             render: (l: ProjectLocationDTO) => (
               <div className={pagesStyles.actionRow}>
                 <Button
@@ -131,7 +156,7 @@ export function WorkSitesAndGeofencePage({
                 <Button
                   size="sm"
                   variant="danger"
-                  onClick={() => void api.deleteProjectLocation(l.id).then(loadLocations)}
+                  onClick={() => setDeleteLocTarget(l)}
                 >
                   Delete
                 </Button>
@@ -205,6 +230,8 @@ export function WorkSitesAndGeofencePage({
         >
           {locError && <div className={pagesStyles.errorBox} style={{ marginBottom: 12 }}>{locError}</div>}
           <Table
+            tableId="project-locations"
+            userId={user.userId}
             columns={locationColumns}
             rows={locations}
             rowKey={(l) => l.id}
@@ -238,6 +265,38 @@ export function WorkSitesAndGeofencePage({
             <Button type="button" variant="secondary" onClick={() => setLocModalOpen(false)}>{t.cancel}</Button>
           </div>
         </form>
+      </Modal>
+
+      <Modal
+        open={Boolean(deleteLocTarget)}
+        onClose={() => {
+          if (!deletingLoc) setDeleteLocTarget(null);
+        }}
+        title={isAr ? 'تأكيد حذف الموقع' : 'Confirm Delete Project Location'}
+      >
+        <div className={pagesStyles.modalForm}>
+          <p style={{ margin: 0, fontSize: 13 }}>
+            {isAr
+              ? `هل أنت متأكد من حذف الموقع "${deleteLocTarget?.name}"؟`
+              : `Delete project location "${deleteLocTarget?.name}"? This action cannot be undone.`}
+          </p>
+          <div className={pagesStyles.actionRow}>
+            <Button
+              variant="danger"
+              disabled={deletingLoc}
+              onClick={() => void confirmDeleteLocation()}
+            >
+              {deletingLoc ? 'Deleting...' : isAr ? 'حذف' : 'Delete'}
+            </Button>
+            <Button
+              variant="secondary"
+              disabled={deletingLoc}
+              onClick={() => setDeleteLocTarget(null)}
+            >
+              {t.cancel}
+            </Button>
+          </div>
+        </div>
       </Modal>
     </div>
   );

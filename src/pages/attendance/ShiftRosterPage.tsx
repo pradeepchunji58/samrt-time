@@ -3,6 +3,7 @@ import { api } from '../../api/client';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { SelectField, TextField } from '../../components/ui/Input';
+import { Modal } from '../../components/ui/Modal';
 import { translations, type Lang } from '../../i18n/translations';
 import type { Company, EmployeeDTO, Principal, WorkSite } from '../../types/api';
 import pagesStyles from '../Pages.module.css';
@@ -24,6 +25,7 @@ export function ShiftRosterPage({ lang, user: _user, company: _company, employee
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [confirmPublishOpen, setConfirmPublishOpen] = useState(false);
 
   const loadRoster = async () => {
     setLoading(true);
@@ -83,8 +85,8 @@ export function ShiftRosterPage({ lang, user: _user, company: _company, employee
     }
   }
 
-  async function handlePublishRoster() {
-    if (!window.confirm('Publish and notify employees of this month’s shift roster?')) return;
+  async function confirmPublishRoster() {
+    setConfirmPublishOpen(false);
     setError(null);
     try {
       await api.publishShiftRoster(selectedMonth);
@@ -103,7 +105,7 @@ export function ShiftRosterPage({ lang, user: _user, company: _company, employee
             <Button size="sm" variant="secondary" onClick={() => void loadRoster()}>
               Refresh
             </Button>
-            <Button size="sm" onClick={() => void handlePublishRoster()}>
+            <Button size="sm" onClick={() => setConfirmPublishOpen(true)}>
               Publish & Notify Roster
             </Button>
           </div>
@@ -201,6 +203,26 @@ export function ShiftRosterPage({ lang, user: _user, company: _company, employee
           </div>
         )}
       </Card>
+
+      <Modal
+        open={confirmPublishOpen}
+        title="Publish Shift Roster"
+        onClose={() => setConfirmPublishOpen(false)}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <p style={{ margin: 0, fontSize: 13 }}>
+            Publish and notify employees of this month’s shift roster ({selectedMonth})?
+          </p>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+            <Button type="button" variant="secondary" onClick={() => setConfirmPublishOpen(false)}>
+              {t.cancel}
+            </Button>
+            <Button type="button" onClick={() => void confirmPublishRoster()}>
+              Publish & Notify
+            </Button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }

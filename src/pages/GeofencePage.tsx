@@ -4,6 +4,7 @@ import { MapView, type DraftZoneState } from '../components/MapView';
 import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
 import { SelectField, TextField } from '../components/ui/Input';
+import { Modal } from '../components/ui/Modal';
 import { StatusText } from '../components/ui/StatusText';
 import { Table, type Column } from '../components/ui/Table';
 import { translations, type Lang } from '../i18n/translations';
@@ -51,6 +52,7 @@ export function GeofencePage({ lang, user, workSites, employees }: Props) {
   const [assignedEmployeeId, setAssignedEmployeeId] = useState('');
   const [fitTrigger, setFitTrigger] = useState(0);
   const [saving, setSaving] = useState(false);
+  const [deleteZoneTarget, setDeleteZoneTarget] = useState<GeofenceZoneDTO | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -253,6 +255,10 @@ export function GeofencePage({ lang, user, workSites, employees }: Props) {
     {
       key: 'name',
       header: 'Zone',
+      sortValue: (z) => z.name,
+      filterType: 'text',
+      filterValue: (z) => `${z.name} ${workSites.find((w) => w.id === z.workSiteId)?.name || z.workSiteId}`,
+      searchValue: (z) => `${z.name} ${workSites.find((w) => w.id === z.workSiteId)?.name || z.workSiteId}`,
       render: (z) => (
         <div>
           <div style={{ fontWeight: 600 }}>{z.name}</div>
@@ -266,6 +272,11 @@ export function GeofencePage({ lang, user, workSites, employees }: Props) {
     {
       key: 'geom',
       header: 'Shape & Threshold',
+      sortType: 'number',
+      sortValue: (z) => (z.shape === 'polygon' ? z.vertices.length : z.radiusMeters),
+      filterType: 'text',
+      filterValue: (z) =>
+        `${z.shape === 'polygon' ? `Polygon (${z.vertices.length} pts)` : `Circle ${z.radiusMeters}m`} maxAcc ${z.maxAccuracyMeters}m`,
       render: (z) => (
         <span className={pagesStyles.monoCell}>
           {z.shape === 'polygon' ? `Polygon (${z.vertices.length} pts)` : `Circle ${z.radiusMeters}m`} · maxAcc {z.maxAccuracyMeters}m
@@ -275,6 +286,8 @@ export function GeofencePage({ lang, user, workSites, employees }: Props) {
     {
       key: 'policy',
       header: 'Outside Policy',
+      filterType: 'select',
+      filterValue: (z) => z.outsidePolicy.replace(/_/g, ' '),
       render: (z) => (
         <StatusText
           tone={z.outsidePolicy === 'block' ? 'danger' : z.outsidePolicy === 'require_reason_and_approval' ? 'warning' : 'neutral'}
@@ -285,6 +298,8 @@ export function GeofencePage({ lang, user, workSites, employees }: Props) {
     {
       key: 'act',
       header: t.actions,
+      sortable: false,
+      filterType: 'none',
       render: (z) =>
         canWrite ? (
           <div className={pagesStyles.actionRow}>
@@ -299,7 +314,7 @@ export function GeofencePage({ lang, user, workSites, employees }: Props) {
               size="sm"
               variant="danger"
               disabled={saving}
-              onClick={() => void handleDeleteZone(z.id)}
+              onClick={() => setDeleteZoneTarget(z)}
             >
               Delete
             </Button>
@@ -357,7 +372,10 @@ export function GeofencePage({ lang, user, workSites, employees }: Props) {
                 resetFormToNew(activeSite);
                 setFitTrigger((n) => n + 1);
               }}
-              onDeleteZone={(id) => void handleDeleteZone(id)}
+              onDeleteZone={(id) => {
+                const match = zones.find((z) => z.id === id);
+                if (match) setDeleteZoneTarget(match);
+              }}
             />
           </div>
 
@@ -521,9 +539,52 @@ export function GeofencePage({ lang, user, workSites, employees }: Props) {
         </div>
 
         <div style={{ marginTop: 18 }}>
-          <Table columns={columns} rows={zones} rowKey={(z) => z.id} emptyText="No geofence zones configured." />
+          <Table
+            tableId="geofence-zones"
+            userId={user.userId}
+            columns={columns}
+            rows={zones}
+            rowKey={(z) => z.id}
+            emptyText="No geofence zones configured."
+          />
         </div>
       </Card>
+
+      <Modal
+        open={Boolean(deleteZoneTarget)}
+        onClose={() => {
+          if (!saving) setDeleteZoneTarget(null);
+        }}
+        title={lang === 'ar' ? 'تأكيد حذف النطاق الجغرافي' : 'Confirm Delete Geofence Zone'}
+      >
+        <div className={pagesStyles.modalForm}>
+          <p style={{ margin: 0, fontSize: 13 }}>
+            {lang === 'ar'
+              ? `هل أنت متأكد من حذف النطاق "${deleteZoneTarget?.name}"؟`
+              : `Delete geofence zone "${deleteZoneTarget?.name}"? This action cannot be undone.`}
+          </p>
+          <div className={pagesStyles.actionRow}>
+            <Button
+              variant="danger"
+              disabled={saving}
+              onClick={async () => {
+                if (!deleteZoneTarget) return;
+                await handleDeleteZone(deleteZoneTarget.id);
+                setDeleteZoneTarget(null);
+              }}
+            >
+              {saving ? 'Deleting...' : lang === 'ar' ? 'حذف' : 'Delete'}
+            </Button>
+            <Button
+              variant="secondary"
+              disabled={saving}
+              onClick={() => setDeleteZoneTarget(null)}
+            >
+              {t.cancel}
+            </Button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }

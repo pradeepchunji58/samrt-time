@@ -4,6 +4,7 @@ import { api } from '../api/client';
 import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
 import { StatusText } from '../components/ui/StatusText';
+import { Table, type Column } from '../components/ui/Table';
 import { translations, type Lang } from '../i18n/translations';
 import type {
   ApplyUpdateJobDTO,
@@ -512,37 +513,34 @@ export function SystemUpdatesPage({ lang, user, companies, onRefreshWorkspace }:
                 </div>
               )}
 
-              <div className={styles.tableWrap}>
-                <table className={styles.table}>
-                  <thead>
-                    <tr>
-                      <th>Migration ID</th>
-                      <th>Version</th>
-                      <th>Status</th>
-                      <th>Checksum</th>
-                      <th>Executed By</th>
-                      <th>Finished (UTC)</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {status.appliedMigrations.map((m) => (
-                      <tr key={m.id}>
-                        <td className={styles.mono}>{m.id}</td>
-                        <td className={styles.mono}>{m.version}</td>
-                        <td>
-                          <StatusText
-                            tone={m.status === 'completed' ? 'success' : m.status === 'failed' ? 'danger' : 'warning'}
-                            label={m.status}
-                          />
-                        </td>
-                        <td className={styles.mono}>{m.checksum.slice(0, 14)}...</td>
-                        <td>{m.executedBy}</td>
-                        <td className={styles.mono}>{m.finishedAtUtc || m.startedAtUtc}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              <Table
+                tableId="system-applied-migrations"
+                userId={user.userId}
+                rows={status.appliedMigrations}
+                rowKey={(m) => m.id}
+                emptyText="No applied migrations recorded."
+                columns={[
+                  { key: 'id', header: 'Migration ID', sortType: 'text', filterType: 'text', sortValue: (m) => m.id, filterValue: (m) => m.id, render: (m) => <span className={styles.mono}>{m.id}</span> },
+                  { key: 'version', header: 'Version', sortType: 'text', filterType: 'text', sortValue: (m) => m.version, filterValue: (m) => m.version, render: (m) => <span className={styles.mono}>{m.version}</span> },
+                  {
+                    key: 'status',
+                    header: 'Status',
+                    sortType: 'text',
+                    filterType: 'select',
+                    sortValue: (m) => m.status,
+                    filterValue: (m) => m.status,
+                    render: (m) => (
+                      <StatusText
+                        tone={m.status === 'completed' ? 'success' : m.status === 'failed' ? 'danger' : 'warning'}
+                        label={m.status}
+                      />
+                    ),
+                  },
+                  { key: 'checksum', header: 'Checksum', sortType: 'text', filterType: 'text', sortValue: (m) => m.checksum, filterValue: (m) => m.checksum, render: (m) => <span className={styles.mono}>{m.checksum.slice(0, 14)}...</span> },
+                  { key: 'executedBy', header: 'Executed By', sortType: 'text', filterType: 'select', sortValue: (m) => m.executedBy, filterValue: (m) => m.executedBy, render: (m) => m.executedBy },
+                  { key: 'finishedAtUtc', header: 'Finished (UTC)', sortType: 'date', filterType: 'date', sortValue: (m) => m.finishedAtUtc || m.startedAtUtc, render: (m) => <span className={styles.mono}>{m.finishedAtUtc || m.startedAtUtc}</span> },
+                ]}
+              />
             </div>
           </Card>
 
@@ -594,62 +592,69 @@ export function SystemUpdatesPage({ lang, user, companies, onRefreshWorkspace }:
                 </div>
               )}
 
-              <div className={styles.tableWrap}>
-                <table className={styles.table}>
-                  <thead>
-                    <tr>
-                      <th>Backup File</th>
-                      <th>Reason</th>
-                      <th>Versions</th>
-                      <th>Size / Files</th>
-                      <th>Created (UTC)</th>
-                      <th>Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {backups.length === 0 && (
-                      <tr>
-                        <td colSpan={6} className={styles.muted}>
-                          No encrypted backups stored yet.
-                        </td>
-                      </tr>
-                    )}
-                    {backups.map((b) => (
-                      <tr key={b.id}>
-                        <td className={styles.mono}>{b.fileName}</td>
-                        <td>{b.reason}</td>
-                        <td className={styles.mono}>
+              <Table
+                tableId="system-backups"
+                userId={user.userId}
+                rows={backups}
+                rowKey={(b) => b.id}
+                emptyText="No encrypted backups stored yet."
+                columns={
+                  [
+                    { key: 'fileName', header: 'Backup File', sortType: 'text', filterType: 'text', sortValue: (b) => b.fileName, filterValue: (b) => b.fileName, render: (b) => <span className={styles.mono}>{b.fileName}</span> },
+                    { key: 'reason', header: 'Reason', sortType: 'text', filterType: 'select', sortValue: (b) => b.reason, filterValue: (b) => b.reason, render: (b) => b.reason },
+                    {
+                      key: 'versions',
+                      header: 'Versions',
+                      sortType: 'text',
+                      filterType: 'text',
+                      sortValue: (b) => `${b.appVersion} / ${b.schemaVersion}`,
+                      filterValue: (b) => `code=${b.appVersion} schema=${b.schemaVersion}`,
+                      render: (b) => (
+                        <span className={styles.mono}>
                           code={b.appVersion} / schema={b.schemaVersion}
-                        </td>
-                        <td>
-                          {formatBytes(b.encryptedBytes)} · {b.uploadedFilesCount} files
-                        </td>
-                        <td className={styles.mono}>{b.createdAtUtc}</td>
-                        <td>
-                          <div className={styles.actionsRow}>
-                            <Button variant="secondary" size="sm" onClick={() => void handleVerifyBackup(b.id)} disabled={busy}>
-                              Verify
-                            </Button>
-                            <Button variant="secondary" size="sm" onClick={() => void handleRestoreBackup(b.id, true)} disabled={busy}>
-                              Dry-Run Restore
-                            </Button>
-                            <Button variant="danger" size="sm" onClick={() => void handleRestoreBackup(b.id, false)} disabled={busy}>
-                              Restore
-                            </Button>
-                            <a
-                              href={api.systemDownloadBackupUrl(b.id)}
-                              download={b.fileName}
-                              className={styles.tabBtn}
-                            >
-                              <Download size={12} aria-hidden="true" /> Download
-                            </a>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                        </span>
+                      ),
+                    },
+                    {
+                      key: 'sizeFiles',
+                      header: 'Size / Files',
+                      numeric: true,
+                      sortType: 'number',
+                      filterType: 'text',
+                      sortValue: (b) => b.encryptedBytes,
+                      filterValue: (b) => `${formatBytes(b.encryptedBytes)} ${b.uploadedFilesCount} files`,
+                      render: (b) => `${formatBytes(b.encryptedBytes)} · ${b.uploadedFilesCount} files`,
+                    },
+                    { key: 'createdAtUtc', header: 'Created (UTC)', sortType: 'date', filterType: 'date', sortValue: (b) => b.createdAtUtc, render: (b) => <span className={styles.mono}>{b.createdAtUtc}</span> },
+                    {
+                      key: 'actions',
+                      header: 'Actions',
+                      sortable: false,
+                      filterType: 'none',
+                      render: (b) => (
+                        <div className={styles.actionsRow}>
+                          <Button variant="secondary" size="sm" onClick={() => void handleVerifyBackup(b.id)} disabled={busy}>
+                            Verify
+                          </Button>
+                          <Button variant="secondary" size="sm" onClick={() => void handleRestoreBackup(b.id, true)} disabled={busy}>
+                            Dry-Run Restore
+                          </Button>
+                          <Button variant="danger" size="sm" onClick={() => void handleRestoreBackup(b.id, false)} disabled={busy}>
+                            Restore
+                          </Button>
+                          <a
+                            href={api.systemDownloadBackupUrl(b.id)}
+                            download={b.fileName}
+                            className={styles.tabBtn}
+                          >
+                            <Download size={12} aria-hidden="true" /> Download
+                          </a>
+                        </div>
+                      ),
+                    },
+                  ] satisfies Column<BackupMetadataDTO>[]
+                }
+              />
             </div>
           </Card>
 
@@ -1011,51 +1016,50 @@ export function SystemUpdatesPage({ lang, user, companies, onRefreshWorkspace }:
             </div>
           }
         >
-          <div className={styles.tableWrap}>
-            <table className={styles.table}>
-              <thead>
-                <tr>
-                  <th>When (UTC)</th>
-                  <th>Type</th>
-                  <th>From → To</th>
-                  <th>Who</th>
-                  <th>Duration</th>
-                  <th>Result</th>
-                  <th>Notes / Logs</th>
-                </tr>
-              </thead>
-              <tbody>
-                {history.length === 0 && (
-                  <tr>
-                    <td colSpan={7} className={styles.muted}>
-                      No system updates or rollbacks recorded yet.
-                    </td>
-                  </tr>
-                )}
-                {history.map((h) => (
-                  <tr key={h.id}>
-                    <td className={styles.mono}>{h.startedAtUtc}</td>
-                    <td>{h.type}</td>
-                    <td className={styles.mono}>
-                      {h.fromVersion} → {h.toVersion}
-                    </td>
-                    <td>{h.executedBy}</td>
-                    <td className={styles.mono}>{h.durationMs ? `${h.durationMs} ms` : '—'}</td>
-                    <td>
-                      <StatusText
-                        tone={h.status === 'completed' ? 'success' : h.status === 'failed' ? 'danger' : 'warning'}
-                        label={h.status}
-                      />
-                    </td>
-                    <td>
+          <Table
+            tableId="system-update-history"
+            userId={user.userId}
+            rows={history}
+            rowKey={(h) => h.id}
+            emptyText="No system updates or rollbacks recorded yet."
+            columns={
+              [
+                { key: 'startedAtUtc', header: 'When (UTC)', sortType: 'date', filterType: 'date', sortValue: (h) => h.startedAtUtc, render: (h) => <span className={styles.mono}>{h.startedAtUtc}</span> },
+                { key: 'type', header: 'Type', sortType: 'text', filterType: 'select', sortValue: (h) => h.type, filterValue: (h) => h.type, render: (h) => h.type },
+                { key: 'versions', header: 'From → To', sortType: 'text', filterType: 'text', sortValue: (h) => `${h.fromVersion} → ${h.toVersion}`, filterValue: (h) => `${h.fromVersion} ${h.toVersion}`, render: (h) => <span className={styles.mono}>{h.fromVersion} → {h.toVersion}</span> },
+                { key: 'executedBy', header: 'Who', sortType: 'text', filterType: 'select', sortValue: (h) => h.executedBy, filterValue: (h) => h.executedBy, render: (h) => h.executedBy },
+                { key: 'durationMs', header: 'Duration', numeric: true, sortType: 'number', filterType: 'text', sortValue: (h) => h.durationMs ?? 0, filterValue: (h) => (h.durationMs ? `${h.durationMs} ms` : ''), render: (h) => <span className={styles.mono}>{h.durationMs ? `${h.durationMs} ms` : '—'}</span> },
+                {
+                  key: 'status',
+                  header: 'Result',
+                  sortType: 'text',
+                  filterType: 'select',
+                  sortValue: (h) => h.status,
+                  filterValue: (h) => h.status,
+                  render: (h) => (
+                    <StatusText
+                      tone={h.status === 'completed' ? 'success' : h.status === 'failed' ? 'danger' : 'warning'}
+                      label={h.status}
+                    />
+                  ),
+                },
+                {
+                  key: 'notes',
+                  header: 'Notes / Logs',
+                  sortType: 'text',
+                  filterType: 'text',
+                  sortValue: (h) => h.notes || '',
+                  filterValue: (h) => `${h.notes || ''} ${h.logs.slice(-2).join(' ')}`,
+                  render: (h) => (
+                    <div>
                       <div>{h.notes || '—'}</div>
                       {h.logs.length > 0 && <div className={styles.muted}>{h.logs.slice(-2).join(' · ')}</div>}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                    </div>
+                  ),
+                },
+              ] satisfies Column<SystemUpdateHistoryDTO>[]
+            }
+          />
         </Card>
       )}
 
@@ -1081,28 +1085,19 @@ export function SystemUpdatesPage({ lang, user, companies, onRefreshWorkspace }:
             <div className={styles.logBox}>{deploy.containerInstructions.join('\n')}</div>
 
             {deploy.stagedVersions.length > 0 && (
-              <div className={styles.tableWrap}>
-                <table className={styles.table}>
-                  <thead>
-                    <tr>
-                      <th>Version</th>
-                      <th>Release ID</th>
-                      <th>Staged At (UTC)</th>
-                      <th>Bundle SHA-256</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {deploy.stagedVersions.map((s) => (
-                      <tr key={s.releaseId}>
-                        <td className={styles.mono}>{s.version}</td>
-                        <td className={styles.mono}>{s.releaseId}</td>
-                        <td className={styles.mono}>{s.stagedAtUtc}</td>
-                        <td className={styles.mono}>{s.bundleSha256.slice(0, 16)}...</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              <Table
+                tableId="system-staged-versions"
+                userId={user.userId}
+                rows={deploy.stagedVersions}
+                rowKey={(s) => s.releaseId}
+                emptyText="No staged versions."
+                columns={[
+                  { key: 'version', header: 'Version', sortType: 'text', filterType: 'text', sortValue: (s) => s.version, filterValue: (s) => s.version, render: (s) => <span className={styles.mono}>{s.version}</span> },
+                  { key: 'releaseId', header: 'Release ID', sortType: 'text', filterType: 'text', sortValue: (s) => s.releaseId, filterValue: (s) => s.releaseId, render: (s) => <span className={styles.mono}>{s.releaseId}</span> },
+                  { key: 'stagedAtUtc', header: 'Staged At (UTC)', sortType: 'date', filterType: 'date', sortValue: (s) => s.stagedAtUtc, render: (s) => <span className={styles.mono}>{s.stagedAtUtc}</span> },
+                  { key: 'bundleSha256', header: 'Bundle SHA-256', sortType: 'text', filterType: 'text', sortValue: (s) => s.bundleSha256, filterValue: (s) => s.bundleSha256, render: (s) => <span className={styles.mono}>{s.bundleSha256.slice(0, 16)}...</span> },
+                ]}
+              />
             )}
           </div>
         </Card>

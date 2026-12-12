@@ -1342,7 +1342,7 @@ export class MysqlStore implements DataStore {
         args.push(decodedId);
       }
     }
-    const fetchLimit = Math.max(1, Math.min(200, params.limit)) + 1;
+    const fetchLimit = Math.max(1, Math.min(5000, params.limit)) + 1;
     args.push(fetchLimit);
 
     const [rows] = await this.pool.query<RowDataPacket[]>(

@@ -34,6 +34,7 @@ import {
   Menu,
   Package,
   Pin,
+  Presentation,
   Receipt,
   RefreshCw,
   RotateCcw,
@@ -196,6 +197,8 @@ function renderIcon(iconName: string | undefined, size = 15, strokeWidth = 1.85)
       return <Database size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     case 'smartphone':
       return <Smartphone size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
+    case 'presentation':
+      return <Presentation size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
     default:
       return <FileCheck2 size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
   }
@@ -497,7 +500,16 @@ export function Layout({
 
   const currentEntry = menu.find((m) => isMenuItemActive(m.path, activePath));
   const currentGroup = groups.find((g) => g.items.some((m) => isMenuItemActive(m.path, activePath)));
-  const pageTitle = currentEntry ? resolveMenuLabel(currentEntry) : appTitle;
+  const canViewPresentation =
+    ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager'].includes(user.role) &&
+    (user.permissions.includes('*') || user.permissions.includes('companies:read'));
+  const presentationLabel = lang === 'ar' ? 'العرض التقديمي للإدارة' : 'Management Presentation';
+  const isPresentationActive = activePath === '/management-presentation';
+  const pageTitle = isPresentationActive
+    ? presentationLabel
+    : currentEntry
+      ? resolveMenuLabel(currentEntry)
+      : appTitle;
   const companyDisplayName =
     lang === 'ar' && activeCompany?.nameAr ? activeCompany.nameAr : activeCompany?.name || appTitle;
 
@@ -669,6 +681,41 @@ export function Layout({
             })
           )}
         </nav>
+
+        {!sidebarCollapsed &&
+          canViewPresentation &&
+          (!normalizedSearch ||
+            'management presentation العرض التقديمي للإدارة'.includes(normalizedSearch)) && (
+            <div style={{ padding: '6px 10px', borderTop: '1px solid var(--color-border)' }}>
+              <button
+                type="button"
+                onClick={() => handleSelectItem('/management-presentation')}
+                className={`${styles.navLink} ${isPresentationActive ? styles.navActive : ''}`}
+                data-nav-path="/management-presentation"
+                style={{ width: '100%' }}
+              >
+                <span className={styles.navLinkMain}>
+                  <Presentation size={14} strokeWidth={1.85} aria-hidden="true" />
+                  <span className={styles.navLinkLabel}>{presentationLabel}</span>
+                </span>
+              </button>
+            </div>
+          )}
+
+        {sidebarCollapsed && canViewPresentation && (
+          <div style={{ display: 'flex', justifyContent: 'center', paddingBottom: 6 }}>
+            <button
+              type="button"
+              className={`${styles.railGroupBtn} ${isPresentationActive ? styles.railGroupActive : ''}`}
+              title={presentationLabel}
+              aria-label={presentationLabel}
+              onClick={() => handleSelectItem('/management-presentation')}
+              data-nav-path="/management-presentation"
+            >
+              <Presentation size={19} strokeWidth={1.9} aria-hidden="true" />
+            </button>
+          </div>
+        )}
 
         {sidebarCollapsed && (
           <div className={styles.railFooter}>

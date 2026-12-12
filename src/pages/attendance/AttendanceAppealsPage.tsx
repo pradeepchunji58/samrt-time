@@ -50,7 +50,6 @@ export function AttendanceAppealsPage({ lang, user, workSites, onRefresh }: Prop
   const [statusFilter, setStatusFilter] = useState<string>('');
   const [siteFilter, setSiteFilter] = useState<string>('');
   const [monthFilter, setMonthFilter] = useState<string>(() => new Date().toISOString().slice(0, 7));
-  const [searchText, setSearchText] = useState<string>('');
 
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
@@ -84,7 +83,6 @@ export function AttendanceAppealsPage({ lang, user, workSites, onRefresh }: Prop
         status: statusFilter || undefined,
         workSiteId: siteFilter || undefined,
         yearMonth: monthFilter || undefined,
-        q: searchText.trim() || undefined,
       });
       setItems(res.items || []);
       setTwoStage(res.twoStageApproval);
@@ -94,7 +92,7 @@ export function AttendanceAppealsPage({ lang, user, workSites, onRefresh }: Prop
     } finally {
       setLoading(false);
     }
-  }, [statusFilter, siteFilter, monthFilter, searchText]);
+  }, [statusFilter, siteFilter, monthFilter]);
 
   useEffect(() => {
     void loadAppeals();
@@ -181,6 +179,8 @@ export function AttendanceAppealsPage({ lang, user, workSites, onRefresh }: Prop
     {
       key: 'select',
       header: '',
+      sortable: false,
+      filterType: 'none',
       render: (a) => {
         const disabled = a.status !== 'pending' && a.status !== 'pending_stage2';
         return (
@@ -200,6 +200,10 @@ export function AttendanceAppealsPage({ lang, user, workSites, onRefresh }: Prop
     {
       key: 'employee',
       header: lang === 'ar' ? 'الموظف' : 'Employee',
+      sortValue: (a) => a.employeeName,
+      filterType: 'text',
+      filterValue: (a) => `${a.employeeName} ${a.employeeCode || ''} ${a.workSiteName}`,
+      searchValue: (a) => `${a.employeeName} ${a.employeeCode || ''} ${a.workSiteName}`,
       render: (a) => (
         <div>
           <div style={{ fontWeight: 600 }}>{a.employeeName}</div>
@@ -212,11 +216,18 @@ export function AttendanceAppealsPage({ lang, user, workSites, onRefresh }: Prop
     {
       key: 'date',
       header: lang === 'ar' ? 'التاريخ' : 'Work Date',
+      sortType: 'date',
+      sortValue: (a) => a.workDateLocal,
+      filterType: 'date',
+      filterValue: (a) => a.workDateLocal,
       render: (a) => <span className={pagesStyles.monoCell}>{a.workDateLocal}</span>,
     },
     {
       key: 'window',
       header: lang === 'ar' ? 'الأوقات المطلوبة' : 'Requested Window',
+      sortValue: (a) => `${a.requestedCheckInLocal} – ${a.requestedCheckOutLocal}`,
+      filterType: 'text',
+      filterValue: (a) => `${a.requestedCheckIn12h || a.requestedCheckInLocal} – ${a.requestedCheckOut12h || a.requestedCheckOutLocal}`,
       render: (a) => (
         <span className={pagesStyles.monoCell}>
           {a.requestedCheckIn12h || a.requestedCheckInLocal} – {a.requestedCheckOut12h || a.requestedCheckOutLocal}
@@ -226,6 +237,10 @@ export function AttendanceAppealsPage({ lang, user, workSites, onRefresh }: Prop
     {
       key: 'reason',
       header: lang === 'ar' ? 'السبب' : 'Reason',
+      sortValue: (a) => a.reasonCategory,
+      filterType: 'select',
+      filterValue: (a) => a.reasonCategory,
+      searchValue: (a) => `${a.reasonCategory} ${a.reasonNote || ''}`,
       render: (a) => (
         <div>
           <div>{a.reasonCategory}</div>
@@ -236,6 +251,8 @@ export function AttendanceAppealsPage({ lang, user, workSites, onRefresh }: Prop
     {
       key: 'proof',
       header: lang === 'ar' ? 'المرفق' : 'Proof',
+      sortable: false,
+      filterType: 'none',
       render: (a) =>
         a.proofDocumentUrl ? (
           <Button size="sm" variant="secondary" onClick={() => void openProofPreview(a)}>
@@ -248,6 +265,10 @@ export function AttendanceAppealsPage({ lang, user, workSites, onRefresh }: Prop
     {
       key: 'status',
       header: lang === 'ar' ? 'الحالة' : 'Status',
+      sortValue: (a) => statusTextLabel(a.status, lang),
+      filterType: 'select',
+      filterValue: (a) => statusTextLabel(a.status, lang),
+      searchValue: (a) => `${statusTextLabel(a.status, lang)} ${a.decisionComment || ''}`,
       render: (a) => (
         <div>
           <StatusText tone={statusTone(a.status)} label={statusTextLabel(a.status, lang)} />
@@ -260,6 +281,8 @@ export function AttendanceAppealsPage({ lang, user, workSites, onRefresh }: Prop
     {
       key: 'actions',
       header: lang === 'ar' ? 'الإجراءات' : 'Actions',
+      sortable: false,
+      filterType: 'none',
       render: (a) => {
         if (!canDecide || (a.status !== 'pending' && a.status !== 'pending_stage2')) {
           return '—';
@@ -356,13 +379,6 @@ export function AttendanceAppealsPage({ lang, user, workSites, onRefresh }: Prop
           }}
         >
           <TextField
-            id="appeals-search"
-            label={lang === 'ar' ? 'بحث' : 'Search Employee / Reason'}
-            value={searchText}
-            onChange={(e) => setSearchText(e.target.value)}
-            placeholder="Name, code, or reason"
-          />
-          <TextField
             id="appeals-month"
             type="month"
             label={lang === 'ar' ? 'الشهر' : 'Month'}
@@ -416,6 +432,8 @@ export function AttendanceAppealsPage({ lang, user, workSites, onRefresh }: Prop
         )}
 
         <Table
+          tableId="attendance-appeals"
+          userId={user.userId}
           columns={columns}
           rows={items}
           rowKey={(a) => a.id}

@@ -48,6 +48,8 @@ export interface MatrixPageDefinition {
   groupLabelEn: string;
   groupLabelAr: string;
   groupOrder: number;
+  subGroup?: string;
+  subGroupAr?: string;
   labelEn: string;
   labelAr: string;
   path: string;
@@ -370,6 +372,8 @@ export function buildMatrixPagesFromModules(modules: ModuleDescriptor[]): Matrix
         groupLabelEn: entry.groupLabelEn,
         groupLabelAr: entry.groupLabelAr,
         groupOrder: entry.groupOrder,
+        ...(entry.subGroup ? { subGroup: entry.subGroup } : {}),
+        ...(entry.subGroupAr ? { subGroupAr: entry.subGroupAr } : {}),
         labelEn: entry.labelEn,
         labelAr: entry.labelAr,
         path: entry.path,

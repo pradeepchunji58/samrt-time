@@ -969,6 +969,106 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
     }),
   );
 
+  router.get(
+    '/employees/documents/unassigned',
+    authMiddleware,
+    requireModule('employees'),
+    requirePermission('employees:read'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      try {
+        const result = await ctx.documentVault.listUnassignedDriveFiles(cid);
+        res.json(result);
+      } catch (err) {
+        if (err instanceof VaultProviderError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code, provider: err.provider });
+          return;
+        }
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to list unassigned files', code: 'VAULT_ERROR' });
+      }
+    }),
+  );
+
+  router.post(
+    '/employees/documents/unassigned/sync',
+    authMiddleware,
+    requireModule('employees'),
+    requirePermission('employees:write'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const store = ctx.getStore();
+      const company = await store.getCompanyById(cid);
+      if (!company) {
+        res.status(404).json({ error: 'Company not found', code: 'NOT_FOUND' });
+        return;
+      }
+      const overrideAccessToken = String(req.headers['x-google-access-token'] || '').trim() || undefined;
+      try {
+        const syncRes = await ctx.documentVault.syncPersonalGoogleDriveFolder({
+          company,
+          trigger: 'manual',
+          actorUserId: p.userId,
+          actorRole: p.role,
+          actorName: p.fullName,
+          overrideAccessToken,
+        });
+        const listed = await ctx.documentVault.listUnassignedDriveFiles(cid);
+        res.json({ ...syncRes, syncState: listed.syncState });
+      } catch (err) {
+        if (err instanceof VaultProviderError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code, provider: err.provider });
+          return;
+        }
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Drive folder sync failed', code: 'VAULT_ERROR' });
+      }
+    }),
+  );
+
+  router.post(
+    '/employees/documents/unassigned/:itemId/assign',
+    authMiddleware,
+    requireModule('employees'),
+    requirePermission('employees:write'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const itemId = String(req.params.itemId || '').trim();
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const employeeId = String(body.employeeId || '').trim();
+      const docType = String(body.docType || '').trim();
+      const renameInDrive = body.renameInDrive === true;
+      const overrideAccessToken = String(req.headers['x-google-access-token'] || '').trim() || undefined;
+      const store = ctx.getStore();
+      const company = await store.getCompanyById(cid);
+      if (!company) {
+        res.status(404).json({ error: 'Company not found', code: 'NOT_FOUND' });
+        return;
+      }
+      try {
+        const assigned = await ctx.documentVault.assignUnassignedDriveFile({
+          company,
+          itemId,
+          employeeId,
+          docType,
+          renameInDrive,
+          actorUserId: p.userId,
+          actorRole: p.role,
+          actorName: p.fullName,
+          overrideAccessToken,
+        });
+        res.status(201).json(assigned);
+      } catch (err) {
+        if (err instanceof VaultProviderError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code, provider: err.provider });
+          return;
+        }
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to assign document', code: 'VAULT_ERROR' });
+      }
+    }),
+  );
+
   router.post(
     '/employees/:employeeId/documents/:docId/review',
     authMiddleware,
@@ -5671,7 +5771,7 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
             ? req.query.search.trim()
             : undefined;
       const page = Math.max(1, Math.floor(Number(req.query.page) || 1));
-      const pageSize = Math.max(1, Math.min(200, Math.floor(Number(req.query.pageSize) || 50)));
+      const pageSize = Math.max(1, Math.min(500, Math.floor(Number(req.query.pageSize) || 50)));
 
       const grid = await buildBulkAttendanceGrid({
         ctx,

@@ -33,7 +33,10 @@ export interface ItemCheckHistoryEntry {
   serverVersion?: string;
 }
 
+export const DEFAULT_PUBLIC_APP_URL = 'https://tdc-work.ai.studio';
+
 export interface MobilePackageInfo {
+  releaseId?: string;
   version: string;
   buildNumber: number;
   zipFileName: string;
@@ -45,6 +48,11 @@ export interface MobilePackageInfo {
   minimumAndroidVersion: string;
   minimumAppVersion: string;
   builtAtUtc: string;
+  releaseDateUtc?: string;
+  downloadCount?: number;
+  storageProvider?: 'builtin' | 'r2' | 'google_drive' | 'onedrive';
+  storageKey?: string;
+  source?: 'vault' | 'public_downloads';
 }
 
 export interface StoredServerConfig {
@@ -284,7 +292,9 @@ export class ServerConfigStore {
       sheetsEnabled: false,
       sheetsTabPrefix: 'SA_',
       sheetsSyncIntervalMinutes: 15,
-      publicAppUrl: normalizePublicAppUrlInput(process.env.PUBLIC_APP_URL || process.env.APP_URL || '') || undefined,
+      publicAppUrl:
+        normalizePublicAppUrlInput(process.env.PUBLIC_APP_URL || '') ||
+        DEFAULT_PUBLIC_APP_URL,
       lastTests: {},
       itemTests: {},
       itemHistories: {},
@@ -593,9 +603,9 @@ export class ServerConfigStore {
   getPublicAppUrl(fallbackOrigin?: string): string {
     const stored = normalizePublicAppUrlInput(this.data.publicAppUrl || '');
     if (stored) return stored;
-    const fromEnv = normalizePublicAppUrlInput(process.env.PUBLIC_APP_URL || process.env.APP_URL || '');
+    const fromEnv = normalizePublicAppUrlInput(process.env.PUBLIC_APP_URL || '');
     if (fromEnv) return fromEnv;
-    return normalizePublicAppUrlInput(fallbackOrigin || '');
+    return DEFAULT_PUBLIC_APP_URL || normalizePublicAppUrlInput(fallbackOrigin || '');
   }
 
   setPublicAppUrl(rawUrl: string): string {

@@ -5,6 +5,7 @@ import { MultiDateCalendarPicker } from '../components/MultiDateCalendarPicker';
 import { TimeAmPmInput } from '../components/TimeAmPmInput';
 import { Button } from '../components/ui/Button';
 import { StatusText } from '../components/ui/StatusText';
+import { getStoredPageSize, PAGE_SIZE_OPTIONS, saveStoredPageSize } from '../components/ui/tableUtils';
 import { translations, type Lang } from '../i18n/translations';
 import type {
   BulkAttendanceDayCellDTO,
@@ -21,6 +22,7 @@ import styles from './BulkAttendancePage.module.css';
 
 interface BulkAttendancePageProps {
   lang: Lang;
+  userId?: string;
   company?: Company;
   workSites: WorkSite[];
   onClose: () => void;
@@ -72,7 +74,7 @@ function toMinutes(hhmm: string): number {
   return Number(m[1]) * 60 + Number(m[2]);
 }
 
-export function BulkAttendancePage({ lang, company, workSites, onClose, onSaved }: BulkAttendancePageProps) {
+export function BulkAttendancePage({ lang, userId, company, workSites, onClose, onSaved }: BulkAttendancePageProps) {
   const t = translations[lang];
   const initialToday = useMemo(() => getTodayIsoInTz(company?.defaultTimezone), [company?.defaultTimezone]);
 
@@ -88,7 +90,7 @@ export function BulkAttendancePage({ lang, company, workSites, onClose, onSaved 
   const [recordFilter, setRecordFilter] = useState<'unmarked' | 'marked'>('unmarked');
   const [overwrite, setOverwrite] = useState<boolean>(false);
   const [page, setPage] = useState<number>(1);
-  const [pageSize, setPageSize] = useState<number>(50);
+  const [pageSize, setPageSize] = useState<number>(() => getStoredPageSize('bulk-attendance', userId));
 
   // Quick Fill Bar
   const [quickStatus, setQuickStatus] = useState<BulkDayStatus>('Full Day');
@@ -1163,19 +1165,21 @@ export function BulkAttendancePage({ lang, company, workSites, onClose, onSaved 
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <select
-                aria-label="Page size"
+                aria-label="Records per page"
                 className={styles.selectInput}
                 style={{ minHeight: 28, padding: '2px 8px', fontSize: 12 }}
                 value={String(pageSize)}
                 onChange={(e) => {
-                  setPageSize(Number(e.target.value));
+                  const saved = saveStoredPageSize('bulk-attendance', Number(e.target.value), userId);
+                  setPageSize(saved);
                   setPage(1);
                 }}
               >
-                <option value="25">25 / page</option>
-                <option value="50">50 / page</option>
-                <option value="100">100 / page</option>
-                <option value="200">200 / page</option>
+                {PAGE_SIZE_OPTIONS.map((sz) => (
+                  <option key={sz} value={String(sz)}>
+                    {sz} / page
+                  </option>
+                ))}
               </select>
               <Button
                 size="sm"

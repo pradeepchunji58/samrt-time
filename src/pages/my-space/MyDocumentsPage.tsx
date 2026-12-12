@@ -124,21 +124,32 @@ export function MyDocumentsPage({ lang }: Props) {
   }
 
   const columns: Column<MyDocumentEntryDTO>[] = [
-    { key: 'type', header: lang === 'ar' ? 'النوع' : 'Document Type', render: (d) => d.docType },
-    { key: 'name', header: lang === 'ar' ? 'اسم الملف' : 'File Name', render: (d) => d.originalName },
+    { key: 'type', header: lang === 'ar' ? 'النوع' : 'Document Type', filterType: 'select', render: (d) => d.docType },
+    { key: 'name', header: lang === 'ar' ? 'اسم الملف' : 'File Name', filterType: 'text', render: (d) => d.originalName },
     {
       key: 'size',
       header: lang === 'ar' ? 'الحجم' : 'Size',
+      numeric: true,
+      sortType: 'number',
+      sortValue: (d) => d.sizeBytes,
+      filterType: 'text',
+      filterValue: (d) => `${Math.max(1, Math.round(d.sizeBytes / 1024))} KB`,
       render: (d) => <span className={styles.monoCell}>{Math.max(1, Math.round(d.sizeBytes / 1024))} KB</span>,
     },
     {
       key: 'date',
       header: lang === 'ar' ? 'تاريخ الرفع' : 'Uploaded',
+      sortType: 'date',
+      sortValue: (d) => d.uploadedAtUtc,
+      filterType: 'date',
+      filterValue: (d) => d.uploadedAtUtc,
       render: (d) => <span className={styles.monoCell}>{d.uploadedAtUtc.slice(0, 10)}</span>,
     },
     {
       key: 'status',
       header: lang === 'ar' ? 'حالة المراجعة' : 'Review Status',
+      filterType: 'select',
+      filterValue: (d) => d.reviewStatus.toUpperCase(),
       render: (d) => (
         <StatusText
           tone={d.reviewStatus === 'approved' ? 'success' : d.reviewStatus === 'rejected' ? 'danger' : 'warning'}
@@ -154,6 +165,8 @@ export function MyDocumentsPage({ lang }: Props) {
     {
       key: 'actions',
       header: lang === 'ar' ? 'عرض' : 'Preview',
+      sortable: false,
+      filterType: 'none',
       render: (d) => (
         <Button type="button" size="sm" variant="secondary" onClick={() => setPreviewDoc(d)}>
           <FileText size={14} />
@@ -256,6 +269,7 @@ export function MyDocumentsPage({ lang }: Props) {
           <div style={{ fontSize: 13, color: 'var(--color-text-secondary)' }}>Loading documents...</div>
         ) : (
           <Table
+            tableId="my-documents"
             columns={columns}
             rows={overview?.documents || []}
             rowKey={(d) => d.id}

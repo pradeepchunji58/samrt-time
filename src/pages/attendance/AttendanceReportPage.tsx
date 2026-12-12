@@ -5,13 +5,15 @@ import { PdfViewerModal } from '../../components/PdfViewerModal';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { SelectField, TextField } from '../../components/ui/Input';
+import { MultiSelectFilterDropdown } from '../../components/ui/MultiSelectFilterDropdown';
 import type { Lang } from '../../i18n/translations';
-import type { AttendanceReportResponseDTO, WorkSite } from '../../types/api';
+import type { AttendanceReportResponseDTO, EmployeeDTO, WorkSite } from '../../types/api';
 import styles from '../Pages.module.css';
 
 interface Props {
   lang: Lang;
   workSites: WorkSite[];
+  employees?: EmployeeDTO[];
 }
 
 function fmtMinutesHHMM(mins: number): string {
@@ -21,11 +23,12 @@ function fmtMinutesHHMM(mins: number): string {
   return `${h}:${String(r).padStart(2, '0')}`;
 }
 
-export function AttendanceReportPage({ lang, workSites }: Props) {
+export function AttendanceReportPage({ lang, workSites, employees }: Props) {
   const [mode, setMode] = useState<'project' | 'department'>('project');
   const [yearMonth, setYearMonth] = useState(() => new Date().toISOString().slice(0, 7));
   const [selectedSiteIds, setSelectedSiteIds] = useState<string[]>([]);
   const [selectedDepts, setSelectedDepts] = useState<string[]>([]);
+  const [knownDepts, setKnownDepts] = useState<string[]>([]);
   const [searchQ, setSearchQ] = useState('');
   const [reportType, setReportType] = useState<'attendance' | 'hourly'>('attendance');
   const [hourFormat, setHourFormat] = useState<'decimal' | 'hhmm' | 'overtime'>('decimal');
@@ -64,22 +67,40 @@ export function AttendanceReportPage({ lang, workSites }: Props) {
     void loadReport();
   }, [loadReport]);
 
-  const distinctDepts = useMemo(() => {
-    const s = new Set<string>();
-    for (const r of report?.rows || []) {
-      if (r.department) s.add(r.department);
+  useEffect(() => {
+    const incoming = new Set<string>();
+    for (const emp of employees || []) {
+      if (emp.department) incoming.add(emp.department);
     }
-    for (const d of selectedDepts) s.add(d);
-    return Array.from(s).sort();
-  }, [report?.rows, selectedDepts]);
+    for (const r of report?.rows || []) {
+      if (r.department) incoming.add(r.department);
+    }
+    for (const d of selectedDepts) {
+      if (d) incoming.add(d);
+    }
+    if (incoming.size === 0) return;
+    setKnownDepts((prev) => {
+      const merged = new Set(prev);
+      let changed = false;
+      for (const d of incoming) {
+        if (!merged.has(d)) {
+          merged.add(d);
+          changed = true;
+        }
+      }
+      return changed ? Array.from(merged).sort() : prev;
+    });
+  }, [employees, report?.rows, selectedDepts]);
 
-  function toggleSite(id: string) {
-    setSelectedSiteIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
-  }
+  const projectOptions = useMemo(
+    () => workSites.map((s) => ({ value: s.id, label: s.name })),
+    [workSites],
+  );
 
-  function toggleDept(d: string) {
-    setSelectedDepts((prev) => (prev.includes(d) ? prev.filter((x) => x !== d) : [...prev, d]));
-  }
+  const departmentOptions = useMemo(
+    () => knownDepts.map((d) => ({ value: d, label: d })),
+    [knownDepts],
+  );
 
   function toggleColumn(colKey: string) {
     const current = selectedColumns ?? report?.visibleColumns ?? [];
@@ -202,6 +223,34 @@ export function AttendanceReportPage({ lang, workSites }: Props) {
               <option value="overtime">Overtime Hours Only</option>
             </SelectField>
           )}
+          <MultiSelectFilterDropdown
+            id="rep-project-filter"
+            label={lang === 'ar' ? 'المشروع' : 'Project'}
+            options={projectOptions}
+            selected={selectedSiteIds}
+            onApply={setSelectedSiteIds}
+            allSummaryText={lang === 'ar' ? 'الكل' : 'All projects'}
+            selectedWord={lang === 'ar' ? 'محدد' : 'selected'}
+            searchPlaceholder={lang === 'ar' ? 'ابحث عن مشروع...' : 'Search projects...'}
+            selectAllLabel={lang === 'ar' ? 'تحديد الكل' : 'Select All'}
+            clearLabel={lang === 'ar' ? 'مسح' : 'Clear'}
+            doneLabel={lang === 'ar' ? 'تم' : 'Done'}
+            emptyText={lang === 'ar' ? 'لا توجد مشاريع' : 'No projects found'}
+          />
+          <MultiSelectFilterDropdown
+            id="rep-department-filter"
+            label={lang === 'ar' ? 'القسم' : 'Department'}
+            options={departmentOptions}
+            selected={selectedDepts}
+            onApply={setSelectedDepts}
+            allSummaryText={lang === 'ar' ? 'الكل' : 'All departments'}
+            selectedWord={lang === 'ar' ? 'محدد' : 'selected'}
+            searchPlaceholder={lang === 'ar' ? 'ابحث عن قسم...' : 'Search departments...'}
+            selectAllLabel={lang === 'ar' ? 'تحديد الكل' : 'Select All'}
+            clearLabel={lang === 'ar' ? 'مسح' : 'Clear'}
+            doneLabel={lang === 'ar' ? 'تم' : 'Done'}
+            emptyText={lang === 'ar' ? 'لا توجد أقسام' : 'No departments found'}
+          />
           <TextField
             id="rep-search"
             label={lang === 'ar' ? 'بحث' : 'Search Employee / ID'}
@@ -209,37 +258,6 @@ export function AttendanceReportPage({ lang, workSites }: Props) {
             onChange={(e) => setSearchQ(e.target.value)}
             placeholder="Name, ID, site..."
           />
-        </div>
-
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 'var(--space-3)', marginBottom: 'var(--space-3)' }}>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-            <strong style={{ fontSize: 12 }}>{lang === 'ar' ? 'المشاريع:' : 'Projects:'}</strong>
-            {workSites.map((s) => (
-              <label key={s.id} className={styles.dayChip}>
-                <input
-                  type="checkbox"
-                  checked={selectedSiteIds.includes(s.id)}
-                  onChange={() => toggleSite(s.id)}
-                />
-                <span>{s.name}</span>
-              </label>
-            ))}
-          </div>
-          {distinctDepts.length > 0 && (
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-              <strong style={{ fontSize: 12 }}>{lang === 'ar' ? 'الأقسام:' : 'Departments:'}</strong>
-              {distinctDepts.map((d) => (
-                <label key={d} className={styles.dayChip}>
-                  <input
-                    type="checkbox"
-                    checked={selectedDepts.includes(d)}
-                    onChange={() => toggleDept(d)}
-                  />
-                  <span>{d}</span>
-                </label>
-              ))}
-            </div>
-          )}
         </div>
 
         {showColumnPicker && report && (

@@ -74,6 +74,10 @@ export function SessionDevicesModal({ lang, open, onClose }: Props) {
     {
       key: 'device',
       header: 'Device',
+      sortValue: (d) => d.deviceLabel,
+      filterType: 'text',
+      filterValue: (d) => `${d.deviceLabel} ${d.ipAddress}`,
+      searchValue: (d) => `${d.deviceLabel} ${d.ipAddress}`,
       render: (d) => (
         <div>
           <div>{d.deviceLabel}</div>
@@ -85,11 +89,18 @@ export function SessionDevicesModal({ lang, open, onClose }: Props) {
       key: 'last',
       header: 'Last Active (UTC)',
       numeric: true,
+      sortType: 'date',
+      sortValue: (d) => d.lastSeenAtUtc,
+      filterType: 'date',
+      filterValue: (d) => d.lastSeenAtUtc,
+      searchValue: (d) => formatUtcTimestamp(d.lastSeenAtUtc),
       render: (d) => <span className={styles.monoCell}>{formatUtcTimestamp(d.lastSeenAtUtc)}</span>,
     },
     {
       key: 'state',
       header: t.status,
+      filterType: 'select',
+      filterValue: (d) => (d.revoked ? 'Revoked' : d.current ? 'This device' : 'Active'),
       render: (d) => (
         <StatusText
           tone={d.revoked ? 'danger' : d.current ? 'success' : 'neutral'}
@@ -100,6 +111,8 @@ export function SessionDevicesModal({ lang, open, onClose }: Props) {
     {
       key: 'act',
       header: t.actions,
+      sortable: false,
+      filterType: 'none',
       render: (d) =>
         !d.revoked ? (
           <Button size="sm" variant="danger" onClick={() => void handleRevoke(d.id)}>
@@ -125,6 +138,7 @@ export function SessionDevicesModal({ lang, open, onClose }: Props) {
         </div>
 
         <Table
+          tableId="my-session-devices"
           columns={columns}
           rows={devices}
           rowKey={(d) => d.id}

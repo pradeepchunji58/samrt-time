@@ -290,31 +290,72 @@ export function MyAttendancePage({ lang, user, onRefresh }: Props) {
   }
 
   const appealColumns: Column<AttendanceAppealDTO>[] = [
-    { key: 'date', header: lang === 'ar' ? 'التاريخ' : 'Date', render: (a) => <span className={pagesStyles.monoCell}>{a.workDateLocal}</span> },
+    {
+      key: 'date',
+      header: lang === 'ar' ? 'التاريخ' : 'Date',
+      sortType: 'date',
+      sortValue: (a) => a.workDateLocal,
+      filterType: 'date',
+      filterValue: (a) => a.workDateLocal,
+      render: (a) => <span className={pagesStyles.monoCell}>{a.workDateLocal}</span>,
+    },
     {
       key: 'times',
       header: lang === 'ar' ? 'الوقت المطلوب' : 'Requested Window',
+      sortValue: (a) => `${a.requestedCheckInLocal} – ${a.requestedCheckOutLocal}`,
+      filterType: 'text',
+      filterValue: (a) => `${a.requestedCheckIn12h || a.requestedCheckInLocal} – ${a.requestedCheckOut12h || a.requestedCheckOutLocal}`,
       render: (a) => (
         <span className={pagesStyles.monoCell}>
           {a.requestedCheckIn12h || a.requestedCheckInLocal} – {a.requestedCheckOut12h || a.requestedCheckOutLocal}
         </span>
       ),
     },
-    { key: 'reason', header: lang === 'ar' ? 'السبب' : 'Reason', render: (a) => a.reasonCategory },
+    {
+      key: 'reason',
+      header: lang === 'ar' ? 'السبب' : 'Reason',
+      filterType: 'select',
+      render: (a) => a.reasonCategory,
+    },
     {
       key: 'status',
       header: lang === 'ar' ? 'الحالة' : 'Status',
+      filterType: 'select',
+      filterValue: (a) => appealStatusLabel(a.status, lang),
       render: (a) => <StatusText tone={appealStatusTone(a.status)} label={appealStatusLabel(a.status, lang)} />,
     },
-    { key: 'comment', header: lang === 'ar' ? 'ملاحظة المراجع' : 'Reviewer Comment', render: (a) => a.decisionComment || '—' },
+    {
+      key: 'comment',
+      header: lang === 'ar' ? 'ملاحظة المراجع' : 'Reviewer Comment',
+      filterType: 'text',
+      render: (a) => a.decisionComment || '—',
+    },
   ];
 
   const recentColumns: Column<AttendanceMyStatusDTO['recentRecords'][number]>[] = [
-    { key: 'date', header: lang === 'ar' ? 'التاريخ' : 'Date', render: (r) => <span className={pagesStyles.monoCell}>{r.workDateLocal}</span> },
+    {
+      key: 'date',
+      header: lang === 'ar' ? 'التاريخ' : 'Date',
+      sortType: 'date',
+      sortValue: (r) => r.workDateLocal,
+      filterType: 'date',
+      filterValue: (r) => r.workDateLocal,
+      render: (r) => <span className={pagesStyles.monoCell}>{r.workDateLocal}</span>,
+    },
     { key: 'in', header: lang === 'ar' ? 'الدخول' : 'Check-In', render: (r) => r.checkInLocal12 || '—' },
     { key: 'out', header: lang === 'ar' ? 'الخروج' : 'Check-Out', render: (r) => r.checkOutLocal12 || '—' },
-    { key: 'source', header: lang === 'ar' ? 'المصدر' : 'Channel', render: (r) => r.source || 'web' },
-    { key: 'status', header: lang === 'ar' ? 'الحالة' : 'Status', render: (r) => r.status },
+    {
+      key: 'source',
+      header: lang === 'ar' ? 'المصدر' : 'Channel',
+      filterType: 'select',
+      render: (r) => r.source || 'web',
+    },
+    {
+      key: 'status',
+      header: lang === 'ar' ? 'الحالة' : 'Status',
+      filterType: 'select',
+      render: (r) => r.status,
+    },
   ];
 
   if (loading && !status) {
@@ -581,6 +622,8 @@ export function MyAttendancePage({ lang, user, onRefresh }: Props) {
 
             <div style={{ marginTop: 16 }}>
               <Table
+                tableId="my-attendance-appeals"
+                userId={user.userId}
                 columns={appealColumns}
                 rows={status.recentAppeals}
                 rowKey={(a) => a.id}
@@ -594,6 +637,8 @@ export function MyAttendancePage({ lang, user, onRefresh }: Props) {
       {status && (
         <Card title={lang === 'ar' ? 'سجلات الحضور الأخيرة' : 'Recent Attendance Records'}>
           <Table
+            tableId="my-attendance-recent"
+            userId={user.userId}
             columns={recentColumns}
             rows={status.recentRecords}
             rowKey={(r) => r.id}

@@ -233,18 +233,41 @@ export function SchedulingPage({ lang, user, employees, workSites, initialTab, m
   }
 
   const swapColumns: Column<ShiftSwapRequestDTO>[] = [
-    { key: 'date', header: 'Date', numeric: true, render: (s) => <span className={pagesStyles.monoCell}>{s.date}</span> },
-    { key: 'req', header: 'Requester', render: (s) => employees.find((e) => e.userId === s.requesterUserId)?.fullName || s.requesterUserId },
-    { key: 'tgt', header: 'Partner', render: (s) => employees.find((e) => e.userId === s.targetUserId)?.fullName || s.targetUserId },
-    { key: 'reason', header: 'Reason', render: (s) => s.reason },
+    {
+      key: 'date',
+      header: 'Date',
+      numeric: true,
+      sortType: 'date',
+      sortValue: (s) => s.date,
+      filterType: 'date',
+      filterValue: (s) => s.date,
+      render: (s) => <span className={pagesStyles.monoCell}>{s.date}</span>,
+    },
+    {
+      key: 'req',
+      header: 'Requester',
+      filterType: 'text',
+      render: (s) => employees.find((e) => e.userId === s.requesterUserId)?.fullName || s.requesterUserId,
+    },
+    {
+      key: 'tgt',
+      header: 'Partner',
+      filterType: 'text',
+      render: (s) => employees.find((e) => e.userId === s.targetUserId)?.fullName || s.targetUserId,
+    },
+    { key: 'reason', header: 'Reason', filterType: 'text', render: (s) => s.reason },
     {
       key: 'st',
       header: 'Status',
+      filterType: 'select',
+      filterValue: (s) => s.status,
       render: (s) => <StatusText tone={s.status === 'Approved' ? 'success' : s.status === 'Rejected' ? 'danger' : 'warning'} label={s.status} />,
     },
     {
       key: 'act',
       header: t.actions,
+      sortable: false,
+      filterType: 'none',
       render: (s) =>
         canWrite && s.status === 'Pending' ? (
           <div className={pagesStyles.actionRow}>
@@ -597,7 +620,14 @@ export function SchedulingPage({ lang, user, employees, workSites, initialTab, m
                 Request Shift Swap
               </Button>
             </div>
-            <Table columns={swapColumns} rows={swaps} rowKey={(s) => s.id} emptyText="No shift swap requests." />
+            <Table
+              tableId="scheduling-swaps"
+              userId={user.userId}
+              columns={swapColumns}
+              rows={swaps}
+              rowKey={(s) => s.id}
+              emptyText="No shift swap requests."
+            />
           </div>
         )}
       </Card>

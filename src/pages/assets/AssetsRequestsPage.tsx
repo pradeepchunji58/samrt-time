@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { ClipboardCheck, RefreshCw } from 'lucide-react';
 import { api } from '../../api/client';
 import { assetBadgeStyle, formatDateShort } from '../../components/assets/assetHelpers';
 import styles from '../../components/assets/assets.module.css';
 import { Button } from '../../components/ui/Button';
 import { SelectField, TextAreaField, TextField } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
+import { Table, type Column } from '../../components/ui/Table';
 import type { Lang } from '../../i18n/translations';
 import type { AssetCategoryDTO, AssetRequestDTO, Company, Principal, WorkSite } from '../../types/api';
 
@@ -108,6 +109,106 @@ export function AssetsRequestsPage({ lang, user, company, workSites }: Props) {
     }
   }
 
+  const columns: Column<AssetRequestDTO>[] = [
+    {
+      key: 'requesterName',
+      header: isAr ? 'مقدم الطلب' : 'Requester',
+      filterType: 'text',
+      sortValue: (r) => r.requesterName,
+      render: (r) => (
+        <div>
+          <div style={{ fontWeight: 600 }}>{r.requesterName}</div>
+          {r.requesterCode && <div className={styles.mutedText}>{r.requesterCode}</div>}
+        </div>
+      ),
+    },
+    {
+      key: 'categoryKey',
+      header: isAr ? 'الفئة' : 'Category',
+      filterType: 'select',
+      filterValue: (r) => r.categoryKey,
+      sortValue: (r) => r.categoryKey,
+      render: (r) => r.categoryKey,
+    },
+    {
+      key: 'description',
+      header: isAr ? 'الوصف والمبرر' : 'Description & Justification',
+      filterType: 'text',
+      sortValue: (r) => `${r.description} ${r.justification || ''}`,
+      render: (r) => (
+        <div>
+          <div style={{ fontWeight: 600 }}>{r.description}</div>
+          {r.justification && <div className={styles.mutedText}>{r.justification}</div>}
+        </div>
+      ),
+    },
+    {
+      key: 'status',
+      header: isAr ? 'الحالة' : 'Status',
+      filterType: 'select',
+      filterValue: (r) => r.status,
+      sortValue: (r) => r.status,
+      render: (r) => (
+        <span
+          className={styles.statusBadge}
+          style={assetBadgeStyle(
+            r.status === 'fulfilled' ? 'emerald' : r.status === 'approved' ? 'blue' : r.status === 'rejected' ? 'red' : 'amber',
+          )}
+        >
+          {r.status}
+        </span>
+      ),
+    },
+    {
+      key: 'reviewNote',
+      header: isAr ? 'ملاحظة المراجعة / الرمز المخصص' : 'Review Note / Assigned Tag',
+      filterType: 'text',
+      sortValue: (r) => `${r.assignedAssetTag || ''} ${r.reviewNote || ''}`,
+      render: (r) => (
+        <div>
+          <div>{r.assignedAssetTag || '—'}</div>
+          {r.reviewNote && <div className={styles.mutedText}>{r.reviewNote}</div>}
+        </div>
+      ),
+    },
+    {
+      key: 'createdAtUtc',
+      header: isAr ? 'تاريخ التقديم' : 'Submitted',
+      filterType: 'date',
+      sortType: 'date',
+      sortValue: (r) => r.createdAtUtc,
+      render: (r) => formatDateShort(r.createdAtUtc),
+    },
+    ...(canManageRequests
+      ? [
+          {
+            key: 'actions',
+            header: isAr ? 'إجراءات' : 'Actions',
+            sortable: false,
+            filterType: 'none' as const,
+            render: (r: AssetRequestDTO) => (
+              <div className={styles.iconActionGroup}>
+                <button
+                  type="button"
+                  className={styles.iconActionBtn}
+                  title={isAr ? 'مراجعة الطلب' : 'Review Request'}
+                  aria-label={isAr ? `مراجعة طلب ${r.requesterName}` : `Review request from ${r.requesterName}`}
+                  onClick={() => {
+                    setRevTarget(r);
+                    setRevStatus('approved');
+                    setRevNote(r.reviewNote || '');
+                    setRevTag(r.assignedAssetTag || '');
+                  }}
+                >
+                  <ClipboardCheck size={15} aria-hidden="true" />
+                </button>
+              </div>
+            ),
+          },
+        ]
+      : []),
+  ];
+
   return (
     <div className={styles.page}>
       <div className={styles.pageHeader}>
@@ -130,79 +231,17 @@ export function AssetsRequestsPage({ lang, user, company, workSites }: Props) {
       {error && <div className={styles.errorBox}>{error}</div>}
       {notice && <div className={styles.successBox}>{notice}</div>}
 
-      <div className={styles.tableWrap}>
-        <table className={styles.table}>
-          <thead>
-            <tr>
-              <th>Requester</th>
-              <th>Category</th>
-              <th>Description & Justification</th>
-              <th>Status</th>
-              <th>Review Note / Assigned Tag</th>
-              <th>Submitted</th>
-              {canManageRequests && <th>Actions</th>}
-            </tr>
-          </thead>
-          <tbody>
-            {loading ? (
-              <tr>
-                <td colSpan={7} style={{ textAlign: 'center', padding: 24 }}>Loading...</td>
-              </tr>
-            ) : items.length === 0 ? (
-              <tr>
-                <td colSpan={7} style={{ textAlign: 'center', padding: 24, color: 'var(--color-text-muted)' }}>
-                  No asset requests submitted yet.
-                </td>
-              </tr>
-            ) : (
-              items.map((r) => (
-                <tr key={r.id}>
-                  <td>
-                    <div style={{ fontWeight: 600 }}>{r.requesterName}</div>
-                    {r.requesterCode && <div className={styles.mutedText}>{r.requesterCode}</div>}
-                  </td>
-                  <td>{r.categoryKey}</td>
-                  <td>
-                    <div style={{ fontWeight: 600 }}>{r.description}</div>
-                    {r.justification && <div className={styles.mutedText}>{r.justification}</div>}
-                  </td>
-                  <td>
-                    <span
-                      className={styles.statusBadge}
-                      style={assetBadgeStyle(
-                        r.status === 'fulfilled' ? 'emerald' : r.status === 'approved' ? 'blue' : r.status === 'rejected' ? 'red' : 'amber',
-                      )}
-                    >
-                      {r.status}
-                    </span>
-                  </td>
-                  <td>
-                    <div>{r.assignedAssetTag || '—'}</div>
-                    {r.reviewNote && <div className={styles.mutedText}>{r.reviewNote}</div>}
-                  </td>
-                  <td>{formatDateShort(r.createdAtUtc)}</td>
-                  {canManageRequests && (
-                    <td>
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        onClick={() => {
-                          setRevTarget(r);
-                          setRevStatus('approved');
-                          setRevNote(r.reviewNote || '');
-                          setRevTag(r.assignedAssetTag || '');
-                        }}
-                      >
-                        {isAr ? 'مراجعة' : 'Review'}
-                      </Button>
-                    </td>
-                  )}
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
+      <Table
+        tableId="assets-requests"
+        userId={user.userId}
+        columns={columns}
+        rows={items}
+        rowKey={(r) => r.id}
+        loading={loading}
+        loadingText={isAr ? 'جارٍ التحميل...' : 'Loading asset requests...'}
+        emptyText={isAr ? 'لا توجد طلبات أصول.' : 'No asset requests submitted yet.'}
+        searchPlaceholder={isAr ? 'بحث بمقدم الطلب أو الوصف أو الحالة...' : 'Search requester, category, description...'}
+      />
 
       {/* Create Request Modal */}
       <Modal open={reqOpen} onClose={() => setReqOpen(false)} title={isAr ? 'تقديم طلب أصل' : 'New Asset Request'}>

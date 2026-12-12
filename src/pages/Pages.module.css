@@ -803,7 +803,7 @@
   transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
-.iconActionBtn:hover {
+.iconActionBtn:hover:not(:disabled) {
   background-color: var(--color-primary-soft);
   color: var(--color-primary);
   border-color: var(--color-primary);
@@ -814,10 +814,27 @@
   outline-offset: 1px;
 }
 
+.iconActionBtn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .iconActionBtnActive {
   background-color: var(--color-primary-soft);
   color: var(--color-primary);
   border-color: var(--color-primary);
+}
+
+.iconActionBtnSuccess:hover:not(:disabled) {
+  background-color: var(--color-success-soft);
+  color: var(--color-success);
+  border-color: var(--color-success);
+}
+
+.iconActionBtnDanger:hover:not(:disabled) {
+  background-color: var(--color-danger-soft);
+  color: var(--color-danger);
+  border-color: var(--color-danger);
 }
 
 .breadcrumbBar {
@@ -850,5 +867,436 @@
 .breadcrumbLink:hover {
   text-decoration: underline;
 }
+
+/* Task E6b: Personal Google Drive OAuth, Sharing & Unassigned Files */
+.driveModeSwitchRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.driveOptionList {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+@media (max-width: 720px) {
+  .driveOptionList {
+    grid-template-columns: 1fr;
+  }
+}
+
+.driveOptionCard {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-bg);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.driveOptionCard:hover {
+  border-color: var(--color-border-strong);
+}
+
+.driveOptionCardActive {
+  border-color: var(--color-primary);
+  background-color: var(--color-primary-soft);
+}
+
+.driveOptionTitle {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.driveOptionDesc {
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  margin-top: 2px;
+  line-height: 1.45;
+}
+
+.driveWarningBox {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-danger-border);
+  background-color: var(--color-danger-soft);
+  color: var(--color-danger);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.driveSharingBox {
+  padding: 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.driveCollaboratorList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.driveCollaboratorRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+  font-size: 12px;
+}
+
+.googleSignInBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  height: 40px;
+  padding: 0 18px;
+  border-radius: 6px;
+  border: 1px solid #747775;
+  background-color: #ffffff;
+  color: #1f1f1f;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.googleSignInBtn:hover:not(:disabled) {
+  background-color: #f8fafd;
+  box-shadow: 0 1px 2px rgba(60, 64, 67, 0.2);
+}
+
+.googleSignInBtn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.unassignedAssignPanel {
+  padding: 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border-strong);
+  background-color: var(--color-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* Task 1: Roles & Access Reorganized Permission Matrix */
+.permRoleBar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.permRoleTab {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+  color: var(--color-text);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.permRoleTab:hover {
+  border-color: var(--color-border-strong);
+  background-color: var(--color-surface-subtle);
+}
+
+.permRoleTabActive {
+  border-color: var(--color-primary);
+  background-color: var(--color-primary-soft);
+  color: var(--color-primary);
+  font-weight: 600;
+}
+
+.permRoleCount {
+  font-size: 11px;
+  color: var(--color-text-muted);
+  font-weight: 500;
+}
+
+.permToolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.permMatrixScroll {
+  width: 100%;
+  max-height: 68vh;
+  overflow: auto;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background-color: var(--color-surface);
+}
+
+.permMatrixTable {
+  width: 100%;
+  min-width: 820px;
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: fixed;
+  font-size: 13px;
+}
+
+.permMatrixThead th {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  background-color: var(--color-surface-subtle);
+  color: var(--color-text);
+  font-weight: 600;
+  font-size: 12px;
+  text-transform: none;
+  padding: 10px 10px;
+  border-bottom: 2px solid var(--color-border-strong);
+  text-align: center;
+  white-space: nowrap;
+}
+
+.permMatrixThead th:first-child {
+  text-align: left;
+  position: sticky;
+  left: 0;
+  z-index: 6;
+}
+
+.permColMenu {
+  width: 240px;
+}
+
+.permColSelectAll {
+  width: 112px;
+}
+
+.permColAction {
+  width: 96px;
+}
+
+.permColExtras {
+  width: 260px;
+  text-align: left !important;
+}
+
+.permMainRow td {
+  background-color: var(--color-surface-subtle);
+  border-top: 1px solid var(--color-border);
+  border-bottom: 1px solid var(--color-border);
+  padding: 9px 10px;
+  font-weight: 600;
+  color: var(--color-text);
+  vertical-align: middle;
+}
+
+.permMainRow td:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background-color: var(--color-surface-subtle);
+}
+
+.permGroupToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: none;
+  border: none;
+  padding: 2px 4px;
+  font: inherit;
+  font-weight: 700;
+  color: var(--color-text);
+  cursor: pointer;
+  text-align: left;
+}
+
+.permGroupToggle:hover {
+  color: var(--color-primary);
+}
+
+.permGroupMeta {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--color-text-muted);
+  margin-left: 6px;
+}
+
+.permSubRow td {
+  padding: 10px 10px;
+  border-bottom: 1px solid var(--color-border);
+  vertical-align: middle;
+  background-color: var(--color-surface);
+  text-align: center;
+}
+
+.permSubRow:hover td {
+  background-color: var(--color-bg);
+}
+
+.permSubRow td:first-child {
+  text-align: left;
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background-color: inherit;
+  padding-left: 28px;
+}
+
+.permSubLabel {
+  font-weight: 600;
+  color: var(--color-text);
+  line-height: 1.35;
+}
+
+.permSubPath {
+  font-size: 11px;
+  color: var(--color-text-muted);
+  margin-top: 2px;
+}
+
+.permCheckLabel {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--color-text);
+  cursor: pointer;
+  user-select: none;
+}
+
+.permCheckLabelDisabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.permExtrasWrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  text-align: left;
+}
+
+.permNotApplicable {
+  color: var(--color-text-muted);
+  font-size: 12px;
+}
+
+/* Mobile / narrow screen card layout for Permission Matrix */
+@media (max-width: 768px) {
+  .permMatrixScroll {
+    max-height: 75vh;
+  }
+
+  .permMatrixTable {
+    min-width: 0;
+    display: block;
+  }
+
+  .permMatrixThead {
+    display: block;
+    position: sticky;
+    top: 0;
+    z-index: 8;
+  }
+
+  .permMatrixThead tr {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 8px 10px;
+    background-color: var(--color-surface-subtle);
+    border-bottom: 2px solid var(--color-border-strong);
+  }
+
+  .permMatrixThead th {
+    position: static !important;
+    width: auto !important;
+    padding: 2px 6px;
+    border-bottom: none;
+    font-size: 11px;
+  }
+
+  .permMatrixTable tbody {
+    display: block;
+  }
+
+  .permMainRow {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    background-color: var(--color-surface-subtle);
+    border-top: 1px solid var(--color-border);
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .permMainRow td {
+    position: static !important;
+    border: none;
+    padding: 8px 10px;
+  }
+
+  .permMainRow td.permHideMobile {
+    display: none;
+  }
+
+  .permSubRow {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .permSubRow td {
+    position: static !important;
+    border: none;
+    padding: 2px 0 !important;
+    text-align: left !important;
+    background: transparent !important;
+  }
+
+  .permSubRow td:first-child {
+    grid-column: 1 / -1;
+    padding-bottom: 4px !important;
+    border-bottom: 1px dashed var(--color-border);
+  }
+
+  .permSubRow td.permExtrasCellMobile {
+    grid-column: 1 / -1;
+  }
+
+  .permSubRow td.permNotApplicableCell {
+    display: none;
+  }
+}
+
+
 
 

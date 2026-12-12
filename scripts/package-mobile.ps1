@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-    Package the Smart Attendance Android APK, verify signing, generate checksums & version.json, and bundle into mobile/dist/
+    Package the Smart Attendance Android APK into an APK-only distribution ZIP in mobile/dist/
 .DESCRIPTION
-    Reads version from mobile/pubspec.yaml and PUBLIC_APP_URL (parameter, env var, or mobile/app.env),
-    compiles Flutter release APK with --dart-define=API_BASE_URL=..., generates SHA-256 checksum,
-    version.json, and bilingual install notes, and writes smart-attendance-android-v{version}.zip
-    to both mobile/dist/ and server/downloads/.
+    Reads version from mobile/pubspec.yaml and PUBLIC_APP_URL (parameter, env var, mobile/app.env,
+    or default https://tdc-work.ai.studio), compiles the Flutter release APK with
+    --dart-define=API_BASE_URL=..., and creates smart-attendance-android-v{version}.zip containing
+    ONLY smart-attendance-v{version}.apk (no checksum, version, or README files inside).
 #>
 
 param(
@@ -15,8 +15,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$DefaultPublicAppUrl = "https://tdc-work.ai.studio"
 
-# Fall back to mobile/app.env (written automatically when Web UI saves PUBLIC_APP_URL)
+# Fall back to mobile/app.env, then default PUBLIC_APP_URL
 $appEnvPath = Join-Path $MobileDir "app.env"
 if (-not $PublicAppUrl -and (Test-Path $appEnvPath)) {
     foreach ($line in Get-Content $appEnvPath) {
@@ -28,12 +29,11 @@ if (-not $PublicAppUrl -and (Test-Path $appEnvPath)) {
 }
 
 if (-not $PublicAppUrl) {
-    Write-Error "PUBLIC_APP_URL is required. Pass -PublicAppUrl 'https://your-host', set `$env:PUBLIC_APP_URL, or configure it in Company Settings."
-    exit 1
+    $PublicAppUrl = $DefaultPublicAppUrl
 }
 
 $PublicAppUrl = $PublicAppUrl.Trim().TrimEnd('/')
-Write-Host "Packaging Smart Attendance Android App for API_BASE_URL: $PublicAppUrl" -ForegroundColor Cyan
+Write-Host "Packaging Smart Attendance Android APK for API_BASE_URL: $PublicAppUrl" -ForegroundColor Cyan
 
 Set-Location $MobileDir
 
@@ -95,58 +95,10 @@ if (Test-Path $stageDir) {
 }
 New-Item -ItemType Directory -Path $stageDir | Out-Null
 
+# Stage ONLY the APK file inside the ZIP archive
 $apkName = "smart-attendance-v$version.apk"
 $apkStageDest = Join-Path $stageDir $apkName
-$apkDistDest = Join-Path $distDir $apkName
 Copy-Item $apkSource $apkStageDest -Force
-Copy-Item $apkSource $apkDistDest -Force
-
-$sha256 = (Get-FileHash -Path $apkStageDest -Algorithm SHA256).Hash.ToLower()
-"$sha256  $apkName" | Out-File -FilePath (Join-Path $stageDir "SHA256SUMS.txt") -Encoding ascii
-"$sha256  $apkName" | Out-File -FilePath (Join-Path $distDir "SHA256SUMS.txt") -Encoding ascii
-
-$dateUtc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-$dateShort = $dateUtc.Substring(0, 10)
-$apkSize = (Get-Item $apkStageDest).Length
-
-$versionJsonObj = [PSCustomObject]@{
-    appName               = "Smart Attendance"
-    version               = $version
-    buildNumber           = $buildNumber
-    date                  = $dateShort
-    builtAtUtc            = $dateUtc
-    minimumAndroidVersion = "6.0 (API 23)"
-    minimumAppVersion     = $version
-    publicAppUrl          = $PublicAppUrl
-    apiBaseUrl            = $PublicAppUrl
-    downloadEndpoint      = "$PublicAppUrl/api/v1/mobile/download"
-    apkFileName           = $apkName
-    apkIncluded           = $true
-    apkSizeBytes          = $apkSize
-    apkSha256             = $sha256
-}
-$versionJsonObj | ConvertTo-Json -Depth 5 | Out-File -FilePath (Join-Path $stageDir "version.json") -Encoding utf8
-$versionJsonObj | ConvertTo-Json -Depth 5 | Out-File -FilePath (Join-Path $distDir "version.json") -Encoding utf8
-
-$readmeContent = @"
-# Smart Attendance Android Package (v$version+$buildNumber)
-
-- Built At (UTC): $dateUtc
-- Hosted Server URL: $PublicAppUrl
-- Minimum Android: 6.0 (API 23)
-- APK SHA-256: $sha256
-
-## Install Instructions (English)
-1. Extract this ZIP archive.
-2. Open $apkName on your Android device and allow installing from this source if prompted.
-3. Open Smart Attendance, enter your Company Code, Employee ID (or email/username), and password.
-
-## تعليمات التثبيت (العربية)
-1. قم بفك ضغط هذا الملف.
-2. افتح ملف $apkName على جهاز الأندرويد وفعّل السماح بالتثبيت من هذا المصدر عند الطلب.
-3. افتح التطبيق وأدخل رمز الشركة والرقم الوظيفي (أو البريد الإلكتروني) وكلمة المرور.
-"@
-$readmeContent | Out-File -FilePath (Join-Path $stageDir "INSTALL_README.md") -Encoding utf8
 
 $zipName = "smart-attendance-android-v$version.zip"
 $zipPath = Join-Path $distDir $zipName
@@ -156,14 +108,14 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 [System.IO.Compression.ZipFile]::CreateFromDirectory($stageDir, $zipPath)
 Remove-Item $stageDir -Recurse -Force
 
+$dateUtc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+$zipSizeBytes = (Get-Item $zipPath).Length
 $zipSha256 = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
-"$zipSha256  $zipName`n$sha256  $apkName" | Out-File -FilePath (Join-Path $distDir "SHA256SUMS.txt") -Encoding ascii
 
-# Mirror to server/downloads/ for GET /api/v1/mobile/download
-$serverDownloadDir = "$PSScriptRoot\..\server\downloads"
-if (-not (Test-Path $serverDownloadDir)) {
-    New-Item -ItemType Directory -Path $serverDownloadDir | Out-Null
-}
-Copy-Item $zipPath (Join-Path $serverDownloadDir $zipName) -Force
-
-Write-Host "Successfully packaged Android app to mobile/dist/$zipName (SHA-256: $zipSha256)" -ForegroundColor Green
+Write-Host "Successfully built APK-only archive: mobile/dist/$zipName" -ForegroundColor Green
+Write-Host "  Entry inside ZIP : $apkName"
+Write-Host "  Version          : $version"
+Write-Host "  Date (UTC)       : $dateUtc"
+Write-Host "  Size (bytes)     : $zipSizeBytes"
+Write-Host "  ZIP SHA-256      : $zipSha256"
+Write-Host "Next: Upload mobile/dist/$zipName in Settings > Mobile Application (or place in public/downloads/ as fallback)." -ForegroundColor Cyan

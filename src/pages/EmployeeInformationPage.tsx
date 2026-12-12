@@ -293,6 +293,10 @@ export function EmployeeInformationPage({
     {
       key: 'device',
       header: isAr ? 'الجهاز' : 'Device',
+      sortValue: (d) => d.deviceLabel,
+      filterType: 'text',
+      filterValue: (d) => `${d.deviceLabel} ${d.sessionKind} ${d.platform || ''} ${d.ipAddress}`,
+      searchValue: (d) => `${d.deviceLabel} ${d.sessionKind} ${d.platform || ''} ${d.ipAddress}`,
       render: (d) => (
         <div>
           <div>{d.deviceLabel}</div>
@@ -306,11 +310,18 @@ export function EmployeeInformationPage({
       key: 'last',
       header: isAr ? 'آخر نشاط' : 'Last Active (UTC)',
       numeric: true,
+      sortType: 'date',
+      sortValue: (d) => d.lastSeenAtUtc,
+      filterType: 'date',
+      filterValue: (d) => d.lastSeenAtUtc,
+      searchValue: (d) => formatUtcTimestamp(d.lastSeenAtUtc),
       render: (d) => <span className={styles.monoCell}>{formatUtcTimestamp(d.lastSeenAtUtc)}</span>,
     },
     {
       key: 'status',
       header: t.status,
+      filterType: 'select',
+      filterValue: (d) => (d.revoked ? 'Revoked' : 'Active'),
       render: (d) => (
         <StatusText tone={d.revoked ? 'danger' : 'success'} label={d.revoked ? 'Revoked' : 'Active'} />
       ),
@@ -318,6 +329,8 @@ export function EmployeeInformationPage({
     {
       key: 'act',
       header: t.actions,
+      sortable: false,
+      filterType: 'none',
       render: (d) =>
         !d.revoked ? (
           <Button
@@ -863,6 +876,8 @@ export function EmployeeInformationPage({
                 <span>{t.employeeDevicesTitle}</span>
               </div>
               <Table
+                tableId="employee-sessions"
+                userId={user.userId}
                 columns={sessionColumns}
                 rows={sessions}
                 rowKey={(d) => d.id}

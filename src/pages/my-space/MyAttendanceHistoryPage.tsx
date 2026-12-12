@@ -50,16 +50,24 @@ export function MyAttendanceHistoryPage({ lang }: Props) {
     {
       key: 'date',
       header: lang === 'ar' ? 'التاريخ' : 'Date',
+      sortType: 'date',
+      sortValue: (r) => r.workDateLocal,
+      filterType: 'date',
+      filterValue: (r) => r.workDateLocal,
+      searchValue: (r) => `${r.workDateLocal} ${r.weekday}`,
       render: (r) => <span className={styles.monoCell}>{r.workDateLocal} ({r.weekday})</span>,
     },
     {
       key: 'code',
       header: lang === 'ar' ? 'الرمز' : 'Code',
+      filterType: 'select',
       render: (r) => <span className={styles.monoCell}>{r.code}</span>,
     },
     {
       key: 'status',
       header: lang === 'ar' ? 'الحالة' : 'Status',
+      filterType: 'select',
+      filterValue: (r) => r.status,
       render: (r) => <StatusText tone={statusTone(r.status)} label={r.status} />,
     },
     {
@@ -75,11 +83,18 @@ export function MyAttendanceHistoryPage({ lang }: Props) {
     {
       key: 'source',
       header: lang === 'ar' ? 'المصدر' : 'Channel',
+      filterType: 'select',
       render: (r) => r.source,
     },
     {
       key: 'hours',
       header: lang === 'ar' ? 'الساعات' : 'Worked',
+      numeric: true,
+      sortType: 'number',
+      sortValue: (r) => r.workedMinutes,
+      filterType: 'text',
+      filterValue: (r) =>
+        r.workedMinutes > 0 ? `${Math.floor(r.workedMinutes / 60)}h ${String(r.workedMinutes % 60).padStart(2, '0')}m` : '—',
       render: (r) => (
         <span className={styles.monoCell}>
           {r.workedMinutes > 0 ? `${Math.floor(r.workedMinutes / 60)}h ${String(r.workedMinutes % 60).padStart(2, '0')}m` : '—'}
@@ -167,6 +182,7 @@ export function MyAttendanceHistoryPage({ lang }: Props) {
           <div style={{ fontSize: 13, color: 'var(--color-text-secondary)' }}>Loading monthly attendance history...</div>
         ) : (
           <Table
+            tableId="my-attendance-history"
             columns={columns}
             rows={data?.rows || []}
             rowKey={(r) => r.workDateLocal}
@@ -178,11 +194,20 @@ export function MyAttendanceHistoryPage({ lang }: Props) {
       {data && data.appeals.length > 0 && (
         <Card title={lang === 'ar' ? 'طلبات الاستئناف في هذا الشهر' : 'Appeals in Selected Month'}>
           <Table
+            tableId="my-attendance-month-appeals"
             columns={[
-              { key: 'd', header: 'Date', render: (a) => <span className={styles.monoCell}>{a.workDateLocal}</span> },
+              {
+                key: 'd',
+                header: 'Date',
+                sortType: 'date',
+                sortValue: (a) => a.workDateLocal,
+                filterType: 'date',
+                filterValue: (a) => a.workDateLocal,
+                render: (a) => <span className={styles.monoCell}>{a.workDateLocal}</span>,
+              },
               { key: 'w', header: 'Requested Window', render: (a) => `${a.requestedCheckIn12h || a.requestedCheckInLocal} – ${a.requestedCheckOut12h || a.requestedCheckOutLocal}` },
-              { key: 'r', header: 'Reason', render: (a) => a.reasonCategory },
-              { key: 's', header: 'Status', render: (a) => <StatusText tone={a.status === 'approved' ? 'success' : a.status === 'rejected' ? 'danger' : 'warning'} label={a.status} /> },
+              { key: 'r', header: 'Reason', filterType: 'select', render: (a) => a.reasonCategory },
+              { key: 's', header: 'Status', filterType: 'select', filterValue: (a) => a.status, render: (a) => <StatusText tone={a.status === 'approved' ? 'success' : a.status === 'rejected' ? 'danger' : 'warning'} label={a.status} /> },
               { key: 'c', header: 'Comment', render: (a) => a.decisionComment || '—' },
             ]}
             rows={data.appeals}

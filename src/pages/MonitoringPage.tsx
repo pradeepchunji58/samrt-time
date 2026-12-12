@@ -140,6 +140,9 @@ export function MonitoringPage({ lang, user, company, workSites }: Props) {
     {
       key: 'emp',
       header: t.employee,
+      sortValue: (r) => r.employeeName,
+      filterType: 'text',
+      filterValue: (r) => r.employeeName,
       render: (r) => (
         <button
           type="button"
@@ -150,10 +153,19 @@ export function MonitoringPage({ lang, user, company, workSites }: Props) {
         </button>
       ),
     },
-    { key: 'dept', header: t.department, render: (r) => `${r.department} · ${r.workSiteName}` },
+    {
+      key: 'dept',
+      header: t.department,
+      filterType: 'select',
+      render: (r) => `${r.department} · ${r.workSiteName}`,
+    },
     {
       key: 'state',
       header: 'Live State',
+      sortValue: (r) => r.state,
+      filterType: 'select',
+      filterValue: (r) => r.state.replace('_', ' '),
+      searchValue: (r) => `${r.state.replace('_', ' ')}${r.isLate ? ' late' : ''}${r.stale ? ' stale' : ''}`,
       render: (r) => (
         <StatusText
           tone={
@@ -172,6 +184,12 @@ export function MonitoringPage({ lang, user, company, workSites }: Props) {
     {
       key: 'signalStatus',
       header: 'Signal',
+      sortValue: (r) => r.signalStatus || (r.lastSignalUtc ? (r.stale ? 'stale' : 'live') : 'no_signal'),
+      filterType: 'select',
+      filterValue: (r) => {
+        const status = r.signalStatus || (r.lastSignalUtc ? (r.stale ? 'stale' : 'live') : 'no_signal');
+        return status === 'live' ? 'Live' : status === 'stale' ? 'Stale' : 'No signal';
+      },
       render: (r) => {
         const status = r.signalStatus || (r.lastSignalUtc ? (r.stale ? 'stale' : 'live') : 'no_signal');
         return (
@@ -186,11 +204,18 @@ export function MonitoringPage({ lang, user, company, workSites }: Props) {
       key: 'sig',
       header: 'Last Signal (UTC)',
       numeric: true,
+      sortType: 'date',
+      sortValue: (r) => r.lastSignalUtc || '',
+      filterType: 'date',
+      filterValue: (r) => r.lastSignalUtc || '',
+      searchValue: (r) => (r.lastSignalUtc ? formatUtcTimestamp(r.lastSignalUtc) : '—'),
       render: (r) => <span className={pagesStyles.monoCell}>{r.lastSignalUtc ? formatUtcTimestamp(r.lastSignalUtc) : '—'}</span>,
     },
     {
       key: 'flags',
       header: 'Flags',
+      filterType: 'text',
+      filterValue: (r) => r.riskFlags.join(', ') || '',
       render: (r) => <span className={pagesStyles.monoCell}>{r.riskFlags.join(', ') || '—'}</span>,
     },
   ];
@@ -324,6 +349,8 @@ export function MonitoringPage({ lang, user, company, workSites }: Props) {
 
         {view === 'list' && (
           <Table
+            tableId="monitoring-list"
+            userId={user.userId}
             columns={columns}
             rows={snapshot?.employees ?? []}
             rowKey={(e) => e.employeeId}
@@ -353,6 +380,8 @@ export function MonitoringPage({ lang, user, company, workSites }: Props) {
                 Confirmed On-Site / Checked-In ({(snapshot?.employees ?? []).filter((e) => ['checked_in', 'on_break', 'outside_zone'].includes(e.state)).length})
               </div>
               <Table
+                tableId="monitoring-rollcall-present"
+                userId={user.userId}
                 columns={columns.slice(0, 3)}
                 rows={(snapshot?.employees ?? []).filter((e) => ['checked_in', 'on_break', 'outside_zone'].includes(e.state))}
                 rowKey={(e) => e.employeeId}
@@ -364,6 +393,8 @@ export function MonitoringPage({ lang, user, company, workSites }: Props) {
                 Unaccounted / Absent ({(snapshot?.employees ?? []).filter((e) => e.state === 'absent').length})
               </div>
               <Table
+                tableId="monitoring-rollcall-absent"
+                userId={user.userId}
                 columns={columns.slice(0, 3)}
                 rows={(snapshot?.employees ?? []).filter((e) => e.state === 'absent')}
                 rowKey={(e) => e.employeeId}

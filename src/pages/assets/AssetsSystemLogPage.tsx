@@ -5,23 +5,28 @@ import { PdfViewerModal } from '../../components/PdfViewerModal';
 import { downloadTextFile } from '../../components/assets/assetHelpers';
 import styles from '../../components/assets/assets.module.css';
 import { Button } from '../../components/ui/Button';
-import { TextField } from '../../components/ui/Input';
+import { getStoredPageSize, Table, type Column, type ColumnFilterValue, type SortDirection } from '../../components/ui/Table';
 import type { Lang } from '../../i18n/translations';
 import type { AssetActivityDTO, Company } from '../../types/api';
 
 interface Props {
   lang: Lang;
+  userId?: string;
   company?: Company;
   onNavigate: (path: string) => void;
 }
 
-export function AssetsSystemLogPage({ lang, company, onNavigate }: Props) {
+export function AssetsSystemLogPage({ lang, userId, company, onNavigate }: Props) {
   const isAr = lang === 'ar';
-  const [q, setQ] = useState('');
-  const [action, setAction] = useState('');
+  const [search, setSearch] = useState('');
+  const [columnFilters, setColumnFilters] = useState<Record<string, ColumnFilterValue>>({});
+  const [sortBy, setSortBy] = useState<string | null>(null);
+  const [sortDir, setSortDir] = useState<SortDirection | null>(null);
   const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<number>(() => getStoredPageSize('assets-system-log', userId));
   const [total, setTotal] = useState(0);
   const [items, setItems] = useState<AssetActivityDTO[]>([]);
+  const [distinctActions, setDistinctActions] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [pdfOpen, setPdfOpen] = useState(false);
@@ -30,20 +35,37 @@ export function AssetsSystemLogPage({ lang, company, onNavigate }: Props) {
     setLoading(true);
     setError(null);
     try {
+      const tagFilter = columnFilters.assetTag?.kind === 'text' ? columnFilters.assetTag.value : undefined;
+      const actionFilter = columnFilters.action?.kind === 'select' ? columnFilters.action.value : undefined;
+      const summaryFilter = columnFilters.summary?.kind === 'text' ? columnFilters.summary.value : undefined;
+      const actorFilter = columnFilters.actorName?.kind === 'text' ? columnFilters.actorName.value : undefined;
+      const dateFrom = columnFilters.createdAtUtc?.kind === 'date' ? columnFilters.createdAtUtc.from : undefined;
+      const dateTo = columnFilters.createdAtUtc?.kind === 'date' ? columnFilters.createdAtUtc.to : undefined;
+
       const res = await api.listAssetSystemLog({
-        q: q || undefined,
-        action: action || undefined,
+        q: search || undefined,
+        action: actionFilter || undefined,
+        assetTag: tagFilter || undefined,
+        summary: summaryFilter || undefined,
+        actorName: actorFilter || undefined,
+        dateFrom: dateFrom || undefined,
+        dateTo: dateTo || undefined,
+        sortBy: sortBy || 'none',
+        sortDir: sortDir || 'none',
         page,
-        pageSize: 50,
+        pageSize,
       });
       setItems(res.items);
       setTotal(res.total);
+      if (Array.isArray(res.actions)) {
+        setDistinctActions(res.actions);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load asset system log');
     } finally {
       setLoading(false);
     }
-  }, [q, action, page]);
+  }, [search, columnFilters, sortBy, sortDir, page, pageSize]);
 
   useEffect(() => {
     void loadLog();
@@ -58,7 +80,52 @@ export function AssetsSystemLogPage({ lang, company, onNavigate }: Props) {
     }
   }
 
-  const totalPages = Math.max(1, Math.ceil(total / 50));
+  const columns: Column<AssetActivityDTO>[] = [
+    {
+      key: 'createdAtUtc',
+      header: isAr ? 'التاريخ والوقت (UTC)' : 'Timestamp (UTC)',
+      filterType: 'date',
+      sortType: 'date',
+      sortValue: (a) => a.createdAtUtc,
+      render: (a) => <span style={{ whiteSpace: 'nowrap' }}>{a.createdAtUtc.slice(0, 19).replace('T', ' ')}</span>,
+    },
+    {
+      key: 'assetTag',
+      header: isAr ? 'الأصل' : 'Asset',
+      filterType: 'text',
+      sortValue: (a) => a.assetTag,
+      render: (a) =>
+        a.assetId && a.assetId !== 'bulk' ? (
+          <button type="button" className={styles.linkBtn} onClick={() => onNavigate(`/assets/detail/${a.assetId}`)}>
+            {a.assetTag}
+          </button>
+        ) : (
+          <span>{a.assetTag}</span>
+        ),
+    },
+    {
+      key: 'action',
+      header: isAr ? 'الإجراء' : 'Action',
+      filterType: 'select',
+      filterValue: (a) => a.action,
+      sortValue: (a) => a.action,
+      render: (a) => <code>{a.action}</code>,
+    },
+    {
+      key: 'summary',
+      header: isAr ? 'الملخص' : 'Summary',
+      filterType: 'text',
+      sortValue: (a) => a.summary,
+      render: (a) => a.summary,
+    },
+    {
+      key: 'actorName',
+      header: isAr ? 'بواسطة' : 'Actor',
+      filterType: 'text',
+      sortValue: (a) => `${a.actorName} (${a.actorRole})`,
+      render: (a) => `${a.actorName} (${a.actorRole})`,
+    },
+  ];
 
   return (
     <div className={styles.page}>
@@ -80,87 +147,37 @@ export function AssetsSystemLogPage({ lang, company, onNavigate }: Props) {
         </div>
       </div>
 
-      <div className={styles.filterBar}>
-        <div style={{ flex: '1 1 240px' }}>
-          <TextField
-            id="syslog-q"
-            label={isAr ? 'بحث' : 'Search'}
-            value={q}
-            onChange={(e) => {
-              setQ(e.target.value);
-              setPage(1);
-            }}
-            placeholder="Tag, summary, actor..."
-          />
-        </div>
-        <div style={{ flex: '1 1 200px' }}>
-          <TextField
-            id="syslog-act"
-            label={isAr ? 'نوع الإجراء' : 'Action Filter'}
-            value={action}
-            onChange={(e) => {
-              setAction(e.target.value);
-              setPage(1);
-            }}
-            placeholder="e.g. deploy, dispose, audit_mark..."
-          />
-        </div>
-      </div>
-
       {error && <div className={styles.errorBox}>{error}</div>}
 
-      <div className={styles.tableWrap}>
-        <table className={styles.table}>
-          <thead>
-            <tr>
-              <th>Timestamp (UTC)</th>
-              <th>Asset</th>
-              <th>Action</th>
-              <th>Summary</th>
-              <th>Actor</th>
-            </tr>
-          </thead>
-          <tbody>
-            {loading ? (
-              <tr>
-                <td colSpan={5} style={{ textAlign: 'center', padding: 24 }}>Loading...</td>
-              </tr>
-            ) : items.length === 0 ? (
-              <tr>
-                <td colSpan={5} style={{ textAlign: 'center', padding: 24, color: 'var(--color-text-muted)' }}>
-                  No log entries found.
-                </td>
-              </tr>
-            ) : (
-              items.map((a) => (
-                <tr key={a.id}>
-                  <td style={{ whiteSpace: 'nowrap' }}>{a.createdAtUtc.slice(0, 19).replace('T', ' ')}</td>
-                  <td>
-                    {a.assetId && a.assetId !== 'bulk' ? (
-                      <button type="button" className={styles.linkBtn} onClick={() => onNavigate(`/assets/detail/${a.assetId}`)}>
-                        {a.assetTag}
-                      </button>
-                    ) : (
-                      <span>{a.assetTag}</span>
-                    )}
-                  </td>
-                  <td><code>{a.action}</code></td>
-                  <td>{a.summary}</td>
-                  <td>{a.actorName} ({a.actorRole})</td>
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
-
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <span className={styles.mutedText}>Page {page} of {totalPages}</span>
-        <div className={styles.actionsRow}>
-          <Button size="sm" variant="secondary" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>Previous</Button>
-          <Button size="sm" variant="secondary" disabled={page >= totalPages} onClick={() => setPage((p) => p + 1)}>Next</Button>
-        </div>
-      </div>
+      <Table
+        tableId="assets-system-log"
+        userId={userId}
+        columns={columns}
+        rows={items}
+        rowKey={(a) => a.id}
+        loading={loading}
+        loadingText={isAr ? 'جارٍ التحميل...' : 'Loading log entries...'}
+        emptyText={isAr ? 'لا توجد سجلات مطابقة.' : 'No log entries found.'}
+        searchPlaceholder={isAr ? 'بحث بالرمز أو الإجراء أو الملخص أو المنفذ...' : 'Search tag, action, summary, actor...'}
+        serverMode={{
+          total,
+          page,
+          pageSize,
+          sortBy,
+          sortDir,
+          search,
+          columnFilters,
+          selectOptionsByCol: { action: distinctActions },
+          onStateChange: (next) => {
+            setPage(next.page);
+            setPageSize(next.pageSize);
+            setSortBy(next.sortBy);
+            setSortDir(next.sortDir);
+            setSearch(next.search);
+            setColumnFilters(next.columnFilters);
+          },
+        }}
+      />
 
       <PdfViewerModal
         open={pdfOpen}

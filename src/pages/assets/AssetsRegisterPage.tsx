@@ -1,5 +1,16 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { Download, Printer, QrCode, RefreshCw, Upload } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import {
+  ArchiveX,
+  ArrowRightLeft,
+  Download,
+  Eye,
+  Pencil,
+  Printer,
+  QrCode,
+  RefreshCw,
+  Trash2,
+  Upload,
+} from 'lucide-react';
 import { api } from '../../api/client';
 import { QrLabelPrintModal } from '../../components/assets/QrLabelPrintModal';
 import { ReportPrintModal } from '../../components/assets/ReportPrintModal';
@@ -16,12 +27,20 @@ import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { SelectField, TextAreaField, TextField } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
+import {
+  getStoredPageSize,
+  Table,
+  type Column,
+  type ColumnFilterValue,
+  type SortDirection,
+} from '../../components/ui/Table';
 import type { Lang } from '../../i18n/translations';
 import type {
   AssetCategoryDTO,
   AssetConfigDTO,
   AssetDTO,
   Company,
+  EmployeeDTO,
   Principal,
   ProjectLocationDTO,
   WorkSite,
@@ -42,17 +61,19 @@ export function AssetsRegisterPage({ lang, user, company, workSites, onNavigate 
   const [config, setConfig] = useState<AssetConfigDTO | null>(null);
   const [categories, setCategories] = useState<AssetCategoryDTO[]>([]);
   const [locations, setLocations] = useState<ProjectLocationDTO[]>([]);
+  const [employees, setEmployees] = useState<EmployeeDTO[]>([]);
 
   const [items, setItems] = useState<AssetDTO[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
-  const [totalPages, setTotalPages] = useState(1);
+  const [pageSize, setPageSize] = useState<number>(() => getStoredPageSize('assets-register', user.userId));
   const [missingBillCount, setMissingBillCount] = useState(0);
   const [missingOracleCount, setMissingOracleCount] = useState(0);
   const [canViewValue, setCanViewValue] = useState(false);
 
   // Filters
   const [q, setQ] = useState('');
+  const [columnFilters, setColumnFilters] = useState<Record<string, ColumnFilterValue>>({});
   const [statusFilter, setStatusFilter] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('');
   const [classFilter, setClassFilter] = useState('');
@@ -61,8 +82,8 @@ export function AssetsRegisterPage({ lang, user, company, workSites, onNavigate 
   const [warrantyFilter, setWarrantyFilter] = useState('');
   const [missingBillFilter, setMissingBillFilter] = useState(false);
   const [missingOracleFilter, setMissingOracleFilter] = useState(false);
-  const [sortBy, setSortBy] = useState('updatedAtUtc');
-  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+  const [sortBy, setSortBy] = useState<string | null>(null);
+  const [sortDir, setSortDir] = useState<SortDirection | null>(null);
 
   // Column chooser & selection
   const [visibleCols, setVisibleCols] = useState<string[]>(DEFAULT_VISIBLE_COLS);
@@ -103,14 +124,23 @@ export function AssetsRegisterPage({ lang, user, company, workSites, onNavigate 
   const [fLocationId, setFLocationId] = useState('');
   const [fNotes, setFNotes] = useState('');
 
-  // Dispose Modal
+  // Dispose & Delete Modals
   const [disposeTarget, setDisposeTarget] = useState<AssetDTO | null>(null);
   const [disposeReason, setDisposeReason] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<AssetDTO | null>(null);
+
+  // Inline Transfer / Deploy Modal
+  const [transferTarget, setTransferTarget] = useState<AssetDTO | null>(null);
+  const [transferMode, setTransferMode] = useState<'person' | 'project'>('person');
+  const [trEmployeeId, setTrEmployeeId] = useState('');
+  const [trProjectId, setTrProjectId] = useState('');
+  const [trLocationId, setTrLocationId] = useState('');
+  const [trReason, setTrReason] = useState('');
 
   // Bulk Action Modal
   const [bulkStatusTarget, setBulkStatusTarget] = useState('Under repair');
   const [bulkReason, setBulkReason] = useState('');
-  const [bulkModalOpen, setBulkModalOpen] = useState<'status' | 'dispose' | null>(null);
+  const [bulkModalOpen, setBulkModalOpen] = useState<'status' | 'dispose' | 'delete' | null>(null);
 
   // CSV Import Modal
   const [importOpen, setImportOpen] = useState(false);
@@ -127,6 +157,7 @@ export function AssetsRegisterPage({ lang, user, company, workSites, onNavigate 
   const [reportPrintOpen, setReportPrintOpen] = useState(false);
 
   const canWrite = user.permissions.includes('*') || user.permissions.includes('assets:write');
+  const canTransfer = user.permissions.includes('*') || user.permissions.includes('assets:transfer');
   const canDelete = user.permissions.includes('*') || user.permissions.includes('assets:delete');
   const canExport = user.permissions.includes('*') || user.permissions.includes('assets:export') || user.permissions.includes('assets:read');
   const canImport = user.permissions.includes('*') || user.permissions.includes('assets:import') || canWrite;
@@ -158,12 +189,28 @@ export function AssetsRegisterPage({ lang, user, company, workSites, onNavigate 
         setLocations(res.locations);
       })
       .catch(() => undefined);
+    api
+      .employees()
+      .then((res) => setEmployees(res.items || []))
+      .catch(() => undefined);
   }, [company?.id]);
 
   const loadAssets = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
+      const colTag = columnFilters.tag?.kind === 'text' ? columnFilters.tag.value : undefined;
+      const colDescription = columnFilters.description?.kind === 'text' ? columnFilters.description.value : undefined;
+      const colSerial = columnFilters.serial?.kind === 'text' ? columnFilters.serial.value : undefined;
+      const colCategory = columnFilters.category?.kind === 'select' ? columnFilters.category.value : undefined;
+      const colStatus = columnFilters.status?.kind === 'select' ? columnFilters.status.value : undefined;
+      const colProject = columnFilters.project?.kind === 'select' ? columnFilters.project.value : undefined;
+      const colCustodian = columnFilters.custodian?.kind === 'text' ? columnFilters.custodian.value : undefined;
+      const colValue = columnFilters.value?.kind === 'text' ? columnFilters.value.value : undefined;
+      const colFlags = columnFilters.flags?.kind === 'text' ? columnFilters.flags.value : undefined;
+      const warrantyFrom = columnFilters.warranty?.kind === 'date' ? columnFilters.warranty.from : undefined;
+      const warrantyTo = columnFilters.warranty?.kind === 'date' ? columnFilters.warranty.to : undefined;
+
       const res = await api.listAssets({
         q: q || undefined,
         status: statusFilter || undefined,
@@ -174,14 +221,24 @@ export function AssetsRegisterPage({ lang, user, company, workSites, onNavigate 
         warrantyTier: warrantyFilter || undefined,
         missingBill: missingBillFilter || undefined,
         missingOracle: missingOracleFilter || undefined,
-        sortBy,
-        sortDir,
+        colTag: colTag || undefined,
+        colDescription: colDescription || undefined,
+        colSerial: colSerial || undefined,
+        colCategory: colCategory || undefined,
+        colStatus: colStatus || undefined,
+        colProject: colProject || undefined,
+        colCustodian: colCustodian || undefined,
+        colValue: colValue || undefined,
+        colFlags: colFlags || undefined,
+        warrantyFrom: warrantyFrom || undefined,
+        warrantyTo: warrantyTo || undefined,
+        sortBy: sortBy || undefined,
+        sortDir: sortDir || undefined,
         page,
-        pageSize: 25,
+        pageSize,
       });
       setItems(res.items);
       setTotal(res.total);
-      setTotalPages(res.totalPages || 1);
       setMissingBillCount(res.summaryCounters.missingBillCount);
       setMissingOracleCount(res.summaryCounters.missingOracleCount);
       setCanViewValue(res.canViewValue);
@@ -192,6 +249,7 @@ export function AssetsRegisterPage({ lang, user, company, workSites, onNavigate 
     }
   }, [
     q,
+    columnFilters,
     statusFilter,
     categoryFilter,
     classFilter,
@@ -203,6 +261,7 @@ export function AssetsRegisterPage({ lang, user, company, workSites, onNavigate 
     sortBy,
     sortDir,
     page,
+    pageSize,
   ]);
 
   useEffect(() => {
@@ -343,10 +402,84 @@ export function AssetsRegisterPage({ lang, user, company, workSites, onNavigate 
     setError(null);
     try {
       await api.deleteAsset(a.id);
+      setDeleteTarget(null);
       setNotice(isAr ? `تم حذف ${a.tag}.` : `Deleted ${a.tag}.`);
       await loadAssets();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Delete failed');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function openTransferModal(a: AssetDTO) {
+    const tdcList = employees.filter((e) => (e.employeeType || 'TDC') === 'TDC');
+    setTransferTarget(a);
+    setTransferMode('person');
+    if (a.activeCustody) {
+      setTrEmployeeId(
+        tdcList.find((e) => e.id !== a.activeCustody?.primaryEmployeeId)?.id ||
+          tdcList[0]?.id ||
+          '',
+      );
+      setTrProjectId(workSites.find((w) => w.id !== a.projectId)?.id || a.projectId || '');
+    } else {
+      setTrEmployeeId(tdcList[0]?.id || '');
+      setTrProjectId(a.projectId || workSites[0]?.id || '');
+    }
+    setTrLocationId(a.locationId || '');
+    setTrReason('');
+  }
+
+  async function handleTransferSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (!transferTarget) return;
+    setBusy(true);
+    setError(null);
+    try {
+      if (transferTarget.activeCustody) {
+        if (transferMode === 'person') {
+          const res = await api.transferCustodyPerson(transferTarget.activeCustody.id, {
+            primaryEmployeeId: trEmployeeId,
+            reason: trReason.trim() || undefined,
+          });
+          setNotice(
+            isAr
+              ? `تم نقل العهدة (${res.handoverNumber})`
+              : `Transferred ${transferTarget.tag} to new custodian (${res.handoverNumber}).`,
+          );
+        } else {
+          const res = await api.transferCustodyProject(transferTarget.activeCustody.id, {
+            projectId: trProjectId,
+            locationId: trLocationId || undefined,
+            primaryEmployeeId: trEmployeeId || undefined,
+            reason: trReason.trim() || undefined,
+          });
+          setNotice(
+            isAr
+              ? `تم نقل الأصل لمشروع آخر (${res.handoverNumber})`
+              : `Transferred ${transferTarget.tag} to new project (${res.handoverNumber}).`,
+          );
+        }
+      } else {
+        const res = await api.deployAssetsHandover({
+          assetIds: [transferTarget.id],
+          primaryEmployeeId: trEmployeeId,
+          projectId: trProjectId,
+          locationId: trLocationId || undefined,
+          deployDate: new Date().toISOString().slice(0, 10),
+          note: trReason.trim() || undefined,
+        });
+        setNotice(
+          isAr
+            ? `تم صرف الأصل برقم تسليم ${res.handoverNumber}`
+            : `Deployed ${transferTarget.tag} (${res.handoverNumber}).`,
+        );
+      }
+      setTransferTarget(null);
+      await loadAssets();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Transfer failed');
     } finally {
       setBusy(false);
     }
@@ -433,21 +566,315 @@ export function AssetsRegisterPage({ lang, user, company, workSites, onNavigate 
     }
   }
 
-  function toggleSort(col: string) {
-    if (sortBy === col) {
-      setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
-    } else {
-      setSortBy(col);
-      setSortDir('asc');
-    }
-  }
-
   const selectedCatObj = categories.find((c) => c.key === fCatKey);
   const filteredLocationsForFilter = locations.filter((l) => !projectFilter || l.projectId === projectFilter);
   const filteredLocationsForForm = locations.filter((l) => !fProjectId || l.projectId === fProjectId);
+  const filteredLocationsForTransfer = locations.filter((l) => !trProjectId || l.projectId === trProjectId);
+  const tdcEmployees = useMemo(
+    () => employees.filter((e) => (e.employeeType || 'TDC') === 'TDC'),
+    [employees],
+  );
 
   const selectedAssetRows = selectedIds.length > 0 ? items.filter((i) => selectedIds.includes(i.id)) : items;
   const colShown = (k: string) => visibleCols.includes(k);
+
+  const columns: Column<AssetDTO>[] = useMemo(() => {
+    const cols: Column<AssetDTO>[] = [
+      {
+        key: 'select',
+        sortable: false,
+        filterType: 'none',
+        width: 36,
+        header: (
+          <input
+            type="checkbox"
+            aria-label={isAr ? 'تحديد الكل' : 'Select all rows'}
+            checked={items.length > 0 && items.every((i) => selectedIds.includes(i.id))}
+            onChange={(e) => setSelectedIds(e.target.checked ? items.map((i) => i.id) : [])}
+          />
+        ),
+        render: (a) => (
+          <input
+            type="checkbox"
+            aria-label={`Select ${a.tag}`}
+            checked={selectedIds.includes(a.id)}
+            onChange={(e) =>
+              setSelectedIds((prev) => (e.target.checked ? [...prev, a.id] : prev.filter((x) => x !== a.id)))
+            }
+          />
+        ),
+      },
+    ];
+
+    if (colShown('tag')) {
+      cols.push({
+        key: 'tag',
+        header: isAr ? 'الرمز' : 'Tag',
+        filterType: 'text',
+        sortValue: (a) => a.tag,
+        render: (a) => (
+          <button
+            type="button"
+            className={styles.linkBtn}
+            onClick={() => onNavigate(`/assets/detail/${a.id}`)}
+          >
+            {a.tag}
+          </button>
+        ),
+      });
+    }
+
+    if (colShown('description')) {
+      cols.push({
+        key: 'description',
+        header: isAr ? 'الوصف / الموديل' : 'Description / Brand',
+        filterType: 'text',
+        sortValue: (a) => `${a.description} ${a.brand} ${a.model}`,
+        render: (a) => (
+          <div>
+            <div style={{ fontWeight: 600 }}>{a.description}</div>
+            <div className={styles.mutedText}>{[a.brand, a.model].filter(Boolean).join(' ') || '—'}</div>
+          </div>
+        ),
+      });
+    }
+
+    if (colShown('category')) {
+      cols.push({
+        key: 'category',
+        header: isAr ? 'الفئة / التصنيف' : 'Category / Class',
+        filterType: 'select',
+        filterValue: (a) => a.categoryKey,
+        sortValue: (a) => a.categoryName,
+        render: (a) => (
+          <div>
+            <div>{a.categoryName}</div>
+            <div className={styles.mutedText}>{a.assetClass}</div>
+          </div>
+        ),
+      });
+    }
+
+    if (colShown('serial')) {
+      cols.push({
+        key: 'serial',
+        header: isAr ? 'الرقم التسلسلي' : 'Serial #',
+        filterType: 'text',
+        sortValue: (a) => a.serialNumber || a.oemSerialNumber || '',
+        render: (a) => a.serialNumber || a.oemSerialNumber || '—',
+      });
+    }
+
+    if (colShown('status')) {
+      cols.push({
+        key: 'status',
+        header: isAr ? 'الحالة والوضع' : 'Status / Condition',
+        filterType: 'select',
+        filterValue: (a) => a.status,
+        sortValue: (a) => a.status,
+        render: (a) => (
+          <div>
+            <span className={styles.statusBadge} style={assetBadgeStyle(statusColorToken(a.status))}>
+              {a.status}
+            </span>
+            <div className={styles.mutedText} style={{ marginTop: 2 }}>{a.condition}</div>
+          </div>
+        ),
+      });
+    }
+
+    if (colShown('project')) {
+      cols.push({
+        key: 'project',
+        header: isAr ? 'المشروع والموقع' : 'Project & Location',
+        filterType: 'select',
+        filterValue: (a) => a.projectId,
+        sortValue: (a) => `${a.projectName || ''} ${a.locationName || ''}`,
+        render: (a) => (
+          <div>
+            <div>{a.projectName || '—'}</div>
+            {a.locationName && <div className={styles.mutedText}>{a.locationName}</div>}
+          </div>
+        ),
+      });
+    }
+
+    if (colShown('custodian')) {
+      cols.push({
+        key: 'custodian',
+        header: isAr ? 'المستلم النشط' : 'Custodian',
+        filterType: 'text',
+        sortValue: (a) => a.activeCustody?.primaryEmployeeName || '',
+        render: (a) =>
+          a.activeCustody ? (
+            <div>
+              <div style={{ fontWeight: 600 }}>{a.activeCustody.primaryEmployeeName}</div>
+              {a.activeCustody.secondaryEmployeeName && (
+                <div className={styles.mutedText}>+ {a.activeCustody.secondaryEmployeeName}</div>
+              )}
+            </div>
+          ) : (
+            <span className={styles.mutedText}>—</span>
+          ),
+      });
+    }
+
+    if (colShown('warranty')) {
+      cols.push({
+        key: 'warranty',
+        header: isAr ? 'الضمان' : 'Warranty',
+        filterType: 'date',
+        sortType: 'date',
+        sortValue: (a) => a.warrantyExpiry || '',
+        render: (a) => (
+          <span className={styles.statusBadge} style={assetBadgeStyle(a.warrantyColorToken)}>
+            {warrantyLabel(a.warrantyStatus, a.daysToWarrantyExpiry, lang)}
+          </span>
+        ),
+      });
+    }
+
+    if (canViewValue && colShown('value')) {
+      cols.push({
+        key: 'value',
+        header: isAr ? 'القيمة / الدفترية' : 'Cost / Book',
+        numeric: true,
+        sortType: 'number',
+        filterType: 'text',
+        sortValue: (a) => a.totalCostValue ?? a.currentBookValue ?? 0,
+        render: (a) => (
+          <div>
+            <div>{formatMoney(a.totalCostValue)}</div>
+            <div className={styles.mutedText}>Book: {formatMoney(a.currentBookValue)}</div>
+          </div>
+        ),
+      });
+    }
+
+    if (colShown('flags')) {
+      cols.push({
+        key: 'flags',
+        header: isAr ? 'التنبيهات' : 'Flags',
+        filterType: 'text',
+        render: (a) => (
+          <div className={styles.actionsRow}>
+            {a.missingBill && (
+              <span className={styles.statusBadge} style={assetBadgeStyle('red')}>
+                No Bill
+              </span>
+            )}
+            {a.missingOracle && (
+              <span className={styles.statusBadge} style={assetBadgeStyle('amber')}>
+                No Oracle
+              </span>
+            )}
+            {a.missingMandatoryDetails && (
+              <span className={styles.statusBadge} style={assetBadgeStyle('orange')}>
+                Incomplete
+              </span>
+            )}
+          </div>
+        ),
+      });
+    }
+
+    cols.push({
+      key: 'actions',
+      header: isAr ? 'إجراءات' : 'Actions',
+      sortable: false,
+      filterType: 'none',
+      render: (a) => (
+        <div className={styles.iconActionGroup}>
+          <button
+            type="button"
+            className={styles.iconActionBtn}
+            title={isAr ? 'عرض' : 'View'}
+            aria-label={isAr ? `عرض ${a.tag}` : `View ${a.tag}`}
+            onClick={() => onNavigate(`/assets/detail/${a.id}`)}
+          >
+            <Eye size={15} aria-hidden="true" />
+          </button>
+          {canWrite && (
+            <button
+              type="button"
+              className={styles.iconActionBtn}
+              title={isAr ? 'تعديل' : 'Edit'}
+              aria-label={isAr ? `تعديل ${a.tag}` : `Edit ${a.tag}`}
+              onClick={() => openEditModal(a)}
+            >
+              <Pencil size={15} aria-hidden="true" />
+            </button>
+          )}
+          {canTransfer && (
+            <button
+              type="button"
+              className={styles.iconActionBtn}
+              disabled={a.status === 'Disposed' || busy}
+              title={
+                a.status === 'Disposed'
+                  ? isAr ? 'الأصل مستبعد' : 'Disposed assets cannot be transferred'
+                  : a.activeCustody
+                    ? isAr ? 'نقل العهدة' : 'Transfer'
+                    : isAr ? 'صرف / نقل' : 'Transfer / Deploy'
+              }
+              aria-label={isAr ? `نقل ${a.tag}` : `Transfer ${a.tag}`}
+              onClick={() => openTransferModal(a)}
+            >
+              <ArrowRightLeft size={15} aria-hidden="true" />
+            </button>
+          )}
+          {canWrite && a.status !== 'Disposed' && (
+            <button
+              type="button"
+              className={styles.iconActionBtn}
+              title={isAr ? 'استبعاد / إتلاف' : 'Dispose'}
+              aria-label={isAr ? `استبعاد ${a.tag}` : `Dispose ${a.tag}`}
+              onClick={() => {
+                setDisposeTarget(a);
+                setDisposeReason('');
+              }}
+            >
+              <ArchiveX size={15} aria-hidden="true" />
+            </button>
+          )}
+          {canDelete && (
+            <button
+              type="button"
+              className={`${styles.iconActionBtn} ${styles.iconActionBtnDanger}`}
+              disabled={a.hasCustodyHistory || busy}
+              title={
+                a.hasCustodyHistory
+                  ? isAr
+                    ? 'لا يمكن حذف أصل له سجل عهدة؛ استخدم الاستبعاد'
+                    : 'Cannot delete assets with custody history; use Dispose instead'
+                  : isAr
+                    ? 'حذف'
+                    : 'Delete'
+              }
+              aria-label={isAr ? `حذف ${a.tag}` : `Delete ${a.tag}`}
+              onClick={() => setDeleteTarget(a)}
+            >
+              <Trash2 size={15} aria-hidden="true" />
+            </button>
+          )}
+        </div>
+      ),
+    });
+
+    return cols;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [items, selectedIds, visibleCols, canViewValue, canWrite, canTransfer, canDelete, busy, isAr, lang]);
+
+  const selectOptionsByCol = useMemo(
+    () => ({
+      category: categories.map((c) => ({ value: c.key, label: isAr ? c.nameAr : c.nameEn })),
+      status: (config?.customStatuses || ['In store', 'Deployed', 'Under repair', 'Damaged', 'Lost', 'Disposed']).map(
+        (s) => ({ value: s, label: s }),
+      ),
+      project: workSites.map((ws) => ({ value: ws.id, label: ws.name })),
+    }),
+    [categories, config?.customStatuses, workSites, isAr],
+  );
 
   return (
     <div className={styles.page}>
@@ -545,20 +972,8 @@ export function AssetsRegisterPage({ lang, user, company, workSites, onNavigate 
         </Card>
       )}
 
-      {/* Search & Multi-filters */}
+      {/* Quick Scope Filters (Project, Class, Location, Warranty Tier) */}
       <div className={styles.filterBar}>
-        <div style={{ flex: '1 1 220px' }}>
-          <TextField
-            id="reg-search"
-            label={isAr ? 'بحث شامل' : 'Search'}
-            value={q}
-            onChange={(e) => {
-              setQ(e.target.value);
-              setPage(1);
-            }}
-            placeholder={isAr ? 'رمز الأصل، الوصف، التسلسلي، المستلم...' : 'Tag, description, brand, serial, invoice, custodian...'}
-          />
-        </div>
         <SelectField
           id="reg-status"
           label={isAr ? 'الحالة' : 'Status'}
@@ -679,7 +1094,7 @@ export function AssetsRegisterPage({ lang, user, company, workSites, onNavigate 
               </>
             )}
             {canDelete && (
-              <Button size="sm" variant="danger" disabled={busy} onClick={() => void handleBulkExecute('delete')}>
+              <Button size="sm" variant="danger" disabled={busy} onClick={() => setBulkModalOpen('delete')}>
                 {isAr ? 'حذف المحدد' : 'Bulk Delete'}
               </Button>
             )}
@@ -690,208 +1105,35 @@ export function AssetsRegisterPage({ lang, user, company, workSites, onNavigate 
         </div>
       )}
 
-      {/* Asset Table */}
-      <div className={styles.tableWrap}>
-        <table className={styles.table}>
-          <thead>
-            <tr>
-              <th>
-                <input
-                  type="checkbox"
-                  checked={items.length > 0 && items.every((i) => selectedIds.includes(i.id))}
-                  onChange={(e) =>
-                    setSelectedIds(e.target.checked ? items.map((i) => i.id) : [])
-                  }
-                />
-              </th>
-              {colShown('tag') && (
-                <th style={{ cursor: 'pointer' }} onClick={() => toggleSort('tag')}>
-                  {isAr ? 'الرمز' : 'Tag'} {sortBy === 'tag' ? (sortDir === 'asc' ? '▲' : '▼') : ''}
-                </th>
-              )}
-              {colShown('description') && <th>{isAr ? 'الوصف / الموديل' : 'Description / Brand'}</th>}
-              {colShown('category') && <th>{isAr ? 'الفئة / التصنيف' : 'Category / Class'}</th>}
-              {colShown('serial') && <th>{isAr ? 'الرقم التسلسلي' : 'Serial #'}</th>}
-              {colShown('status') && <th>{isAr ? 'الحالة والوضع' : 'Status / Condition'}</th>}
-              {colShown('project') && <th>{isAr ? 'المشروع والموقع' : 'Project & Location'}</th>}
-              {colShown('custodian') && <th>{isAr ? 'المستلم النشط' : 'Custodian'}</th>}
-              {colShown('warranty') && <th>{isAr ? 'الضمان' : 'Warranty'}</th>}
-              {canViewValue && colShown('value') && <th>{isAr ? 'القيمة / الدفترية' : 'Cost / Book'}</th>}
-              {colShown('flags') && <th>{isAr ? 'التنبيهات' : 'Flags'}</th>}
-              <th>{isAr ? 'إجراءات' : 'Actions'}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {loading ? (
-              <tr>
-                <td colSpan={12} style={{ textAlign: 'center', padding: 24 }}>
-                  {isAr ? 'جارٍ التحميل...' : 'Loading assets...'}
-                </td>
-              </tr>
-            ) : items.length === 0 ? (
-              <tr>
-                <td colSpan={12} style={{ textAlign: 'center', padding: 24, color: 'var(--color-text-muted)' }}>
-                  {isAr ? 'لا توجد أصول مطابقة.' : 'No assets found matching these filters.'}
-                </td>
-              </tr>
-            ) : (
-              items.map((a) => (
-                <tr key={a.id}>
-                  <td>
-                    <input
-                      type="checkbox"
-                      checked={selectedIds.includes(a.id)}
-                      onChange={(e) =>
-                        setSelectedIds((prev) =>
-                          e.target.checked ? [...prev, a.id] : prev.filter((x) => x !== a.id),
-                        )
-                      }
-                    />
-                  </td>
-                  {colShown('tag') && (
-                    <td>
-                      <button
-                        type="button"
-                        className={styles.linkBtn}
-                        onClick={() => onNavigate(`/assets/detail/${a.id}`)}
-                      >
-                        {a.tag}
-                      </button>
-                    </td>
-                  )}
-                  {colShown('description') && (
-                    <td>
-                      <div style={{ fontWeight: 600 }}>{a.description}</div>
-                      <div className={styles.mutedText}>{[a.brand, a.model].filter(Boolean).join(' ') || '—'}</div>
-                    </td>
-                  )}
-                  {colShown('category') && (
-                    <td>
-                      <div>{a.categoryName}</div>
-                      <div className={styles.mutedText}>{a.assetClass}</div>
-                    </td>
-                  )}
-                  {colShown('serial') && <td>{a.serialNumber || a.oemSerialNumber || '—'}</td>}
-                  {colShown('status') && (
-                    <td>
-                      <span className={styles.statusBadge} style={assetBadgeStyle(statusColorToken(a.status))}>
-                        {a.status}
-                      </span>
-                      <div className={styles.mutedText} style={{ marginTop: 2 }}>{a.condition}</div>
-                    </td>
-                  )}
-                  {colShown('project') && (
-                    <td>
-                      <div>{a.projectName || '—'}</div>
-                      {a.locationName && <div className={styles.mutedText}>{a.locationName}</div>}
-                    </td>
-                  )}
-                  {colShown('custodian') && (
-                    <td>
-                      {a.activeCustody ? (
-                        <div>
-                          <div style={{ fontWeight: 600 }}>{a.activeCustody.primaryEmployeeName}</div>
-                          {a.activeCustody.secondaryEmployeeName && (
-                            <div className={styles.mutedText}>+ {a.activeCustody.secondaryEmployeeName}</div>
-                          )}
-                        </div>
-                      ) : (
-                        <span className={styles.mutedText}>—</span>
-                      )}
-                    </td>
-                  )}
-                  {colShown('warranty') && (
-                    <td>
-                      <span className={styles.statusBadge} style={assetBadgeStyle(a.warrantyColorToken)}>
-                        {warrantyLabel(a.warrantyStatus, a.daysToWarrantyExpiry, lang)}
-                      </span>
-                    </td>
-                  )}
-                  {canViewValue && colShown('value') && (
-                    <td>
-                      <div>{formatMoney(a.totalCostValue)}</div>
-                      <div className={styles.mutedText}>Book: {formatMoney(a.currentBookValue)}</div>
-                    </td>
-                  )}
-                  {colShown('flags') && (
-                    <td>
-                      <div className={styles.actionsRow}>
-                        {a.missingBill && (
-                          <span className={styles.statusBadge} style={assetBadgeStyle('red')}>
-                            No Bill
-                          </span>
-                        )}
-                        {a.missingOracle && (
-                          <span className={styles.statusBadge} style={assetBadgeStyle('amber')}>
-                            No Oracle
-                          </span>
-                        )}
-                        {a.missingMandatoryDetails && (
-                          <span className={styles.statusBadge} style={assetBadgeStyle('orange')}>
-                            Incomplete
-                          </span>
-                        )}
-                      </div>
-                    </td>
-                  )}
-                  <td>
-                    <div className={styles.actionsRow}>
-                      <Button size="sm" variant="secondary" onClick={() => onNavigate(`/assets/detail/${a.id}`)}>
-                        {isAr ? 'تفاصيل' : 'View'}
-                      </Button>
-                      {canWrite && (
-                        <>
-                          <Button size="sm" variant="secondary" onClick={() => openEditModal(a)}>
-                            {isAr ? 'تعديل' : 'Edit'}
-                          </Button>
-                          {a.status !== 'Disposed' && (
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              onClick={() => {
-                                setDisposeTarget(a);
-                                setDisposeReason('');
-                              }}
-                            >
-                              {isAr ? 'إتلاف' : 'Dispose'}
-                            </Button>
-                          )}
-                        </>
-                      )}
-                      {canDelete && (
-                        <Button
-                          size="sm"
-                          variant="danger"
-                          disabled={a.hasCustodyHistory || busy}
-                          title={a.hasCustodyHistory ? 'Cannot delete assets with custody history; use Dispose instead.' : undefined}
-                          onClick={() => void handleDeleteSingle(a)}
-                        >
-                          {isAr ? 'حذف' : 'Delete'}
-                        </Button>
-                      )}
-                    </div>
-                  </td>
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
-
-      {/* Pagination */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <div className={styles.mutedText}>
-          {isAr ? `صفحة ${page} من ${totalPages}` : `Page ${page} of ${totalPages} (${total} total)`}
-        </div>
-        <div className={styles.actionsRow}>
-          <Button size="sm" variant="secondary" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>
-            {isAr ? 'السابق' : 'Previous'}
-          </Button>
-          <Button size="sm" variant="secondary" disabled={page >= totalPages} onClick={() => setPage((p) => p + 1)}>
-            {isAr ? 'التالي' : 'Next'}
-          </Button>
-        </div>
-      </div>
+      <Table
+        tableId="assets-register"
+        userId={user.userId}
+        columns={columns}
+        rows={items}
+        rowKey={(a) => a.id}
+        loading={loading}
+        loadingText={isAr ? 'جارٍ التحميل...' : 'Loading assets...'}
+        emptyText={isAr ? 'لا توجد أصول مطابقة.' : 'No assets found matching these filters.'}
+        searchPlaceholder={isAr ? 'بحث شامل (الرمز، الوصف، التسلسلي، المستلم، المشروع...)' : 'Search tag, description, brand, serial, invoice, custodian...'}
+        serverMode={{
+          total,
+          page,
+          pageSize,
+          sortBy,
+          sortDir,
+          search: q,
+          columnFilters,
+          selectOptionsByCol,
+          onStateChange: (next) => {
+            setPage(next.page);
+            setPageSize(next.pageSize);
+            setSortBy(next.sortBy);
+            setSortDir(next.sortDir);
+            setQ(next.search);
+            setColumnFilters(next.columnFilters);
+          },
+        }}
+      />
 
       {/* Add / Edit Asset Modal */}
       <Modal
@@ -1084,43 +1326,184 @@ export function AssetsRegisterPage({ lang, user, company, workSites, onNavigate 
         </form>
       </Modal>
 
-      {/* Bulk Status / Dispose Modal */}
+      {/* Delete Single Confirmation Modal */}
+      <Modal
+        open={Boolean(deleteTarget)}
+        onClose={() => setDeleteTarget(null)}
+        title={deleteTarget ? `${isAr ? 'تأكيد حذف أصل' : 'Confirm Delete Asset'} · ${deleteTarget.tag}` : ''}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}>
+          <p style={{ margin: 0, fontSize: 13 }}>
+            {deleteTarget
+              ? isAr
+                ? `هل أنت متأكد من حذف الأصل "${deleteTarget.tag} (${deleteTarget.description})"؟ لا يمكن التراجع عن هذا الإجراء.`
+                : `Are you sure you want to permanently delete "${deleteTarget.tag} (${deleteTarget.description})"? This action cannot be undone.`
+              : ''}
+          </p>
+          <div className={styles.formActions}>
+            <Button variant="secondary" onClick={() => setDeleteTarget(null)}>
+              {isAr ? 'إلغاء' : 'Cancel'}
+            </Button>
+            <Button
+              variant="danger"
+              disabled={busy || !deleteTarget}
+              onClick={() => deleteTarget && void handleDeleteSingle(deleteTarget)}
+            >
+              {busy ? (isAr ? 'جارٍ الحذف...' : 'Deleting...') : isAr ? 'تأكيد الحذف' : 'Confirm Delete'}
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Transfer / Deploy Modal */}
+      <Modal
+        open={Boolean(transferTarget)}
+        onClose={() => setTransferTarget(null)}
+        title={
+          transferTarget
+            ? transferTarget.activeCustody
+              ? `${isAr ? 'نقل العهدة' : 'Transfer Asset'} · ${transferTarget.tag}`
+              : `${isAr ? 'صرف ونقل أصل' : 'Deploy / Transfer Asset'} · ${transferTarget.tag}`
+            : ''
+        }
+      >
+        <form onSubmit={handleTransferSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}>
+          {transferTarget?.activeCustody && (
+            <SelectField
+              id="tr-mode"
+              label={isAr ? 'نوع النقل' : 'Transfer Type'}
+              value={transferMode}
+              onChange={(e) => setTransferMode(e.target.value as 'person' | 'project')}
+            >
+              <option value="person">{isAr ? 'نقل إلى موظف آخر' : 'Transfer to Another Custodian'}</option>
+              <option value="project">{isAr ? 'نقل إلى مشروع آخر' : 'Transfer to Another Project'}</option>
+            </SelectField>
+          )}
+          {(!transferTarget?.activeCustody || transferMode === 'project') && (
+            <>
+              <SelectField
+                id="tr-proj"
+                label={isAr ? 'المشروع الوجهة' : 'Project'}
+                value={trProjectId}
+                onChange={(e) => {
+                  setTrProjectId(e.target.value);
+                  setTrLocationId('');
+                }}
+                required
+              >
+                {workSites.map((ws) => (
+                  <option key={ws.id} value={ws.id}>
+                    {ws.name}
+                  </option>
+                ))}
+              </SelectField>
+              <SelectField
+                id="tr-loc"
+                label={isAr ? 'الموقع / المخيم' : 'Location / Camp'}
+                value={trLocationId}
+                onChange={(e) => setTrLocationId(e.target.value)}
+              >
+                <option value="">—</option>
+                {filteredLocationsForTransfer.map((l) => (
+                  <option key={l.id} value={l.id}>
+                    {l.name} ({l.type})
+                  </option>
+                ))}
+              </SelectField>
+            </>
+          )}
+          <SelectField
+            id="tr-emp"
+            label={
+              transferTarget?.activeCustody && transferMode === 'project'
+                ? isAr ? 'المستلم الجديد (اختياري)' : 'New Custodian (leave unchanged if same)'
+                : isAr ? 'الموظف المستلم (TDC)' : 'Primary Custodian (TDC Employee)'
+            }
+            value={trEmployeeId}
+            onChange={(e) => setTrEmployeeId(e.target.value)}
+            required={!transferTarget?.activeCustody || transferMode === 'person'}
+          >
+            {transferTarget?.activeCustody && transferMode === 'project' && (
+              <option value="">Keep current custodian ({transferTarget.activeCustody.primaryEmployeeName})</option>
+            )}
+            {tdcEmployees.map((emp) => (
+              <option key={emp.id} value={emp.id}>
+                {emp.fullName} ({emp.employeeCode || emp.department})
+              </option>
+            ))}
+          </SelectField>
+          <TextAreaField
+            id="tr-reason"
+            label={isAr ? 'السبب / الملاحظة' : 'Reason / Note'}
+            value={trReason}
+            onChange={(e) => setTrReason(e.target.value)}
+          />
+          <div className={styles.formActions}>
+            <Button type="button" variant="secondary" onClick={() => setTransferTarget(null)}>
+              {isAr ? 'إلغاء' : 'Cancel'}
+            </Button>
+            <Button type="submit" disabled={busy}>
+              {busy ? (isAr ? 'جارٍ التنفيذ...' : 'Processing...') : isAr ? 'تأكيد النقل' : 'Confirm Transfer'}
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Bulk Status / Dispose / Delete Modal */}
       <Modal
         open={Boolean(bulkModalOpen)}
         onClose={() => setBulkModalOpen(null)}
-        title={bulkModalOpen === 'status' ? 'Bulk Change Status' : 'Bulk Dispose Assets'}
+        title={
+          bulkModalOpen === 'status'
+            ? 'Bulk Change Status'
+            : bulkModalOpen === 'delete'
+              ? 'Confirm Bulk Delete Assets'
+              : 'Bulk Dispose Assets'
+        }
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}>
-          {bulkModalOpen === 'status' && (
-            <SelectField
-              id="bulk-status-sel"
-              label="Target Status"
-              value={bulkStatusTarget}
-              onChange={(e) => setBulkStatusTarget(e.target.value)}
-            >
-              {(config?.customStatuses || ['In store', 'Deployed', 'Under repair', 'Damaged', 'Lost']).map((st) => (
-                <option key={st} value={st}>
-                  {st}
-                </option>
-              ))}
-            </SelectField>
+          {bulkModalOpen === 'delete' ? (
+            <p style={{ margin: 0, fontSize: 13 }}>
+              {isAr
+                ? `هل أنت متأكد من حذف ${selectedIds.length} أصل محدد؟ لا يمكن التراجع عن هذا الإجراء.`
+                : `Are you sure you want to permanently delete ${selectedIds.length} selected asset(s)? Assets with custody history will be blocked.`}
+            </p>
+          ) : (
+            <>
+              {bulkModalOpen === 'status' && (
+                <SelectField
+                  id="bulk-status-sel"
+                  label="Target Status"
+                  value={bulkStatusTarget}
+                  onChange={(e) => setBulkStatusTarget(e.target.value)}
+                >
+                  {(config?.customStatuses || ['In store', 'Deployed', 'Under repair', 'Damaged', 'Lost']).map((st) => (
+                    <option key={st} value={st}>
+                      {st}
+                    </option>
+                  ))}
+                </SelectField>
+              )}
+              <TextAreaField
+                id="bulk-reason"
+                label={bulkModalOpen === 'dispose' ? 'Disposal Reason (required)' : 'Reason / Note'}
+                value={bulkReason}
+                onChange={(e) => setBulkReason(e.target.value)}
+              />
+            </>
           )}
-          <TextAreaField
-            id="bulk-reason"
-            label={bulkModalOpen === 'dispose' ? 'Disposal Reason (required)' : 'Reason / Note'}
-            value={bulkReason}
-            onChange={(e) => setBulkReason(e.target.value)}
-          />
           <div className={styles.formActions}>
             <Button variant="secondary" onClick={() => setBulkModalOpen(null)}>
               Cancel
             </Button>
             <Button
-              variant={bulkModalOpen === 'dispose' ? 'danger' : 'primary'}
+              variant={bulkModalOpen === 'dispose' || bulkModalOpen === 'delete' ? 'danger' : 'primary'}
               disabled={busy}
-              onClick={() => void handleBulkExecute(bulkModalOpen === 'dispose' ? 'dispose' : 'status')}
+              onClick={() => void handleBulkExecute(bulkModalOpen || 'status')}
             >
-              Apply to {selectedIds.length} Asset(s)
+              {bulkModalOpen === 'delete'
+                ? `Delete ${selectedIds.length} Asset(s)`
+                : `Apply to ${selectedIds.length} Asset(s)`}
             </Button>
           </div>
         </div>

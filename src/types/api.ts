@@ -568,6 +568,7 @@ export interface PublicServerConfigStatus extends ServerDatabaseStatus {
 }
 
 export interface MobilePackageInfoDTO {
+  releaseId?: string;
   version: string;
   buildNumber: number;
   zipFileName: string;
@@ -579,6 +580,11 @@ export interface MobilePackageInfoDTO {
   minimumAndroidVersion: string;
   minimumAppVersion: string;
   builtAtUtc: string;
+  releaseDateUtc?: string;
+  downloadCount?: number;
+  storageProvider?: VaultProvider;
+  storageKey?: string;
+  source?: 'vault' | 'public_downloads';
 }
 
 export interface MobileAppInfoDTO {
@@ -589,8 +595,58 @@ export interface MobileAppInfoDTO {
   minimumAndroidVersion: string;
   publicAppUrl: string;
   downloadUrl: string;
+  publicPageUrl?: string;
   packageReady: boolean;
+  downloadCount?: number;
+  source?: 'vault' | 'public_downloads' | 'none';
   packageInfo: MobilePackageInfoDTO | null;
+}
+
+export interface MobileReleaseRecordDTO {
+  id: string;
+  version: string;
+  buildNumber: number;
+  apkFileName: string;
+  zipFileName: string;
+  sizeBytes: number;
+  sha256: string;
+  releasedAtUtc: string;
+  isCurrent: boolean;
+  downloadCount: number;
+  storageProvider: VaultProvider;
+  storageKey: string;
+  providerRef: string;
+  vaultCompanyId: string;
+  uploadedBy?: string;
+  uploadedByName?: string;
+}
+
+export interface MobileReleasesResponseDTO {
+  publicAppUrl: string;
+  defaultPublicAppUrl: string;
+  publicPageUrl: string;
+  downloadUrl: string;
+  maxUploadBytes: number;
+  maxRetained: number;
+  currentRelease: MobileReleaseRecordDTO | null;
+  packageInfo: MobilePackageInfoDTO | null;
+  releases: MobileReleaseRecordDTO[];
+  fallbackRelease: {
+    version: string;
+    apkFileName: string;
+    zipFileName: string;
+    sizeBytes: number;
+    sha256: string;
+    releasedAtUtc: string;
+    downloadCount: number;
+  } | null;
+  storage: {
+    activeProvider: VaultProvider;
+    providerLabel: string;
+    externalProviderConfigured: boolean;
+    fallbackFolder: string;
+    fallbackDetected: boolean;
+  };
 }
 
 export interface CacheStatsDTO {
@@ -960,6 +1016,10 @@ export interface PageResult<T> {
   items: T[];
   nextCursor?: string;
   hasMore: boolean;
+  total?: number;
+  page?: number;
+  pageSize?: number;
+  selectOptions?: Record<string, string[]>;
 }
 
 // --- Task 5 & 6: Invitations & Onboarding ---
@@ -1742,9 +1802,65 @@ export interface BulkAttendanceSaveBatchResult {
   savedAtUtc: string;
 }
 
-// --- Task R10: Per-company Document Vault ---
+// --- Task R10 & E6b: Per-company Document Vault ---
 export type VaultProvider = 'builtin' | 'r2' | 'google_drive' | 'onedrive';
 export type VaultConnectionHealth = 'connected' | 'not_configured' | 'error';
+export type GoogleDriveAuthMode = 'oauth_personal' | 'service_account';
+export type GoogleDriveAccessMode = 'app_files_only' | 'full_folder_access';
+
+export interface DriveFolderCollaboratorDTO {
+  id: string;
+  type: string;
+  role: string;
+  emailAddress?: string;
+  displayName?: string;
+}
+
+export interface GoogleDriveSharingInfoDTO {
+  authMode: GoogleDriveAuthMode;
+  accessMode: GoogleDriveAccessMode;
+  connectedEmail: string | null;
+  rootFolderId: string;
+  rootFolderName: string | null;
+  folderUrl: string | null;
+  requiresReconnect: boolean;
+  collaborators: DriveFolderCollaboratorDTO[];
+  permissionsReadable: boolean;
+  permissionsNote: string;
+}
+
+export interface UnassignedDriveFileRecord {
+  id: string;
+  companyId: string;
+  driveFileId: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  webViewLink?: string;
+  folderPath?: string;
+  rootFolderId: string;
+  modifiedAtUtc?: string;
+  discoveredAtUtc: string;
+}
+
+export interface UnassignedDriveSyncStateDTO {
+  configured: boolean;
+  authMode: GoogleDriveAuthMode | null;
+  accessMode: GoogleDriveAccessMode | null;
+  rootFolderId: string | null;
+  rootFolderName: string | null;
+  folderUrl: string | null;
+  connectedEmail: string | null;
+  requiresReconnect: boolean;
+  lastSyncedAtUtc: string | null;
+  syncIntervalMinutes: number;
+  autoSyncEnabled: boolean;
+}
+
+export interface UnassignedDriveFilesResponseDTO {
+  items: UnassignedDriveFileRecord[];
+  syncState: UnassignedDriveSyncStateDTO;
+}
 
 export interface VaultProviderSummaryDTO {
   provider: VaultProvider;
@@ -1752,7 +1868,7 @@ export interface VaultProviderSummaryDTO {
   isActive: boolean;
   isConfigured: boolean;
   canActivate: boolean;
-  config: Record<string, string | undefined>;
+  config: Record<string, string | number | boolean | undefined>;
   secretStatus: {
     hasAccessKeyId?: boolean;
     accessKeyIdMasked?: string;
@@ -1763,6 +1879,10 @@ export interface VaultProviderSummaryDTO {
     serviceAccountEmail?: string;
     hasClientSecret?: boolean;
     clientSecretMasked?: string;
+    hasOauthToken?: boolean;
+    oauthEmail?: string;
+    grantedScope?: string;
+    requiresReconnect?: boolean;
   };
   lastTestAtUtc: string | null;
   lastTestStatus: 'ok' | 'error' | null;

@@ -265,7 +265,6 @@ export function WorkSitesPage({ lang, user, company, workSites, employees, loadi
   const t = translations[lang];
   const canWrite = user.permissions.includes('*') || user.permissions.includes('worksites:write');
 
-  const [searchText, setSearchText] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
   const [deptFilter, setDeptFilter] = useState<string>('all');
 
@@ -323,7 +322,6 @@ export function WorkSitesPage({ lang, user, company, workSites, employees, loadi
   }, [company?.departments, workSites, employees]);
 
   const filteredSites = useMemo(() => {
-    const q = searchText.trim().toLowerCase();
     return workSites.filter((s) => {
       if (statusFilter === 'active' && !s.active) return false;
       if (statusFilter === 'inactive' && s.active) return false;
@@ -334,17 +332,9 @@ export function WorkSitesPage({ lang, user, company, workSites, employees, loadi
         ]);
         if (!siteDepts.has(deptFilter)) return false;
       }
-      if (!q) return true;
-      return (
-        s.name.toLowerCase().includes(q) ||
-        (s.nameAr || '').toLowerCase().includes(q) ||
-        (s.code || '').toLowerCase().includes(q) ||
-        (s.address || '').toLowerCase().includes(q) ||
-        (s.department || '').toLowerCase().includes(q) ||
-        (s.zoneSummary || '').toLowerCase().includes(q)
-      );
+      return true;
     });
-  }, [workSites, searchText, statusFilter, deptFilter]);
+  }, [workSites, statusFilter, deptFilter]);
 
   const openAddDrawer = useCallback(() => {
     const next = defaultFormFromCompany(company);
@@ -765,6 +755,10 @@ export function WorkSitesPage({ lang, user, company, workSites, employees, loadi
     {
       key: 'name',
       header: 'Site name',
+      sortValue: (w) => w.name,
+      filterType: 'text',
+      filterValue: (w) => `${w.name} ${w.nameAr || ''} ${w.department || ''}`,
+      searchValue: (w) => `${w.name} ${w.nameAr || ''} ${w.department || ''}`,
       render: (w) => (
         <div>
           <div className={styles.siteNameMain}>{w.name}</div>
@@ -776,11 +770,17 @@ export function WorkSitesPage({ lang, user, company, workSites, employees, loadi
     {
       key: 'code',
       header: 'Code',
+      filterType: 'text',
+      filterValue: (w) => w.code || `SITE-${w.id.slice(0, 6).toUpperCase()}`,
       render: (w) => <span className={pagesStyles.monoCell}>{w.code || `SITE-${w.id.slice(0, 6).toUpperCase()}`}</span>,
     },
     {
       key: 'address',
       header: 'Address',
+      sortValue: (w) => w.address || '',
+      filterType: 'text',
+      filterValue: (w) => `${w.address || ''} ${w.timezone}`,
+      searchValue: (w) => `${w.address || ''} ${w.timezone}`,
       render: (w) => (
         <div>
           <div>{w.address || '—'}</div>
@@ -791,6 +791,8 @@ export function WorkSitesPage({ lang, user, company, workSites, employees, loadi
     {
       key: 'zones',
       header: 'Zone summary',
+      filterType: 'text',
+      filterValue: (w) => `${w.zoneSummary || `Circle ${w.radiusMeters} m`} ${w.shiftStartLocal}–${w.shiftEndLocal}`,
       render: (w) => (
         <div>
           <div>{w.zoneSummary || `Circle ${w.radiusMeters} m`}</div>
@@ -804,11 +806,16 @@ export function WorkSitesPage({ lang, user, company, workSites, employees, loadi
       key: 'assigned',
       header: 'Employees assigned',
       numeric: true,
+      sortType: 'number',
+      sortValue: (w) => w.assignedEmployeeCount ?? 0,
+      filterType: 'text',
       render: (w) => <span className={pagesStyles.monoCell}>{w.assignedEmployeeCount ?? 0}</span>,
     },
     {
       key: 'status',
       header: 'Status',
+      filterType: 'select',
+      filterValue: (w) => (w.active ? 'Active' : 'Inactive'),
       render: (w) => (
         <StatusText tone={w.active ? 'success' : 'neutral'} label={w.active ? 'Active' : 'Inactive'} />
       ),
@@ -816,6 +823,8 @@ export function WorkSitesPage({ lang, user, company, workSites, employees, loadi
     {
       key: 'actions',
       header: t.actions,
+      sortable: false,
+      filterType: 'none',
       render: (w) =>
         canWrite ? (
           <div className={pagesStyles.actionRow}>
@@ -922,16 +931,6 @@ export function WorkSitesPage({ lang, user, company, workSites, employees, loadi
         )}
 
         <div className={styles.filterRow}>
-          <div className={styles.searchFieldWrap}>
-            <input
-              type="search"
-              className={styles.searchControl}
-              value={searchText}
-              onChange={(e) => setSearchText(e.target.value)}
-              placeholder="Search site name, code, address, or zone..."
-              aria-label="Search work sites"
-            />
-          </div>
           <select
             className={styles.filterSelect}
             aria-label="Filter by status"
@@ -958,6 +957,8 @@ export function WorkSitesPage({ lang, user, company, workSites, employees, loadi
         </div>
 
         <Table
+          tableId="work-sites"
+          userId={user.userId}
           columns={columns}
           rows={filteredSites}
           rowKey={(w) => w.id}

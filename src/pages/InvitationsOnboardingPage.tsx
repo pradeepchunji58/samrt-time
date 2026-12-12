@@ -349,6 +349,10 @@ export function InvitationsOnboardingPage({
     {
       key: 'person',
       header: isAr ? 'المرشح' : 'Candidate',
+      sortValue: (r) => r.fullName || r.email,
+      filterType: 'text',
+      filterValue: (r) => `${r.fullName || ''} ${r.email} ${r.department || ''}`,
+      searchValue: (r) => `${r.fullName || ''} ${r.email} ${r.department || ''}`,
       render: (r) => (
         <div>
           <div style={{ fontWeight: 600 }}>{r.fullName || r.email}</div>
@@ -362,6 +366,7 @@ export function InvitationsOnboardingPage({
     {
       key: 'nid',
       header: isAr ? 'الهوية / الإقامة' : 'National ID / Iqama',
+      filterType: 'text',
       render: (r) => (
         <span className={pagesStyles.monoCell}>
           {r.nationalIdType} · {r.nationalIdMasked}
@@ -371,6 +376,11 @@ export function InvitationsOnboardingPage({
     {
       key: 'completeness',
       header: isAr ? 'الاكتمال' : 'Completeness',
+      numeric: true,
+      sortType: 'number',
+      sortValue: (r) => r.completenessPercent ?? 0,
+      filterType: 'text',
+      filterValue: (r) => `${r.completenessPercent ?? 0}%`,
       render: (r) => {
         const pct = r.completenessPercent ?? 0;
         return (
@@ -397,6 +407,8 @@ export function InvitationsOnboardingPage({
     {
       key: 'status',
       header: t.status,
+      filterType: 'select',
+      filterValue: (r) => r.status,
       render: (r) => (
         <StatusText
           tone={
@@ -416,11 +428,17 @@ export function InvitationsOnboardingPage({
       key: 'exp',
       header: isAr ? 'تنتهي' : 'Expires',
       numeric: true,
+      sortType: 'date',
+      sortValue: (r) => r.expiresAtUtc,
+      filterType: 'date',
+      filterValue: (r) => r.expiresAtUtc,
       render: (r) => <span className={pagesStyles.monoCell}>{r.expiresAtUtc.slice(0, 10)}</span>,
     },
     {
       key: 'actions',
       header: t.actions,
+      sortable: false,
+      filterType: 'none',
       render: (r) =>
         canWrite && r.status !== 'Approved' && r.status !== 'Revoked' ? (
           <div className={pagesStyles.actionRow}>
@@ -736,14 +754,16 @@ export function InvitationsOnboardingPage({
                 {isAr ? 'حالة التهيئة حسب المشروع' : 'Onboarding Funnel by Project / Site'}
               </div>
               <Table
+                tableId="onboarding-funnel"
+                userId={user.userId}
                 columns={[
-                  { key: 'site', header: isAr ? 'المشروع / الموقع' : 'Project / Site', render: (r) => r.workSiteName },
-                  { key: 'inv', header: isAr ? 'مدعو' : 'Invited', numeric: true, render: (r) => r.invited },
-                  { key: 'prog', header: isAr ? 'قيد الإكمال' : 'In Progress', numeric: true, render: (r) => r.inProgress },
-                  { key: 'rev', header: isAr ? 'للمراجعة' : 'Ready for Review', numeric: true, render: (r) => r.readyForReview },
-                  { key: 'app', header: isAr ? 'معتمد' : 'Approved', numeric: true, render: (r) => r.approved },
-                  { key: 'rej', header: isAr ? 'مرفوض/منتهي' : 'Rejected/Expired', numeric: true, render: (r) => r.rejectedOrExpired },
-                  { key: 'tot', header: isAr ? 'الإجمالي' : 'Total', numeric: true, render: (r) => <strong>{r.total}</strong> },
+                  { key: 'site', header: isAr ? 'المشروع / الموقع' : 'Project / Site', filterType: 'select', render: (r) => r.workSiteName },
+                  { key: 'inv', header: isAr ? 'مدعو' : 'Invited', numeric: true, sortType: 'number', sortValue: (r) => r.invited, render: (r) => r.invited },
+                  { key: 'prog', header: isAr ? 'قيد الإكمال' : 'In Progress', numeric: true, sortType: 'number', sortValue: (r) => r.inProgress, render: (r) => r.inProgress },
+                  { key: 'rev', header: isAr ? 'للمراجعة' : 'Ready for Review', numeric: true, sortType: 'number', sortValue: (r) => r.readyForReview, render: (r) => r.readyForReview },
+                  { key: 'app', header: isAr ? 'معتمد' : 'Approved', numeric: true, sortType: 'number', sortValue: (r) => r.approved, render: (r) => r.approved },
+                  { key: 'rej', header: isAr ? 'مرفوض/منتهي' : 'Rejected/Expired', numeric: true, sortType: 'number', sortValue: (r) => r.rejectedOrExpired, render: (r) => r.rejectedOrExpired },
+                  { key: 'tot', header: isAr ? 'الإجمالي' : 'Total', numeric: true, sortType: 'number', sortValue: (r) => r.total, render: (r) => <strong>{r.total}</strong> },
                 ]}
                 rows={dashboard?.byProject ?? []}
                 rowKey={(r) => r.workSiteId}
@@ -756,6 +776,8 @@ export function InvitationsOnboardingPage({
 
         {tab === 'allowlist' && (
           <Table
+            tableId="onboarding-allowlist"
+            userId={user.userId}
             columns={invColumns}
             rows={invitations}
             rowKey={(r) => r.id}
@@ -803,12 +825,16 @@ export function InvitationsOnboardingPage({
                   Import Result: {importReport.importedCount} imported · {importReport.errorCount} errors
                 </div>
                 <Table
+                  tableId="onboarding-import"
+                  userId={user.userId}
                   columns={[
-                    { key: 'row', header: 'Row #', numeric: true, render: (r) => r.rowNumber },
+                    { key: 'row', header: 'Row #', numeric: true, sortType: 'number', sortValue: (r) => r.rowNumber, render: (r) => r.rowNumber },
                     { key: 'email', header: 'Email', render: (r) => r.email || '—' },
                     {
                       key: 'st',
                       header: 'Result',
+                      filterType: 'select',
+                      filterValue: (r) => r.status,
                       render: (r) => (
                         <StatusText tone={r.status === 'imported' ? 'success' : 'danger'} label={r.status} />
                       ),
@@ -839,10 +865,16 @@ export function InvitationsOnboardingPage({
             </div>
 
             <Table
+              tableId="onboarding-candidates"
+              userId={user.userId}
               columns={[
                 {
                   key: 'cand',
                   header: isAr ? 'المرشح' : 'Candidate',
+                  sortValue: (r) => r.submission?.fullNameEn || r.invitation.fullName || r.invitation.email,
+                  filterType: 'text',
+                  filterValue: (r) => `${r.submission?.fullNameEn || r.invitation.fullName || ''} ${r.invitation.email} ${r.siteName}`,
+                  searchValue: (r) => `${r.submission?.fullNameEn || r.invitation.fullName || ''} ${r.invitation.email} ${r.siteName}`,
                   render: (r) => (
                     <div>
                       <div style={{ fontWeight: 600 }}>
@@ -857,6 +889,11 @@ export function InvitationsOnboardingPage({
                 {
                   key: 'progress',
                   header: isAr ? 'الاكتمال والنواقص' : 'Completeness & Missing Items',
+                  numeric: true,
+                  sortType: 'number',
+                  sortValue: (r) => r.completenessPercent,
+                  filterType: 'text',
+                  filterValue: (r) => `${r.completenessPercent}%`,
                   render: (r) => (
                     <div style={{ minWidth: 180 }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 4 }}>
@@ -883,6 +920,9 @@ export function InvitationsOnboardingPage({
                 {
                   key: 'st',
                   header: t.status,
+                  sortValue: (r) => r.submission?.status || r.invitation.status,
+                  filterType: 'select',
+                  filterValue: (r) => r.submission?.status || r.invitation.status,
                   render: (r) => {
                     const st = r.submission?.status || r.invitation.status;
                     return (
@@ -904,6 +944,8 @@ export function InvitationsOnboardingPage({
                 {
                   key: 'act',
                   header: t.actions,
+                  sortable: false,
+                  filterType: 'none',
                   render: (r) =>
                     r.submission ? (
                       <Button

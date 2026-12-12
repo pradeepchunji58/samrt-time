@@ -6,6 +6,7 @@ import styles from '../../components/assets/assets.module.css';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { SelectField } from '../../components/ui/Input';
+import { Table } from '../../components/ui/Table';
 import type { Lang } from '../../i18n/translations';
 import type { AssetsDashboardDTO, Company, Principal, WorkSite } from '../../types/api';
 
@@ -17,7 +18,7 @@ interface Props {
   onNavigate: (path: string) => void;
 }
 
-export function AssetsDashboardPage({ lang, company, workSites, onNavigate }: Props) {
+export function AssetsDashboardPage({ lang, user, company, workSites, onNavigate }: Props) {
   const isAr = lang === 'ar';
   const [projectId, setProjectId] = useState('');
   const [locationId, setLocationId] = useState('');
@@ -245,48 +246,57 @@ export function AssetsDashboardPage({ lang, company, workSites, onNavigate }: Pr
                   </Button>
                 }
               >
-                <div className={styles.tableWrap}>
-                  <table className={styles.table}>
-                    <thead>
-                      <tr>
-                        <th>{isAr ? 'الرمز' : 'Tag'}</th>
-                        <th>{isAr ? 'الوصف' : 'Description'}</th>
-                        <th>{isAr ? 'المشروع' : 'Project'}</th>
-                        <th>{isAr ? 'الانتهاء' : 'Expiry'}</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {data.expiringSoon.length === 0 ? (
-                        <tr>
-                          <td colSpan={4} style={{ textAlign: 'center', color: 'var(--color-text-muted)' }}>
-                            {isAr ? 'لا توجد ضمانات تنتهي قريباً.' : 'No warranties expiring in the next 30 days.'}
-                          </td>
-                        </tr>
-                      ) : (
-                        data.expiringSoon.map((item) => (
-                          <tr key={item.id}>
-                            <td>
-                              <button
-                                type="button"
-                                className={styles.linkBtn}
-                                onClick={() => onNavigate(`/assets/detail/${item.id}`)}
-                              >
-                                {item.tag}
-                              </button>
-                            </td>
-                            <td>{item.description}</td>
-                            <td>{item.projectName}</td>
-                            <td>
-                              <span className={styles.statusBadge} style={assetBadgeStyle(item.warrantyColorToken)}>
-                                {formatDateShort(item.warrantyExpiry)} · {warrantyLabel(item.warrantyStatus, item.daysRemaining, lang)}
-                              </span>
-                            </td>
-                          </tr>
-                        ))
-                      )}
-                    </tbody>
-                  </table>
-                </div>
+                <Table
+                  tableId="assets-dashboard-expiring"
+                  userId={user.userId}
+                  columns={[
+                    {
+                      key: 'tag',
+                      header: isAr ? 'الرمز' : 'Tag',
+                      filterType: 'text',
+                      sortValue: (item) => item.tag,
+                      render: (item) => (
+                        <button
+                          type="button"
+                          className={styles.linkBtn}
+                          onClick={() => onNavigate(`/assets/detail/${item.id}`)}
+                        >
+                          {item.tag}
+                        </button>
+                      ),
+                    },
+                    {
+                      key: 'description',
+                      header: isAr ? 'الوصف' : 'Description',
+                      filterType: 'text',
+                      sortValue: (item) => item.description,
+                      render: (item) => item.description,
+                    },
+                    {
+                      key: 'projectName',
+                      header: isAr ? 'المشروع' : 'Project',
+                      filterType: 'select',
+                      filterValue: (item) => item.projectName,
+                      sortValue: (item) => item.projectName,
+                      render: (item) => item.projectName,
+                    },
+                    {
+                      key: 'warrantyExpiry',
+                      header: isAr ? 'الانتهاء' : 'Expiry',
+                      filterType: 'date',
+                      sortType: 'date',
+                      sortValue: (item) => item.warrantyExpiry,
+                      render: (item) => (
+                        <span className={styles.statusBadge} style={assetBadgeStyle(item.warrantyColorToken)}>
+                          {formatDateShort(item.warrantyExpiry)} · {warrantyLabel(item.warrantyStatus, item.daysRemaining, lang)}
+                        </span>
+                      ),
+                    },
+                  ]}
+                  rows={data.expiringSoon}
+                  rowKey={(item) => item.id}
+                  emptyText={isAr ? 'لا توجد ضمانات تنتهي قريباً.' : 'No warranties expiring in the next 30 days.'}
+                />
               </Card>
             </div>
           </>

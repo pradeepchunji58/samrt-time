@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { Pencil, Trash2 } from 'lucide-react';
 import { api } from '../../api/client';
 import { HandoverPrintableDocument } from '../../components/assets/HandoverFormPrintModal';
 import { assetBadgeStyle } from '../../components/assets/assetHelpers';
@@ -7,6 +8,7 @@ import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { SelectField, TextAreaField, TextField } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
+import { Table, type Column } from '../../components/ui/Table';
 import { Tabs } from '../../components/ui/Tabs';
 import type { Lang } from '../../i18n/translations';
 import type {
@@ -244,15 +246,31 @@ export function AssetsConfigurationPage({ lang, user, company, workSites, onRefr
     }
   }
 
-  async function handleDeleteCategory(id: string) {
+  const [deleteConfigTarget, setDeleteConfigTarget] = useState<{
+    kind: 'category' | 'location' | 'contractor';
+    id: string;
+    label: string;
+  } | null>(null);
+
+  async function confirmDeleteConfigTarget() {
+    if (!deleteConfigTarget) return;
     setSaving(true);
     setError(null);
     try {
-      await api.deleteAssetCategory(id);
-      setNotice(isAr ? 'تم حذف الفئة.' : 'Category deleted.');
+      if (deleteConfigTarget.kind === 'category') {
+        await api.deleteAssetCategory(deleteConfigTarget.id);
+        setNotice(isAr ? 'تم حذف الفئة.' : 'Category deleted.');
+      } else if (deleteConfigTarget.kind === 'location') {
+        await api.deleteProjectLocation(deleteConfigTarget.id);
+        setNotice(isAr ? 'تم حذف الموقع.' : 'Location deleted.');
+      } else {
+        await api.deleteContractor(deleteConfigTarget.id);
+        setNotice(isAr ? 'تم حذف المقاول.' : 'Contractor deleted.');
+      }
+      setDeleteConfigTarget(null);
       await loadAll();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Cannot delete category');
+      setError(err instanceof Error ? err.message : 'Cannot delete record');
     } finally {
       setSaving(false);
     }
@@ -593,52 +611,97 @@ export function AssetsConfigurationPage({ lang, user, company, workSites, onRefr
               )
             }
           >
-            <div className={styles.tableWrap}>
-              <table className={styles.table}>
-                <thead>
-                  <tr>
-                    <th>{isAr ? 'المفتاح' : 'Key'}</th>
-                    <th>{isAr ? 'الاسم (EN / AR)' : 'Name (EN / AR)'}</th>
-                    <th>{isAr ? 'التصنيف الافتراضي' : 'Default Class'}</th>
-                    <th>{isAr ? 'العمر الإنتاجي (شهر)' : 'Useful Life (Months)'}</th>
-                    <th>{isAr ? 'حقول المواصفات' : 'Custom Spec Fields'}</th>
-                    {canWriteConfig && <th>{isAr ? 'إجراءات' : 'Actions'}</th>}
-                  </tr>
-                </thead>
-                <tbody>
-                  {categories.map((cat) => (
-                    <tr key={cat.id}>
-                      <td><code>{cat.key}</code></td>
-                      <td>
+            <Table
+              tableId="assets-config-categories"
+              userId={user.userId}
+              columns={(() => {
+                const cols: Column<AssetCategoryDTO>[] = [
+                  {
+                    key: 'key',
+                    header: isAr ? 'المفتاح' : 'Key',
+                    filterType: 'text',
+                    sortValue: (cat) => cat.key,
+                    render: (cat) => <code>{cat.key}</code>,
+                  },
+                  {
+                    key: 'nameEn',
+                    header: isAr ? 'الاسم (EN / AR)' : 'Name (EN / AR)',
+                    filterType: 'text',
+                    sortValue: (cat) => `${cat.nameEn} ${cat.nameAr}`,
+                    render: (cat) => (
+                      <div>
                         <div style={{ fontWeight: 600 }}>{cat.nameEn}</div>
                         <div className={styles.mutedText}>{cat.nameAr}</div>
-                      </td>
-                      <td>{cat.defaultClass}</td>
-                      <td>{cat.usefulLifeMonths} mo</td>
-                      <td>
-                        {cat.specFields.length === 0 ? (
-                          <span className={styles.mutedText}>—</span>
-                        ) : (
-                          cat.specFields.map((sf) => sf.labelEn).join(', ')
-                        )}
-                      </td>
-                      {canWriteConfig && (
-                        <td>
-                          <div className={styles.actionsRow}>
-                            <Button size="sm" variant="secondary" onClick={() => openCategoryModal(cat)}>
-                              {isAr ? 'تعديل' : 'Edit'}
-                            </Button>
-                            <Button size="sm" variant="danger" onClick={() => void handleDeleteCategory(cat.id)}>
-                              {isAr ? 'حذف' : 'Delete'}
-                            </Button>
-                          </div>
-                        </td>
-                      )}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                      </div>
+                    ),
+                  },
+                  {
+                    key: 'defaultClass',
+                    header: isAr ? 'التصنيف الافتراضي' : 'Default Class',
+                    filterType: 'select',
+                    filterValue: (cat) => cat.defaultClass,
+                    sortValue: (cat) => cat.defaultClass,
+                    render: (cat) => cat.defaultClass,
+                  },
+                  {
+                    key: 'usefulLifeMonths',
+                    header: isAr ? 'العمر الإنتاجي (شهر)' : 'Useful Life (Months)',
+                    numeric: true,
+                    sortType: 'number',
+                    sortValue: (cat) => cat.usefulLifeMonths,
+                    render: (cat) => `${cat.usefulLifeMonths} mo`,
+                  },
+                  {
+                    key: 'specFields',
+                    header: isAr ? 'حقول المواصفات' : 'Custom Spec Fields',
+                    filterType: 'text',
+                    sortValue: (cat) => cat.specFields.map((sf) => sf.labelEn).join(', '),
+                    render: (cat) =>
+                      cat.specFields.length === 0 ? (
+                        <span className={styles.mutedText}>—</span>
+                      ) : (
+                        cat.specFields.map((sf) => sf.labelEn).join(', ')
+                      ),
+                  },
+                ];
+                if (canWriteConfig) {
+                  cols.push({
+                    key: 'actions',
+                    header: isAr ? 'إجراءات' : 'Actions',
+                    sortable: false,
+                    filterType: 'none',
+                    render: (cat) => (
+                      <div className={styles.iconActionGroup}>
+                        <button
+                          type="button"
+                          className={styles.iconActionBtn}
+                          title={isAr ? 'تعديل' : 'Edit'}
+                          aria-label={isAr ? `تعديل ${cat.nameEn}` : `Edit ${cat.nameEn}`}
+                          onClick={() => openCategoryModal(cat)}
+                        >
+                          <Pencil size={15} aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          className={`${styles.iconActionBtn} ${styles.iconActionBtnDanger}`}
+                          title={isAr ? 'حذف' : 'Delete'}
+                          aria-label={isAr ? `حذف ${cat.nameEn}` : `Delete ${cat.nameEn}`}
+                          onClick={() =>
+                            setDeleteConfigTarget({ kind: 'category', id: cat.id, label: cat.nameEn })
+                          }
+                        >
+                          <Trash2 size={15} aria-hidden="true" />
+                        </button>
+                      </div>
+                    ),
+                  });
+                }
+                return cols;
+              })()}
+              rows={categories}
+              rowKey={(cat) => cat.id}
+              emptyText={isAr ? 'لا توجد فئات.' : 'No asset categories configured.'}
+            />
           </Card>
         </>
       )}
@@ -670,65 +733,96 @@ export function AssetsConfigurationPage({ lang, user, company, workSites, onRefr
               </div>
             }
           >
-            <div className={styles.tableWrap}>
-              <table className={styles.table}>
-                <thead>
-                  <tr>
-                    <th>{isAr ? 'المشروع' : 'Project'}</th>
-                    <th>{isAr ? 'النوع' : 'Type'}</th>
-                    <th>{isAr ? 'اسم الموقع' : 'Location Name'}</th>
-                    <th>{isAr ? 'الرمز' : 'Code'}</th>
-                    <th>{isAr ? 'العنوان' : 'Address'}</th>
-                    {canWriteConfig && <th>{isAr ? 'إجراءات' : 'Actions'}</th>}
-                  </tr>
-                </thead>
-                <tbody>
-                  {visibleLocations.length === 0 ? (
-                    <tr>
-                      <td colSpan={6} style={{ textAlign: 'center', color: 'var(--color-text-muted)' }}>
-                        {isAr ? 'لا توجد مواقع مسجلة.' : 'No project locations found.'}
-                      </td>
-                    </tr>
-                  ) : (
-                    visibleLocations.map((loc) => {
-                      const projName = workSites.find((w) => w.id === loc.projectId)?.name || loc.projectId;
-                      return (
-                        <tr key={loc.id}>
-                          <td>{projName}</td>
-                          <td>
-                            <span className={styles.statusBadge} style={assetBadgeStyle(loc.type === 'camp' ? 'indigo' : 'blue')}>
-                              {loc.type === 'camp' ? (isAr ? 'مخيم' : 'Camp') : isAr ? 'موقع' : 'Site'}
-                            </span>
-                          </td>
-                          <td>
-                            <div style={{ fontWeight: 600 }}>{loc.name}</div>
-                            {loc.nameAr && <div className={styles.mutedText}>{loc.nameAr}</div>}
-                          </td>
-                          <td>{loc.code || '—'}</td>
-                          <td>{loc.address || '—'}</td>
-                          {canWriteConfig && (
-                            <td>
-                              <div className={styles.actionsRow}>
-                                <Button size="sm" variant="secondary" onClick={() => openLocationModal(loc)}>
-                                  {isAr ? 'تعديل' : 'Edit'}
-                                </Button>
-                                <Button
-                                  size="sm"
-                                  variant="danger"
-                                  onClick={() => void api.deleteProjectLocation(loc.id).then(loadAll)}
-                                >
-                                  {isAr ? 'حذف' : 'Delete'}
-                                </Button>
-                              </div>
-                            </td>
-                          )}
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
+            <Table
+              tableId="assets-config-locations"
+              userId={user.userId}
+              columns={(() => {
+                const cols: Column<ProjectLocationDTO>[] = [
+                  {
+                    key: 'projectId',
+                    header: isAr ? 'المشروع' : 'Project',
+                    filterType: 'select',
+                    filterValue: (loc) => workSites.find((w) => w.id === loc.projectId)?.name || loc.projectId,
+                    sortValue: (loc) => workSites.find((w) => w.id === loc.projectId)?.name || loc.projectId,
+                    render: (loc) => workSites.find((w) => w.id === loc.projectId)?.name || loc.projectId,
+                  },
+                  {
+                    key: 'type',
+                    header: isAr ? 'النوع' : 'Type',
+                    filterType: 'select',
+                    filterValue: (loc) => loc.type,
+                    sortValue: (loc) => loc.type,
+                    render: (loc) => (
+                      <span className={styles.statusBadge} style={assetBadgeStyle(loc.type === 'camp' ? 'indigo' : 'blue')}>
+                        {loc.type === 'camp' ? (isAr ? 'مخيم' : 'Camp') : isAr ? 'موقع' : 'Site'}
+                      </span>
+                    ),
+                  },
+                  {
+                    key: 'name',
+                    header: isAr ? 'اسم الموقع' : 'Location Name',
+                    filterType: 'text',
+                    sortValue: (loc) => `${loc.name} ${loc.nameAr || ''}`,
+                    render: (loc) => (
+                      <div>
+                        <div style={{ fontWeight: 600 }}>{loc.name}</div>
+                        {loc.nameAr && <div className={styles.mutedText}>{loc.nameAr}</div>}
+                      </div>
+                    ),
+                  },
+                  {
+                    key: 'code',
+                    header: isAr ? 'الرمز' : 'Code',
+                    filterType: 'text',
+                    sortValue: (loc) => loc.code || '',
+                    render: (loc) => loc.code || '—',
+                  },
+                  {
+                    key: 'address',
+                    header: isAr ? 'العنوان' : 'Address',
+                    filterType: 'text',
+                    sortValue: (loc) => loc.address || '',
+                    render: (loc) => loc.address || '—',
+                  },
+                ];
+                if (canWriteConfig) {
+                  cols.push({
+                    key: 'actions',
+                    header: isAr ? 'إجراءات' : 'Actions',
+                    sortable: false,
+                    filterType: 'none',
+                    render: (loc) => (
+                      <div className={styles.iconActionGroup}>
+                        <button
+                          type="button"
+                          className={styles.iconActionBtn}
+                          title={isAr ? 'تعديل' : 'Edit'}
+                          aria-label={isAr ? `تعديل ${loc.name}` : `Edit ${loc.name}`}
+                          onClick={() => openLocationModal(loc)}
+                        >
+                          <Pencil size={15} aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          className={`${styles.iconActionBtn} ${styles.iconActionBtnDanger}`}
+                          title={isAr ? 'حذف' : 'Delete'}
+                          aria-label={isAr ? `حذف ${loc.name}` : `Delete ${loc.name}`}
+                          onClick={() =>
+                            setDeleteConfigTarget({ kind: 'location', id: loc.id, label: loc.name })
+                          }
+                        >
+                          <Trash2 size={15} aria-hidden="true" />
+                        </button>
+                      </div>
+                    ),
+                  });
+                }
+                return cols;
+              })()}
+              rows={visibleLocations}
+              rowKey={(loc) => loc.id}
+              emptyText={isAr ? 'لا توجد مواقع مسجلة.' : 'No project locations found.'}
+            />
           </Card>
 
           <Card
@@ -741,59 +835,89 @@ export function AssetsConfigurationPage({ lang, user, company, workSites, onRefr
               )
             }
           >
-            <div className={styles.tableWrap}>
-              <table className={styles.table}>
-                <thead>
-                  <tr>
-                    <th>{isAr ? 'اسم شركة المقاول' : 'Company Name'}</th>
-                    <th>{isAr ? 'مسؤول التواصل' : 'Contact Person'}</th>
-                    <th>{isAr ? 'رقم العقد' : 'Contract #'}</th>
-                    <th>{isAr ? 'فترة العقد' : 'Contract Term'}</th>
-                    {canWriteConfig && <th>{isAr ? 'إجراءات' : 'Actions'}</th>}
-                  </tr>
-                </thead>
-                <tbody>
-                  {contractors.length === 0 ? (
-                    <tr>
-                      <td colSpan={5} style={{ textAlign: 'center', color: 'var(--color-text-muted)' }}>
-                        {isAr ? 'لا يوجد مقاولون مسجلون.' : 'No contractors configured.'}
-                      </td>
-                    </tr>
-                  ) : (
-                    contractors.map((c) => (
-                      <tr key={c.id}>
-                        <td>
-                          <div style={{ fontWeight: 600 }}>{c.companyName}</div>
-                          {c.email && <div className={styles.mutedText}>{c.email}</div>}
-                        </td>
-                        <td>
-                          <div>{c.contactPerson || '—'}</div>
-                          {c.phone && <div className={styles.mutedText}>{c.phone}</div>}
-                        </td>
-                        <td>{c.contractNumber || '—'}</td>
-                        <td>{c.contractStart || '—'} → {c.contractExpiry || '—'}</td>
-                        {canWriteConfig && (
-                          <td>
-                            <div className={styles.actionsRow}>
-                              <Button size="sm" variant="secondary" onClick={() => openContractorModal(c)}>
-                                {isAr ? 'تعديل' : 'Edit'}
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="danger"
-                                onClick={() => void api.deleteContractor(c.id).then(loadAll)}
-                              >
-                                {isAr ? 'حذف' : 'Delete'}
-                              </Button>
-                            </div>
-                          </td>
-                        )}
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
+            <Table
+              tableId="assets-config-contractors"
+              userId={user.userId}
+              columns={(() => {
+                const cols: Column<ContractorDTO>[] = [
+                  {
+                    key: 'companyName',
+                    header: isAr ? 'اسم شركة المقاول' : 'Company Name',
+                    filterType: 'text',
+                    sortValue: (c) => c.companyName,
+                    render: (c) => (
+                      <div>
+                        <div style={{ fontWeight: 600 }}>{c.companyName}</div>
+                        {c.email && <div className={styles.mutedText}>{c.email}</div>}
+                      </div>
+                    ),
+                  },
+                  {
+                    key: 'contactPerson',
+                    header: isAr ? 'مسؤول التواصل' : 'Contact Person',
+                    filterType: 'text',
+                    sortValue: (c) => c.contactPerson || '',
+                    render: (c) => (
+                      <div>
+                        <div>{c.contactPerson || '—'}</div>
+                        {c.phone && <div className={styles.mutedText}>{c.phone}</div>}
+                      </div>
+                    ),
+                  },
+                  {
+                    key: 'contractNumber',
+                    header: isAr ? 'رقم العقد' : 'Contract #',
+                    filterType: 'text',
+                    sortValue: (c) => c.contractNumber || '',
+                    render: (c) => c.contractNumber || '—',
+                  },
+                  {
+                    key: 'contractStart',
+                    header: isAr ? 'فترة العقد' : 'Contract Term',
+                    filterType: 'date',
+                    sortType: 'date',
+                    sortValue: (c) => c.contractStart || c.contractExpiry || '',
+                    render: (c) => `${c.contractStart || '—'} → ${c.contractExpiry || '—'}`,
+                  },
+                ];
+                if (canWriteConfig) {
+                  cols.push({
+                    key: 'actions',
+                    header: isAr ? 'إجراءات' : 'Actions',
+                    sortable: false,
+                    filterType: 'none',
+                    render: (c) => (
+                      <div className={styles.iconActionGroup}>
+                        <button
+                          type="button"
+                          className={styles.iconActionBtn}
+                          title={isAr ? 'تعديل' : 'Edit'}
+                          aria-label={isAr ? `تعديل ${c.companyName}` : `Edit ${c.companyName}`}
+                          onClick={() => openContractorModal(c)}
+                        >
+                          <Pencil size={15} aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          className={`${styles.iconActionBtn} ${styles.iconActionBtnDanger}`}
+                          title={isAr ? 'حذف' : 'Delete'}
+                          aria-label={isAr ? `حذف ${c.companyName}` : `Delete ${c.companyName}`}
+                          onClick={() =>
+                            setDeleteConfigTarget({ kind: 'contractor', id: c.id, label: c.companyName })
+                          }
+                        >
+                          <Trash2 size={15} aria-hidden="true" />
+                        </button>
+                      </div>
+                    ),
+                  });
+                }
+                return cols;
+              })()}
+              rows={contractors}
+              rowKey={(c) => c.id}
+              emptyText={isAr ? 'لا يوجد مقاولون مسجلون.' : 'No contractors configured.'}
+            />
           </Card>
         </>
       )}
@@ -1343,6 +1467,31 @@ export function AssetsConfigurationPage({ lang, user, company, workSites, onRefr
             </Button>
           </div>
         </form>
+      </Modal>
+
+      {/* Confirm Delete Configuration Record Modal */}
+      <Modal
+        open={Boolean(deleteConfigTarget)}
+        onClose={() => setDeleteConfigTarget(null)}
+        title={isAr ? 'تأكيد الحذف' : 'Confirm Delete'}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}>
+          <p style={{ margin: 0, fontSize: 13 }}>
+            {deleteConfigTarget
+              ? isAr
+                ? `هل أنت متأكد من حذف "${deleteConfigTarget.label}"؟`
+                : `Are you sure you want to delete "${deleteConfigTarget.label}"?`
+              : ''}
+          </p>
+          <div className={styles.formActions}>
+            <Button variant="secondary" onClick={() => setDeleteConfigTarget(null)}>
+              {isAr ? 'إلغاء' : 'Cancel'}
+            </Button>
+            <Button variant="danger" disabled={saving} onClick={() => void confirmDeleteConfigTarget()}>
+              {saving ? (isAr ? 'جارٍ الحذف...' : 'Deleting...') : isAr ? 'حذف' : 'Delete'}
+            </Button>
+          </div>
+        </div>
       </Modal>
     </div>
   );

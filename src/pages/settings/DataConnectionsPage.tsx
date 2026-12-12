@@ -16,6 +16,7 @@ import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { SelectField, TextAreaField, TextField } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
+import { Table, type Column } from '../../components/ui/Table';
 import type { Lang } from '../../i18n/translations';
 import type {
   ConnectionFailureType,
@@ -929,40 +930,123 @@ export function DataConnectionsPage({ lang, user, onNavigate, onRefreshWorkspace
     );
   };
 
-  const renderStepsTable = (steps?: ConnectionTestStepDTO[]) => {
+  const renderStepsTable = (steps?: ConnectionTestStepDTO[], keyPrefix = 'steps') => {
     if (!steps || steps.length === 0) return null;
+    const rows = steps.map((s, idx) => ({ ...s, _rowKey: `${s.step}-${idx}` }));
+    const cols: Column<(typeof rows)[number]>[] = [
+      {
+        key: 'step',
+        header: isAr ? 'الخطوة' : 'Step',
+        sortType: 'text',
+        filterType: 'text',
+        sortValue: (s) => formatStepName(s.step, isAr),
+        filterValue: (s) => formatStepName(s.step, isAr),
+        render: (s) => <span className={styles.mono}>{formatStepName(s.step, isAr)}</span>,
+      },
+      {
+        key: 'ok',
+        header: isAr ? 'النتيجة' : 'Result',
+        sortType: 'text',
+        filterType: 'select',
+        sortValue: (s) => (s.ok ? 'PASS' : s.errorType ? s.errorType.toUpperCase() : 'FAIL'),
+        filterValue: (s) => (s.ok ? 'PASS' : s.errorType ? s.errorType.toUpperCase() : 'FAIL'),
+        render: (s) => (
+          <span className={s.ok ? styles.badgeOk : styles.badgeErr}>
+            {s.ok ? 'PASS' : s.errorType ? s.errorType.toUpperCase() : 'FAIL'}
+          </span>
+        ),
+      },
+      {
+        key: 'durationMs',
+        header: isAr ? 'المدة' : 'Duration',
+        numeric: true,
+        sortType: 'number',
+        filterType: 'text',
+        sortValue: (s) => s.durationMs,
+        filterValue: (s) => `${s.durationMs} ms`,
+        render: (s) => <span className={styles.mono}>{s.durationMs} ms</span>,
+      },
+      {
+        key: 'detail',
+        header: isAr ? 'التفاصيل' : 'Detail',
+        sortType: 'text',
+        filterType: 'text',
+        sortValue: (s) => s.detail,
+        filterValue: (s) => s.detail,
+        render: (s) => s.detail,
+      },
+    ];
     return (
-      <div className={styles.tableWrap}>
-        <table className={styles.table}>
-          <thead>
-            <tr>
-              <th>{isAr ? 'الخطوة' : 'Step'}</th>
-              <th>{isAr ? 'النتيجة' : 'Result'}</th>
-              <th>{isAr ? 'المدة' : 'Duration'}</th>
-              <th>{isAr ? 'التفاصيل' : 'Detail'}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {steps.map((s, idx) => (
-              <tr key={`${s.step}-${idx}`}>
-                <td className={styles.mono}>{formatStepName(s.step, isAr)}</td>
-                <td>
-                  <span className={s.ok ? styles.badgeOk : styles.badgeErr}>
-                    {s.ok ? 'PASS' : s.errorType ? s.errorType.toUpperCase() : 'FAIL'}
-                  </span>
-                </td>
-                <td className={styles.mono}>{s.durationMs} ms</td>
-                <td>{s.detail}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+      <Table
+        tableId={`data-conn-${keyPrefix}`}
+        userId={user.userId}
+        columns={cols}
+        rows={rows}
+        rowKey={(s) => s._rowKey}
+        emptyText={isAr ? 'لا توجد خطوات.' : 'No steps.'}
+      />
     );
   };
 
   const renderHistorySection = (itemKey: ConnectionItemKey) => {
     const entries: ItemCheckHistoryEntryDTO[] = cfg?.itemHistories?.[itemKey] ?? [];
+    const rows = entries.slice(0, 10).map((entry, idx) => ({ ...entry, _rowKey: `${entry.checkedAtUtc}-${idx}` }));
+    const cols: Column<(typeof rows)[number]>[] = [
+      {
+        key: 'checkedAtUtc',
+        header: isAr ? 'الوقت (UTC)' : 'Checked (UTC)',
+        sortType: 'date',
+        filterType: 'date',
+        sortValue: (e) => e.checkedAtUtc,
+        render: (e) => <span className={styles.mono}>{formatShortTime(e.checkedAtUtc)}</span>,
+      },
+      {
+        key: 'source',
+        header: isAr ? 'المصدر' : 'Source',
+        sortType: 'text',
+        filterType: 'select',
+        sortValue: (e) => e.source,
+        filterValue: (e) => e.source,
+        render: (e) => <span className={styles.mono}>{e.source}</span>,
+      },
+      {
+        key: 'status',
+        header: isAr ? 'الحالة' : 'Status',
+        sortType: 'text',
+        filterType: 'select',
+        sortValue: (e) => statusLabelText(e.status, isAr, itemKey),
+        filterValue: (e) => statusLabelText(e.status, isAr, itemKey),
+        render: (e) => (
+          <span className={historyBadgeClass(e.status)}>
+            {statusLabelText(e.status, isAr, itemKey)}
+          </span>
+        ),
+      },
+      {
+        key: 'latencyMs',
+        header: isAr ? 'الزمن' : 'Latency',
+        numeric: true,
+        sortType: 'number',
+        filterType: 'text',
+        sortValue: (e) => (e.latencyMs != null ? e.latencyMs : -1),
+        filterValue: (e) => (e.latencyMs != null ? `${e.latencyMs} ms` : ''),
+        render: (e) => <span className={styles.mono}>{e.latencyMs != null ? `${e.latencyMs} ms` : '—'}</span>,
+      },
+      {
+        key: 'message',
+        header: isAr ? 'التفاصيل' : 'Result',
+        sortType: 'text',
+        filterType: 'text',
+        sortValue: (e) => `${e.errorType ? `[${e.errorType}] ` : ''}${e.message}`,
+        filterValue: (e) => `${e.errorType ? `[${e.errorType}] ` : ''}${e.message}`,
+        render: (e) => (
+          <span>
+            {e.errorType ? `[${e.errorType}] ` : ''}
+            {e.message}
+          </span>
+        ),
+      },
+    ];
     return (
       <div className={styles.sectionBlock} data-testid={`history-${itemKey}`}>
         <div className={styles.sectionHeader}>
@@ -975,43 +1059,14 @@ export function DataConnectionsPage({ lang, user, onNavigate, onRefreshWorkspace
             </p>
           </div>
         </div>
-        {entries.length === 0 ? (
-          <div className={styles.secretHint}>
-            {isAr ? 'لم يتم تسجيل فحوصات لهذا العنصر بعد.' : 'No health checks recorded for this item yet.'}
-          </div>
-        ) : (
-          <div className={styles.tableWrap}>
-            <table className={styles.table}>
-              <thead>
-                <tr>
-                  <th>{isAr ? 'الوقت (UTC)' : 'Checked (UTC)'}</th>
-                  <th>{isAr ? 'المصدر' : 'Source'}</th>
-                  <th>{isAr ? 'الحالة' : 'Status'}</th>
-                  <th>{isAr ? 'الزمن' : 'Latency'}</th>
-                  <th>{isAr ? 'التفاصيل' : 'Result'}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {entries.slice(0, 10).map((entry, idx) => (
-                  <tr key={`${entry.checkedAtUtc}-${idx}`}>
-                    <td className={styles.mono}>{formatShortTime(entry.checkedAtUtc)}</td>
-                    <td className={styles.mono}>{entry.source}</td>
-                    <td>
-                      <span className={historyBadgeClass(entry.status)}>
-                        {statusLabelText(entry.status, isAr, itemKey)}
-                      </span>
-                    </td>
-                    <td className={styles.mono}>{entry.latencyMs != null ? `${entry.latencyMs} ms` : '—'}</td>
-                    <td>
-                      {entry.errorType ? `[${entry.errorType}] ` : ''}
-                      {entry.message}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
+        <Table
+          tableId={`data-conn-history-${itemKey}`}
+          userId={user.userId}
+          columns={cols}
+          rows={rows}
+          rowKey={(e) => e._rowKey}
+          emptyText={isAr ? 'لم يتم تسجيل فحوصات لهذا العنصر بعد.' : 'No health checks recorded for this item yet.'}
+        />
       </div>
     );
   };
@@ -1997,30 +2052,62 @@ export function DataConnectionsPage({ lang, user, onNavigate, onRefreshWorkspace
                           <span>·</span>
                           <span className={styles.mono}>SHA-256: {migReport.overallSha256.slice(0, 16)}…</span>
                         </div>
-                        <div className={styles.tableWrap}>
-                          <table className={styles.table}>
-                            <thead>
-                              <tr>
-                                <th>{isAr ? 'المجموعة' : 'Collection'}</th>
-                                <th>{isAr ? 'المصدر' : 'Source'}</th>
-                                <th>{isAr ? 'الهدف' : 'Target'}</th>
-                                <th>{isAr ? 'متحقق' : 'Verified'}</th>
-                                <th>SHA-256</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {migReport.collections.map((c) => (
-                                <tr key={c.collection}>
-                                  <td className={styles.mono}>{c.collection}</td>
-                                  <td className={styles.mono}>{c.sourceCount}</td>
-                                  <td className={styles.mono}>{c.targetCount}</td>
-                                  <td>{c.verified ? (isAr ? 'نعم' : 'Yes') : (isAr ? 'اختلاف' : 'Mismatch')}</td>
-                                  <td className={styles.mono}>{c.sha256.slice(0, 14)}…</td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
+                        <Table
+                          tableId="data-conn-migration-collections"
+                          userId={user.userId}
+                          rows={migReport.collections}
+                          rowKey={(c) => c.collection}
+                          emptyText={isAr ? 'لا توجد مجموعات.' : 'No collections.'}
+                          columns={[
+                            {
+                              key: 'collection',
+                              header: isAr ? 'المجموعة' : 'Collection',
+                              sortType: 'text',
+                              filterType: 'text',
+                              sortValue: (c) => c.collection,
+                              filterValue: (c) => c.collection,
+                              render: (c) => <span className={styles.mono}>{c.collection}</span>,
+                            },
+                            {
+                              key: 'sourceCount',
+                              header: isAr ? 'المصدر' : 'Source',
+                              numeric: true,
+                              sortType: 'number',
+                              filterType: 'text',
+                              sortValue: (c) => c.sourceCount,
+                              filterValue: (c) => String(c.sourceCount),
+                              render: (c) => <span className={styles.mono}>{c.sourceCount}</span>,
+                            },
+                            {
+                              key: 'targetCount',
+                              header: isAr ? 'الهدف' : 'Target',
+                              numeric: true,
+                              sortType: 'number',
+                              filterType: 'text',
+                              sortValue: (c) => c.targetCount,
+                              filterValue: (c) => String(c.targetCount),
+                              render: (c) => <span className={styles.mono}>{c.targetCount}</span>,
+                            },
+                            {
+                              key: 'verified',
+                              header: isAr ? 'متحقق' : 'Verified',
+                              sortType: 'text',
+                              filterType: 'select',
+                              sortValue: (c) => (c.verified ? 'Yes' : 'Mismatch'),
+                              filterValue: (c) => (c.verified ? 'Yes' : 'Mismatch'),
+                              render: (c) => (c.verified ? (isAr ? 'نعم' : 'Yes') : (isAr ? 'اختلاف' : 'Mismatch')),
+                            },
+                            {
+                              key: 'sha256',
+                              header: 'SHA-256',
+                              sortType: 'text',
+                              filterType: 'text',
+                              sortValue: (c) => c.sha256,
+                              filterValue: (c) => c.sha256,
+                              render: (c) => <span className={styles.mono}>{c.sha256.slice(0, 14)}…</span>,
+                            },
+                          ]}
+                        />
                         {migReport.ndjsonPreviewSample && (
                           <pre className={styles.previewPre}>{migReport.ndjsonPreviewSample}</pre>
                         )}
@@ -2121,60 +2208,43 @@ export function DataConnectionsPage({ lang, user, onNavigate, onRefreshWorkspace
                   <h4 className={styles.sectionTitle} style={{ marginBottom: 6 }}>
                     {isAr ? 'خطوات فحص قاعدة البيانات' : 'Database Probe Steps'}
                   </h4>
-                  {renderStepsTable(diagReport.database.steps)}
+                  {renderStepsTable(diagReport.database.steps, 'db-steps')}
                 </div>
 
                 <div>
                   <h4 className={styles.sectionTitle} style={{ marginBottom: 6 }}>
                     {isAr ? 'خطوات فحص Redis' : 'Redis Probe Steps'}
                   </h4>
-                  {renderStepsTable(diagReport.redis.steps)}
+                  {renderStepsTable(diagReport.redis.steps, 'redis-steps')}
                 </div>
 
                 <div>
                   <h4 className={styles.sectionTitle} style={{ marginBottom: 6 }}>
                     {isAr ? 'أحدث قياسات تسجيل الدخول (ms)' : 'Recent Login Step Timings (ms)'}
                   </h4>
-                  {diagReport.loginTimings.length === 0 ? (
-                    <div className={styles.secretHint}>
-                      {isAr ? 'لم يتم تسجيل محاولات دخول منذ بدء تشغيل الخادم.' : 'No login attempts recorded yet in this process.'}
-                    </div>
-                  ) : (
-                    <div className={styles.tableWrap}>
-                      <table className={styles.table}>
-                        <thead>
-                          <tr>
-                            <th>Route</th>
-                            <th>Outcome</th>
-                            <th>Total</th>
-                            <th>RateLimit</th>
-                            <th>Company</th>
-                            <th>User</th>
-                            <th>Pwd</th>
-                            <th>Session</th>
-                            <th>Audit</th>
-                            <th>Backend</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {diagReport.loginTimings.slice(0, 15).map((entry, idx) => (
-                            <tr key={`${entry.recordedAtUtc}-${idx}`}>
-                              <td className={styles.mono}>{entry.route}</td>
-                              <td className={styles.mono}>{entry.outcome}</td>
-                              <td className={styles.mono}>{entry.totalMs} ms</td>
-                              <td className={styles.mono}>{entry.steps.rateLimitMs} ms</td>
-                              <td className={styles.mono}>{entry.steps.companyLookupMs} ms</td>
-                              <td className={styles.mono}>{entry.steps.userQueryMs} ms</td>
-                              <td className={styles.mono}>{entry.steps.passwordCheckMs} ms</td>
-                              <td className={styles.mono}>{entry.steps.sessionCreateMs} ms</td>
-                              <td className={styles.mono}>{entry.steps.auditWriteMs} ms</td>
-                              <td className={styles.mono}>{entry.sessionBackend}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
+                  <Table
+                    tableId="data-conn-login-timings"
+                    userId={user.userId}
+                    rows={diagReport.loginTimings.slice(0, 15).map((entry, idx) => ({ ...entry, _rowKey: `${entry.recordedAtUtc}-${idx}` }))}
+                    rowKey={(entry) => entry._rowKey}
+                    emptyText={
+                      isAr
+                        ? 'لم يتم تسجيل محاولات دخول منذ بدء تشغيل الخادم.'
+                        : 'No login attempts recorded yet in this process.'
+                    }
+                    columns={[
+                      { key: 'route', header: 'Route', sortType: 'text', filterType: 'text', sortValue: (e) => e.route, filterValue: (e) => e.route, render: (e) => <span className={styles.mono}>{e.route}</span> },
+                      { key: 'outcome', header: 'Outcome', sortType: 'text', filterType: 'select', sortValue: (e) => e.outcome, filterValue: (e) => e.outcome, render: (e) => <span className={styles.mono}>{e.outcome}</span> },
+                      { key: 'totalMs', header: 'Total', numeric: true, sortType: 'number', filterType: 'text', sortValue: (e) => e.totalMs, filterValue: (e) => String(e.totalMs), render: (e) => <span className={styles.mono}>{e.totalMs} ms</span> },
+                      { key: 'rateLimitMs', header: 'RateLimit', numeric: true, sortType: 'number', filterType: 'text', sortValue: (e) => e.steps.rateLimitMs, render: (e) => <span className={styles.mono}>{e.steps.rateLimitMs} ms</span> },
+                      { key: 'companyLookupMs', header: 'Company', numeric: true, sortType: 'number', filterType: 'text', sortValue: (e) => e.steps.companyLookupMs, render: (e) => <span className={styles.mono}>{e.steps.companyLookupMs} ms</span> },
+                      { key: 'userQueryMs', header: 'User', numeric: true, sortType: 'number', filterType: 'text', sortValue: (e) => e.steps.userQueryMs, render: (e) => <span className={styles.mono}>{e.steps.userQueryMs} ms</span> },
+                      { key: 'passwordCheckMs', header: 'Pwd', numeric: true, sortType: 'number', filterType: 'text', sortValue: (e) => e.steps.passwordCheckMs, render: (e) => <span className={styles.mono}>{e.steps.passwordCheckMs} ms</span> },
+                      { key: 'sessionCreateMs', header: 'Session', numeric: true, sortType: 'number', filterType: 'text', sortValue: (e) => e.steps.sessionCreateMs, render: (e) => <span className={styles.mono}>{e.steps.sessionCreateMs} ms</span> },
+                      { key: 'auditWriteMs', header: 'Audit', numeric: true, sortType: 'number', filterType: 'text', sortValue: (e) => e.steps.auditWriteMs, render: (e) => <span className={styles.mono}>{e.steps.auditWriteMs} ms</span> },
+                      { key: 'sessionBackend', header: 'Backend', sortType: 'text', filterType: 'select', sortValue: (e) => e.sessionBackend, filterValue: (e) => e.sessionBackend, render: (e) => <span className={styles.mono}>{e.sessionBackend}</span> },
+                    ]}
+                  />
                 </div>
               </div>
             )}

@@ -16,6 +16,7 @@ import {
 } from '../modules/rbac.ts';
 import {
   VaultProviderError,
+  type GoogleDriveAccessMode,
   type VaultProvider,
 } from '../modules/document-vault.ts';
 import { parseAllowedPunchSources } from '../modules/attendance-policies.ts';
@@ -1149,6 +1150,92 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
     }),
   );
 
+  router.put(
+    '/company/permissions/batch',
+    authMiddleware,
+    requirePermission('companies:settings'),
+    asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const cid = p.activeCompanyId;
+      const roleKey = typeof req.body?.roleKey === 'string' ? req.body.roleKey.trim() : '';
+      const pageIdsRaw: unknown[] = Array.isArray(req.body?.pageIds) ? req.body.pageIds : [];
+      const selectAll = Boolean(req.body?.selectAll);
+      if (!roleKey || pageIdsRaw.length === 0) {
+        res.status(400).json({ error: 'roleKey and non-empty pageIds are required', code: 'VALIDATION_ERROR' });
+        return;
+      }
+
+      const store = resolveStore();
+      let matrix = await store.getCompanyPermissionMatrix(cid);
+      if (!matrix) {
+        const roles = await store.listCompanyRoles(cid);
+        const cells = buildDefaultMatrixCells({
+          roleKeys: roles.map((r) => r.key),
+          modules: REGISTERED_MODULES,
+          legacyRolePermissionsFn: rolePermissions,
+        });
+        matrix = {
+          id: `matrix-${cid}`,
+          companyId: cid,
+          version: 1,
+          permissionVersion: 1,
+          cells,
+          updatedAtUtc: new Date().toISOString(),
+        };
+      }
+
+      const pages = buildMatrixPagesFromModules(REGISTERED_MODULES);
+      const pageMap = new Map(pages.map((pg) => [pg.pageId, pg]));
+      if (!matrix.cells[roleKey]) matrix.cells[roleKey] = {};
+
+      const updatedCells: Record<string, PageActionPermissions> = {};
+      const lockoutPreserved: string[] = [];
+
+      for (const rawId of pageIdsRaw) {
+        const pageId = String(rawId || '').trim();
+        const pageDef = pageMap.get(pageId);
+        if (!pageDef || pageDef.superAdminOnly) continue;
+
+        const extras: Record<string, boolean> = {};
+        for (const ex of pageDef.extraActions) {
+          extras[ex.key] = selectAll;
+        }
+        let nextCell: PageActionPermissions = {
+          view: selectAll,
+          add: selectAll && Boolean(pageDef.addPermission),
+          edit: selectAll && Boolean(pageDef.editPermission),
+          delete: selectAll && Boolean(pageDef.deletePermission),
+          extras,
+        };
+
+        if (isLockoutProtectedCell(roleKey, pageId, nextCell)) {
+          nextCell = {
+            ...nextCell,
+            view: true,
+            edit: true,
+          };
+          lockoutPreserved.push(pageId);
+        }
+
+        matrix.cells[roleKey][pageId] = nextCell;
+        updatedCells[pageId] = nextCell;
+      }
+
+      matrix.permissionVersion = (matrix.permissionVersion || 1) + 1;
+      matrix.updatedAtUtc = new Date().toISOString();
+      matrix.updatedBy = p.userId;
+      matrix.updatedByName = p.fullName;
+      await store.saveCompanyPermissionMatrix(matrix);
+      await ctx.cache.invalidateCompany(cid).catch(() => undefined);
+      res.json({
+        ok: true,
+        permissionVersion: matrix.permissionVersion,
+        updatedCells,
+        lockoutPreserved,
+      });
+    }),
+  );
+
   // --- Task N4: Shifts & Roster API ---
   router.get(
     '/company/shifts',
@@ -1584,6 +1671,141 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
       try {
         const job = await ctx.documentVault.startMigrationStub(company, req.principal!.fullName);
         res.status(202).json(job);
+      } catch (err) {
+        sendVaultError(res, err);
+      }
+    }),
+  );
+
+  // Task E6b: Personal Google Drive OAuth mode switching, connect, sharing & folder sync
+  router.post(
+    '/companies/:companyId/document-vault/google_drive/access-mode',
+    authMiddleware,
+    requirePermission('companies:settings'),
+    asyncHandler(async (req, res) => {
+      const companyId = String(req.params.companyId || '');
+      const company = await requireVaultAccess(req, res, companyId);
+      if (!company) return;
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const rawMode = String(body.accessMode || '').trim();
+      if (rawMode !== 'app_files_only' && rawMode !== 'full_folder_access') {
+        res.status(400).json({
+          error: 'accessMode must be "app_files_only" or "full_folder_access".',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+      const p = req.principal!;
+      try {
+        const result = await ctx.documentVault.switchGoogleDriveAccessMode({
+          company,
+          accessMode: rawMode as GoogleDriveAccessMode,
+          rootFolderId: typeof body.rootFolderId === 'string' ? body.rootFolderId : undefined,
+          actorUserId: p.userId,
+          actorRole: p.role,
+          actorName: p.fullName,
+        });
+        const migration = ctx.documentVault.getMigrationStatus(company.id, result.overview.activeProvider);
+        res.json({
+          provider: result.summary,
+          overview: { ...result.overview, migration },
+        });
+      } catch (err) {
+        sendVaultError(res, err);
+      }
+    }),
+  );
+
+  router.post(
+    '/companies/:companyId/document-vault/google_drive/connect',
+    authMiddleware,
+    requirePermission('companies:settings'),
+    asyncHandler(async (req, res) => {
+      const companyId = String(req.params.companyId || '');
+      const company = await requireVaultAccess(req, res, companyId);
+      if (!company) return;
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const headerToken = String(req.headers['x-google-access-token'] || '').trim();
+      const accessToken = String(body.accessToken || headerToken || '').trim();
+      const rootFolderId = String(body.rootFolderId || '').trim();
+      const rawMode = typeof body.accessMode === 'string' ? body.accessMode.trim() : '';
+      const accessMode =
+        rawMode === 'full_folder_access' || rawMode === 'app_files_only'
+          ? (rawMode as GoogleDriveAccessMode)
+          : undefined;
+      const p = req.principal!;
+      try {
+        const result = await ctx.documentVault.connectPersonalGoogleDrive({
+          company,
+          accessToken,
+          accessMode,
+          rootFolderId,
+          grantedScope: typeof body.grantedScope === 'string' ? body.grantedScope : undefined,
+          connectedEmail: typeof body.connectedEmail === 'string' ? body.connectedEmail : undefined,
+          syncIntervalMinutes: body.syncIntervalMinutes !== undefined ? Number(body.syncIntervalMinutes) : undefined,
+          autoSyncEnabled: body.autoSyncEnabled !== undefined ? Boolean(body.autoSyncEnabled) : undefined,
+          actorUserId: p.userId,
+          actorRole: p.role,
+          actorName: p.fullName,
+        });
+        const migration = ctx.documentVault.getMigrationStatus(company.id, result.overview.activeProvider);
+        res.json({
+          provider: result.summary,
+          overview: { ...result.overview, migration },
+          sharing: result.sharing,
+        });
+      } catch (err) {
+        sendVaultError(res, err);
+      }
+    }),
+  );
+
+  router.get(
+    '/companies/:companyId/document-vault/google_drive/sharing',
+    authMiddleware,
+    requirePermission('companies:settings'),
+    asyncHandler(async (req, res) => {
+      const companyId = String(req.params.companyId || '');
+      const company = await requireVaultAccess(req, res, companyId);
+      if (!company) return;
+      const overrideAccessToken = String(req.headers['x-google-access-token'] || '').trim() || undefined;
+      try {
+        const sharing = await ctx.documentVault.getPersonalGoogleDriveSharing({
+          company,
+          overrideAccessToken,
+        });
+        res.json(sharing);
+      } catch (err) {
+        sendVaultError(res, err);
+      }
+    }),
+  );
+
+  router.post(
+    '/companies/:companyId/document-vault/google_drive/sync',
+    authMiddleware,
+    requirePermission('companies:settings'),
+    asyncHandler(async (req, res) => {
+      const companyId = String(req.params.companyId || '');
+      const company = await requireVaultAccess(req, res, companyId);
+      if (!company) return;
+      const overrideAccessToken = String(req.headers['x-google-access-token'] || '').trim() || undefined;
+      const p = req.principal!;
+      try {
+        const syncRes = await ctx.documentVault.syncPersonalGoogleDriveFolder({
+          company,
+          trigger: 'manual',
+          actorUserId: p.userId,
+          actorRole: p.role,
+          actorName: p.fullName,
+          overrideAccessToken,
+        });
+        const overview = await ctx.documentVault.getOverview(company);
+        const migration = ctx.documentVault.getMigrationStatus(company.id, overview.activeProvider);
+        res.json({
+          ...syncRes,
+          overview: { ...overview, migration },
+        });
       } catch (err) {
         sendVaultError(res, err);
       }

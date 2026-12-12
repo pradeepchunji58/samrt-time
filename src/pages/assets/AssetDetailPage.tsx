@@ -16,6 +16,7 @@ import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { SelectField, TextAreaField, TextField } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
+import { Table, type Column } from '../../components/ui/Table';
 import { Tabs } from '../../components/ui/Tabs';
 import type { Lang } from '../../i18n/translations';
 import type {
@@ -35,7 +36,7 @@ interface Props {
   onNavigate: (path: string) => void;
 }
 
-export function AssetDetailPage({ assetId, lang, company, onNavigate }: Props) {
+export function AssetDetailPage({ assetId, lang, user, company, onNavigate }: Props) {
   const isAr = lang === 'ar';
   const [detail, setDetail] = useState<AssetDetailResponseDTO | null>(null);
   const [tab, setTab] = useState<'overview' | 'custody' | 'status' | 'repairs' | 'documents' | 'activity'>('overview');
@@ -66,6 +67,9 @@ export function AssetDetailPage({ assetId, lang, company, onNavigate }: Props) {
   // Dispose Modal
   const [disposeOpen, setDisposeOpen] = useState(false);
   const [disposeReason, setDisposeReason] = useState('');
+
+  // Confirm Delete Modal (service or document)
+  const [confirmDelete, setConfirmDelete] = useState<{ kind: 'service' | 'document'; id: string; label: string } | null>(null);
 
   const loadDetail = useCallback(async () => {
     setLoading(true);
@@ -207,6 +211,25 @@ export function AssetDetailPage({ assetId, lang, company, onNavigate }: Props) {
       await loadDetail();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Dispose failed');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleConfirmedDelete() {
+    if (!detail || !confirmDelete) return;
+    setBusy(true);
+    setError(null);
+    try {
+      if (confirmDelete.kind === 'service') {
+        await api.deleteAssetService(detail.asset.id, confirmDelete.id);
+      } else {
+        await api.deleteAssetDocument(confirmDelete.id);
+      }
+      setConfirmDelete(null);
+      await loadDetail();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Delete failed');
     } finally {
       setBusy(false);
     }
@@ -362,79 +385,127 @@ export function AssetDetailPage({ assetId, lang, company, onNavigate }: Props) {
             <Card title={isAr ? 'سجل العهدة والمستلمين' : 'Custody & Department Timeline'}>
               {!permissions.canViewCustodian ? (
                 <div className={styles.mutedText}>{isAr ? 'ليست لديك صلاحية عرض بيانات المستلم.' : 'Custodian information hidden by role permissions.'}</div>
-              ) : custodies.length === 0 ? (
-                <div className={styles.mutedText}>{isAr ? 'لم يسبق صرف هذا الأصل لعهدة.' : 'No custody records yet.'}</div>
               ) : (
-                <div className={styles.tableWrap}>
-                  <table className={styles.table}>
-                    <thead>
-                      <tr>
-                        <th>Handover #</th>
-                        <th>Status</th>
-                        <th>Primary Custodian (TDC)</th>
-                        <th>Secondary</th>
-                        <th>Project / Location</th>
-                        <th>Deploy → Return</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {custodies.map((c) => (
-                        <tr key={c.id}>
-                          <td><strong>{c.handoverNumber}</strong></td>
-                          <td>
-                            <span className={styles.statusBadge} style={assetBadgeStyle(c.status === 'active' ? 'emerald' : 'slate')}>
-                              {c.status}
-                            </span>
-                          </td>
-                          <td>
-                            <div>{c.primaryEmployeeName}</div>
-                            <div className={styles.mutedText}>{c.primaryEmployeeCode || '—'} · {c.primaryEmployeeDepartment || ''}</div>
-                          </td>
-                          <td>
-                            {c.secondaryEmployeeName ? (
-                              <div>
-                                <div>{c.secondaryEmployeeName} ({c.secondaryEmployeeType})</div>
-                                {c.secondaryContractorName && <div className={styles.mutedText}>{c.secondaryContractorName}</div>}
-                              </div>
-                            ) : (
-                              '—'
-                            )}
-                          </td>
-                          <td>{c.projectName}{c.locationName ? ` · ${c.locationName}` : ''}</td>
-                          <td>{formatDateShort(c.deployDate)} → {formatDateShort(c.returnedAtUtc)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                <Table
+                  tableId="asset-detail-custody"
+                  userId={user.userId}
+                  columns={[
+                    {
+                      key: 'handoverNumber',
+                      header: 'Handover #',
+                      filterType: 'text',
+                      sortValue: (c) => c.handoverNumber,
+                      render: (c) => <strong>{c.handoverNumber}</strong>,
+                    },
+                    {
+                      key: 'status',
+                      header: 'Status',
+                      filterType: 'select',
+                      filterValue: (c) => c.status,
+                      sortValue: (c) => c.status,
+                      render: (c) => (
+                        <span className={styles.statusBadge} style={assetBadgeStyle(c.status === 'active' ? 'emerald' : 'slate')}>
+                          {c.status}
+                        </span>
+                      ),
+                    },
+                    {
+                      key: 'primaryEmployeeName',
+                      header: 'Primary Custodian (TDC)',
+                      filterType: 'text',
+                      sortValue: (c) => c.primaryEmployeeName,
+                      render: (c) => (
+                        <div>
+                          <div>{c.primaryEmployeeName}</div>
+                          <div className={styles.mutedText}>{c.primaryEmployeeCode || '—'} · {c.primaryEmployeeDepartment || ''}</div>
+                        </div>
+                      ),
+                    },
+                    {
+                      key: 'secondaryEmployeeName',
+                      header: 'Secondary',
+                      filterType: 'text',
+                      sortValue: (c) => c.secondaryEmployeeName || '',
+                      render: (c) =>
+                        c.secondaryEmployeeName ? (
+                          <div>
+                            <div>{c.secondaryEmployeeName} ({c.secondaryEmployeeType})</div>
+                            {c.secondaryContractorName && <div className={styles.mutedText}>{c.secondaryContractorName}</div>}
+                          </div>
+                        ) : (
+                          '—'
+                        ),
+                    },
+                    {
+                      key: 'projectName',
+                      header: 'Project / Location',
+                      filterType: 'select',
+                      filterValue: (c) => c.projectName,
+                      sortValue: (c) => `${c.projectName} ${c.locationName || ''}`,
+                      render: (c) => `${c.projectName}${c.locationName ? ` · ${c.locationName}` : ''}`,
+                    },
+                    {
+                      key: 'deployDate',
+                      header: 'Deploy → Return',
+                      filterType: 'date',
+                      sortType: 'date',
+                      sortValue: (c) => c.deployDate,
+                      render: (c) => `${formatDateShort(c.deployDate)} → ${formatDateShort(c.returnedAtUtc)}`,
+                    },
+                  ]}
+                  rows={custodies}
+                  rowKey={(c) => c.id}
+                  emptyText={isAr ? 'لم يسبق صرف هذا الأصل لعهدة.' : 'No custody records yet.'}
+                />
               )}
             </Card>
           )}
 
           {tab === 'status' && (
             <Card title={isAr ? 'سجل تغييرات الحالة' : 'Status & Condition History'}>
-              <div className={styles.tableWrap}>
-                <table className={styles.table}>
-                  <thead>
-                    <tr>
-                      <th>Date</th>
-                      <th>Transition</th>
-                      <th>Reason</th>
-                      <th>By</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {statusHistory.map((sh) => (
-                      <tr key={sh.id}>
-                        <td>{sh.changedAtUtc.slice(0, 16).replace('T', ' ')}</td>
-                        <td>{sh.fromStatus} → <strong>{sh.toStatus}</strong></td>
-                        <td>{sh.reason || '—'}</td>
-                        <td>{sh.changedByName}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              <Table
+                tableId="asset-detail-status"
+                userId={user.userId}
+                columns={[
+                  {
+                    key: 'changedAtUtc',
+                    header: 'Date',
+                    filterType: 'date',
+                    sortType: 'date',
+                    sortValue: (sh) => sh.changedAtUtc,
+                    render: (sh) => sh.changedAtUtc.slice(0, 16).replace('T', ' '),
+                  },
+                  {
+                    key: 'toStatus',
+                    header: 'Transition',
+                    filterType: 'select',
+                    filterValue: (sh) => sh.toStatus,
+                    sortValue: (sh) => `${sh.fromStatus} -> ${sh.toStatus}`,
+                    render: (sh) => (
+                      <span>
+                        {sh.fromStatus} → <strong>{sh.toStatus}</strong>
+                      </span>
+                    ),
+                  },
+                  {
+                    key: 'reason',
+                    header: 'Reason',
+                    filterType: 'text',
+                    sortValue: (sh) => sh.reason || '',
+                    render: (sh) => sh.reason || '—',
+                  },
+                  {
+                    key: 'changedByName',
+                    header: 'By',
+                    filterType: 'text',
+                    sortValue: (sh) => sh.changedByName,
+                    render: (sh) => sh.changedByName,
+                  },
+                ]}
+                rows={statusHistory}
+                rowKey={(sh) => sh.id}
+                emptyText={isAr ? 'لا توجد تغييرات مسجلة.' : 'No status history yet.'}
+              />
             </Card>
           )}
 
@@ -449,57 +520,86 @@ export function AssetDetailPage({ assetId, lang, company, onNavigate }: Props) {
                 )
               }
             >
-              <div className={styles.tableWrap}>
-                <table className={styles.table}>
-                  <thead>
-                    <tr>
-                      <th>Date</th>
-                      <th>Type & Summary</th>
-                      <th>Vendor / Invoice</th>
-                      <th>Spare Parts</th>
-                      {permissions.canViewValue && <th>Total Cost</th>}
-                      {permissions.canManage && <th>Action</th>}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {services.length === 0 ? (
-                      <tr>
-                        <td colSpan={6} style={{ textAlign: 'center', color: 'var(--color-text-muted)' }}>
-                          {isAr ? 'لا توجد سجلات صيانة.' : 'No repair or service records.'}
-                        </td>
-                      </tr>
-                    ) : (
-                      services.map((s) => (
-                        <tr key={s.id}>
-                          <td>{formatDateShort(s.serviceDate)}</td>
-                          <td>
-                            <div style={{ fontWeight: 600 }}>{s.serviceType}: {s.summary}</div>
-                            {s.notes && <div className={styles.mutedText}>{s.notes}</div>}
-                          </td>
-                          <td>{[s.vendor, s.invoiceNumber].filter(Boolean).join(' · ') || '—'}</td>
-                          <td>
-                            {s.spareParts.length === 0
-                              ? '—'
-                              : s.spareParts.map((p) => `${p.name} (×${p.qty})`).join(', ')}
-                          </td>
-                          {permissions.canViewValue && <td>{formatMoney(s.totalCost)}</td>}
-                          {permissions.canManage && (
-                            <td>
-                              <Button
-                                size="sm"
-                                variant="danger"
-                                onClick={() => void api.deleteAssetService(asset.id, s.id).then(loadDetail)}
-                              >
-                                <Trash2 size={13} />
-                              </Button>
-                            </td>
-                          )}
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
+              <Table
+                tableId="asset-detail-repairs"
+                userId={user.userId}
+                columns={(() => {
+                  const cols: Column<AssetServiceDTO>[] = [
+                    {
+                      key: 'serviceDate',
+                      header: 'Date',
+                      filterType: 'date',
+                      sortType: 'date',
+                      sortValue: (s) => s.serviceDate,
+                      render: (s) => formatDateShort(s.serviceDate),
+                    },
+                    {
+                      key: 'summary',
+                      header: 'Type & Summary',
+                      filterType: 'text',
+                      sortValue: (s) => `${s.serviceType} ${s.summary}`,
+                      render: (s) => (
+                        <div>
+                          <div style={{ fontWeight: 600 }}>{s.serviceType}: {s.summary}</div>
+                          {s.notes && <div className={styles.mutedText}>{s.notes}</div>}
+                        </div>
+                      ),
+                    },
+                    {
+                      key: 'vendor',
+                      header: 'Vendor / Invoice',
+                      filterType: 'text',
+                      sortValue: (s) => `${s.vendor || ''} ${s.invoiceNumber || ''}`,
+                      render: (s) => [s.vendor, s.invoiceNumber].filter(Boolean).join(' · ') || '—',
+                    },
+                    {
+                      key: 'spareParts',
+                      header: 'Spare Parts',
+                      filterType: 'text',
+                      sortValue: (s) => s.spareParts.map((p) => p.name).join(', '),
+                      render: (s) =>
+                        s.spareParts.length === 0
+                          ? '—'
+                          : s.spareParts.map((p) => `${p.name} (×${p.qty})`).join(', '),
+                    },
+                  ];
+                  if (permissions.canViewValue) {
+                    cols.push({
+                      key: 'totalCost',
+                      header: 'Total Cost',
+                      numeric: true,
+                      sortType: 'number',
+                      sortValue: (s) => s.totalCost,
+                      render: (s) => formatMoney(s.totalCost),
+                    });
+                  }
+                  if (permissions.canManage) {
+                    cols.push({
+                      key: 'actions',
+                      header: 'Action',
+                      sortable: false,
+                      filterType: 'none',
+                      render: (s) => (
+                        <div className={styles.iconActionGroup}>
+                          <button
+                            type="button"
+                            className={`${styles.iconActionBtn} ${styles.iconActionBtnDanger}`}
+                            title={isAr ? 'حذف سجل الصيانة' : 'Delete Service Record'}
+                            aria-label={isAr ? `حذف ${s.summary}` : `Delete ${s.summary}`}
+                            onClick={() => setConfirmDelete({ kind: 'service', id: s.id, label: s.summary })}
+                          >
+                            <Trash2 size={15} aria-hidden="true" />
+                          </button>
+                        </div>
+                      ),
+                    });
+                  }
+                  return cols;
+                })()}
+                rows={services}
+                rowKey={(s) => s.id}
+                emptyText={isAr ? 'لا توجد سجلات صيانة.' : 'No repair or service records.'}
+              />
             </Card>
           )}
 
@@ -514,60 +614,81 @@ export function AssetDetailPage({ assetId, lang, company, onNavigate }: Props) {
                 )
               }
             >
-              <div className={styles.tableWrap}>
-                <table className={styles.table}>
-                  <thead>
-                    <tr>
-                      <th>Type</th>
-                      <th>Title / File</th>
-                      <th>Provider</th>
-                      <th>Size & Date</th>
-                      <th>Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {documents.length === 0 ? (
-                      <tr>
-                        <td colSpan={5} style={{ textAlign: 'center', color: 'var(--color-text-muted)' }}>
-                          {isAr ? 'لا توجد وثائق مرفوعة.' : 'No documents uploaded for this asset.'}
-                        </td>
-                      </tr>
-                    ) : (
-                      documents.map((d) => (
-                        <tr key={d.id}>
-                          <td>{d.docType}</td>
-                          <td>
-                            <div style={{ fontWeight: 600 }}>{d.title}</div>
-                            <div className={styles.mutedText}>{d.originalName}</div>
-                          </td>
-                          <td>{d.provider}</td>
-                          <td>{Math.round(d.sizeBytes / 1024)} KB · {formatDateShort(d.uploadedAtUtc)}</td>
-                          <td>
-                            <div className={styles.actionsRow}>
-                              <a
-                                href={d.downloadUrl || `/api/v1/assets/documents/${encodeURIComponent(d.id)}/download`}
-                                download={d.originalName}
-                                className={styles.linkBtn}
-                              >
-                                <Download size={13} /> Download
-                              </a>
-                              {permissions.canManage && (
-                                <Button
-                                  size="sm"
-                                  variant="danger"
-                                  onClick={() => void api.deleteAssetDocument(d.id).then(loadDetail)}
-                                >
-                                  <Trash2 size={13} />
-                                </Button>
-                              )}
-                            </div>
-                          </td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
+              <Table
+                tableId="asset-detail-documents"
+                userId={user.userId}
+                columns={[
+                  {
+                    key: 'docType',
+                    header: 'Type',
+                    filterType: 'select',
+                    filterValue: (d) => d.docType,
+                    sortValue: (d) => d.docType,
+                    render: (d) => d.docType,
+                  },
+                  {
+                    key: 'title',
+                    header: 'Title / File',
+                    filterType: 'text',
+                    sortValue: (d) => `${d.title} ${d.originalName}`,
+                    render: (d) => (
+                      <div>
+                        <div style={{ fontWeight: 600 }}>{d.title}</div>
+                        <div className={styles.mutedText}>{d.originalName}</div>
+                      </div>
+                    ),
+                  },
+                  {
+                    key: 'provider',
+                    header: 'Provider',
+                    filterType: 'select',
+                    filterValue: (d) => d.provider,
+                    sortValue: (d) => d.provider,
+                    render: (d) => d.provider,
+                  },
+                  {
+                    key: 'uploadedAtUtc',
+                    header: 'Size & Date',
+                    filterType: 'date',
+                    sortType: 'date',
+                    sortValue: (d) => d.uploadedAtUtc,
+                    render: (d) => `${Math.round(d.sizeBytes / 1024)} KB · ${formatDateShort(d.uploadedAtUtc)}`,
+                  },
+                  {
+                    key: 'actions',
+                    header: 'Actions',
+                    sortable: false,
+                    filterType: 'none',
+                    render: (d) => (
+                      <div className={styles.iconActionGroup}>
+                        <a
+                          href={d.downloadUrl || `/api/v1/assets/documents/${encodeURIComponent(d.id)}/download`}
+                          download={d.originalName}
+                          className={styles.iconActionBtn}
+                          title={isAr ? 'تنزيل' : 'Download'}
+                          aria-label={isAr ? `تنزيل ${d.originalName}` : `Download ${d.originalName}`}
+                        >
+                          <Download size={15} aria-hidden="true" />
+                        </a>
+                        {permissions.canManage && (
+                          <button
+                            type="button"
+                            className={`${styles.iconActionBtn} ${styles.iconActionBtnDanger}`}
+                            title={isAr ? 'حذف' : 'Delete'}
+                            aria-label={isAr ? `حذف ${d.originalName}` : `Delete ${d.originalName}`}
+                            onClick={() => setConfirmDelete({ kind: 'document', id: d.id, label: d.originalName })}
+                          >
+                            <Trash2 size={15} aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
+                    ),
+                  },
+                ]}
+                rows={documents}
+                rowKey={(d) => d.id}
+                emptyText={isAr ? 'لا توجد وثائق مرفوعة.' : 'No documents uploaded for this asset.'}
+              />
             </Card>
           )}
 
@@ -787,6 +908,31 @@ export function AssetDetailPage({ assetId, lang, company, onNavigate }: Props) {
             <Button type="submit" variant="danger" disabled={busy}>Confirm Dispose</Button>
           </div>
         </form>
+      </Modal>
+
+      {/* Confirm Delete Service / Document Modal */}
+      <Modal
+        open={Boolean(confirmDelete)}
+        onClose={() => setConfirmDelete(null)}
+        title={isAr ? 'تأكيد الحذف' : 'Confirm Delete'}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}>
+          <p style={{ margin: 0, fontSize: 13 }}>
+            {confirmDelete
+              ? isAr
+                ? `هل أنت متأكد من حذف "${confirmDelete.label}"؟`
+                : `Are you sure you want to delete "${confirmDelete.label}"?`
+              : ''}
+          </p>
+          <div className={styles.formActions}>
+            <Button variant="secondary" onClick={() => setConfirmDelete(null)}>
+              {isAr ? 'إلغاء' : 'Cancel'}
+            </Button>
+            <Button variant="danger" disabled={busy} onClick={() => void handleConfirmedDelete()}>
+              {busy ? (isAr ? 'جارٍ الحذف...' : 'Deleting...') : isAr ? 'حذف' : 'Delete'}
+            </Button>
+          </div>
+        </div>
       </Modal>
 
       <QrLabelPrintModal

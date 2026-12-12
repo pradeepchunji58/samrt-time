@@ -1163,6 +1163,23 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
         status: 'built',
         order: 97,
       },
+      {
+        id: 'management-presentation',
+        groupId: 'settings',
+        groupLabelEn: 'Settings',
+        groupLabelAr: 'الإعدادات',
+        groupIcon: 'settings',
+        groupOrder: 90,
+        labelEn: 'Management Presentation',
+        labelAr: 'العرض التقديمي للإدارة',
+        icon: 'presentation',
+        path: '/management-presentation',
+        permission: 'companies:read',
+        defaultRoles: ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager'],
+        status: 'built',
+        hidden: true,
+        order: 97.5,
+      },
     ],
   },
   {
@@ -2317,6 +2334,22 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
         status: 'built',
         order: 96,
       },
+      {
+        id: 'settings-mobile-application',
+        groupId: 'settings',
+        groupLabelEn: 'Settings',
+        groupLabelAr: 'الإعدادات',
+        groupIcon: 'settings',
+        groupOrder: 90,
+        labelEn: 'Mobile Application',
+        labelAr: 'تطبيق الجوال',
+        icon: 'smartphone',
+        path: '/settings/mobile-application',
+        permission: 'system:updates',
+        defaultRoles: ['SuperAdmin'],
+        status: 'built',
+        order: 96.5,
+      },
     ],
   },
 ];
@@ -2742,13 +2775,18 @@ export function authorizeMenuRoute(params: {
     };
   }
 
+  const effectiveFlags =
+    matched.entry.id === 'settings-document-vault' && params.role === 'SuperAdmin'
+      ? { ...featureFlags, documentVault: true }
+      : featureFlags;
+
   const check = isMenuEntryAllowedForPrincipal({
     entry: matched.entry,
     moduleId: matched.moduleId,
     role: params.role,
     permissions: params.permissions,
     enabledModules,
-    featureFlags,
+    featureFlags: effectiveFlags,
     includeHidden: true,
     pageMatrix: params.pageMatrix,
   });
@@ -2846,6 +2884,8 @@ export class MemoryStore implements DataStore {
 
   private readonly companyStorageFilePath?: string;
   private readonly workSiteStorageFilePath?: string;
+  private readonly wizardDraftsStorageFilePath?: string;
+  private readonly vaultConfigsStorageFilePath?: string;
 
   companies = new Map<string, Company>();
   users = new Map<string, User>();
@@ -3015,6 +3055,7 @@ export class MemoryStore implements DataStore {
     if (idx >= 0) list[idx] = { ...record };
     else list.push({ ...record });
     this.documentVaultConfigs.set(cid, list);
+    this.persistVaultConfigsToDisk();
   }
 
   async deleteDocumentVaultConfig(companyId: string, provider: VaultProvider): Promise<boolean> {
@@ -3024,6 +3065,7 @@ export class MemoryStore implements DataStore {
     if (idx >= 0) {
       list.splice(idx, 1);
       this.documentVaultConfigs.set(cid, list);
+      this.persistVaultConfigsToDisk();
       return true;
     }
     return false;
@@ -3077,8 +3119,16 @@ export class MemoryStore implements DataStore {
     this.workSiteStorageFilePath = companyStorageFilePath
       ? path.join(path.dirname(companyStorageFilePath), 'worksites.json')
       : undefined;
+    this.wizardDraftsStorageFilePath = companyStorageFilePath
+      ? path.join(path.dirname(companyStorageFilePath), 'wizard-drafts.json')
+      : undefined;
+    this.vaultConfigsStorageFilePath = companyStorageFilePath
+      ? path.join(path.dirname(companyStorageFilePath), 'document-vault-configs.json')
+      : undefined;
     this.loadCompaniesFromDisk();
     this.loadWorkSitesFromDisk();
+    this.loadWizardDraftsFromDisk();
+    this.loadVaultConfigsFromDisk();
   }
 
   private loadCompaniesFromDisk(): void {
@@ -3142,6 +3192,68 @@ export class MemoryStore implements DataStore {
       const tmp = `${this.workSiteStorageFilePath}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(Array.from(this.worksites.values()), null, 2), 'utf8');
       fs.renameSync(tmp, this.workSiteStorageFilePath);
+    } catch {
+      // Non-fatal in read-only test containers
+    }
+  }
+
+  private loadWizardDraftsFromDisk(): void {
+    if (!this.wizardDraftsStorageFilePath) return;
+    try {
+      if (!fs.existsSync(this.wizardDraftsStorageFilePath)) return;
+      const raw = fs.readFileSync(this.wizardDraftsStorageFilePath, 'utf8');
+      if (!raw.trim()) return;
+      const parsed = JSON.parse(raw) as Record<string, WizardDraftPayload>;
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (k && v && typeof v === 'object') {
+            this.wizardDrafts.set(k, v);
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt cache file
+    }
+  }
+
+  private persistWizardDraftsToDisk(): void {
+    if (!this.wizardDraftsStorageFilePath) return;
+    try {
+      fs.mkdirSync(path.dirname(this.wizardDraftsStorageFilePath), { recursive: true });
+      const tmp = `${this.wizardDraftsStorageFilePath}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.wizardDrafts.entries()), null, 2), 'utf8');
+      fs.renameSync(tmp, this.wizardDraftsStorageFilePath);
+    } catch {
+      // Non-fatal in read-only test containers
+    }
+  }
+
+  private loadVaultConfigsFromDisk(): void {
+    if (!this.vaultConfigsStorageFilePath) return;
+    try {
+      if (!fs.existsSync(this.vaultConfigsStorageFilePath)) return;
+      const raw = fs.readFileSync(this.vaultConfigsStorageFilePath, 'utf8');
+      if (!raw.trim()) return;
+      const parsed = JSON.parse(raw) as Record<string, DocumentVaultConfigRecord[]>;
+      if (parsed && typeof parsed === 'object') {
+        for (const [cid, rows] of Object.entries(parsed)) {
+          if (cid && Array.isArray(rows)) {
+            this.documentVaultConfigs.set(cid, rows);
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt cache file
+    }
+  }
+
+  private persistVaultConfigsToDisk(): void {
+    if (!this.vaultConfigsStorageFilePath) return;
+    try {
+      fs.mkdirSync(path.dirname(this.vaultConfigsStorageFilePath), { recursive: true });
+      const tmp = `${this.vaultConfigsStorageFilePath}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.documentVaultConfigs.entries()), null, 2), 'utf8');
+      fs.renameSync(tmp, this.vaultConfigsStorageFilePath);
     } catch {
       // Non-fatal in read-only test containers
     }
@@ -3567,6 +3679,7 @@ export class MemoryStore implements DataStore {
 
   async saveWizardDraft(key: string, payload: WizardDraftPayload): Promise<void> {
     this.wizardDrafts.set(key, payload);
+    this.persistWizardDraftsToDisk();
   }
 
   async listSchemaMigrations(): Promise<SchemaMigrationRecord[]> {

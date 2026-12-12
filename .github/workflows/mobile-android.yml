@@ -5,7 +5,8 @@ on:
     inputs:
       public_app_url:
         description: "Hosted Website URL (PUBLIC_APP_URL / API_BASE_URL)"
-        required: true
+        required: false
+        default: "https://tdc-work.ai.studio"
         type: string
   push:
     tags:
@@ -44,7 +45,7 @@ jobs:
           if [ "$BUILD_NUM" = "$PUBSPEC_VER" ]; then BUILD_NUM="1"; fi
           PUBLIC_URL="${{ inputs.public_app_url }}"
           if [ -z "$PUBLIC_URL" ]; then PUBLIC_URL="${{ vars.PUBLIC_APP_URL }}"; fi
-          if [ -z "$PUBLIC_URL" ]; then PUBLIC_URL="https://attendance.example.com"; fi
+          if [ -z "$PUBLIC_URL" ]; then PUBLIC_URL="https://tdc-work.ai.studio"; fi
           PUBLIC_URL="${PUBLIC_URL%/}"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "build=$BUILD_NUM" >> "$GITHUB_OUTPUT"
@@ -68,35 +69,19 @@ jobs:
           flutter pub get
           flutter build apk --release --dart-define=API_BASE_URL="${{ steps.meta.outputs.public_url }}"
 
-      - name: Package ZIP with Checksum & Metadata
+      - name: Package APK-Only ZIP
         shell: bash
         run: |
           VER="${{ steps.meta.outputs.version }}"
-          BUILD="${{ steps.meta.outputs.build }}"
-          URL="${{ steps.meta.outputs.public_url }}"
           APK_NAME="smart-attendance-v${VER}.apk"
           ZIP_NAME="smart-attendance-android-v${VER}.zip"
           mkdir -p dist/_stage
           cp build/app/outputs/flutter-apk/app-release.apk "dist/_stage/${APK_NAME}"
-          APK_SHA=$(sha256sum "dist/_stage/${APK_NAME}" | awk '{print $1}')
-          echo "${APK_SHA}  ${APK_NAME}" > dist/_stage/SHA256SUMS.txt
-          cat <<EOF > dist/_stage/version.json
-          {
-            "appName": "Smart Attendance",
-            "version": "${VER}",
-            "buildNumber": ${BUILD},
-            "builtAtUtc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
-            "minimumAndroidVersion": "6.0 (API 23)",
-            "minimumAppVersion": "${VER}",
-            "publicAppUrl": "${URL}",
-            "apiBaseUrl": "${URL}",
-            "apkFileName": "${APK_NAME}",
-            "apkIncluded": true,
-            "apkSha256": "${APK_SHA}"
-          }
-          EOF
-          (cd dist/_stage && zip -r "../${ZIP_NAME}" .)
+          (cd dist/_stage && zip -r "../${ZIP_NAME}" "${APK_NAME}")
           rm -rf dist/_stage
+          ZIP_SHA=$(sha256sum "dist/${ZIP_NAME}" | awk '{print $1}')
+          ZIP_SIZE=$(wc -c < "dist/${ZIP_NAME}")
+          echo "Packaged ${ZIP_NAME} (${ZIP_SIZE} bytes, SHA-256: ${ZIP_SHA})"
 
       - name: Upload Android Distribution ZIP
         uses: actions/upload-artifact@v4

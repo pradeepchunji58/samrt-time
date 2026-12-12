@@ -45,7 +45,6 @@ interface DailyMetricRow {
 function useDailySummaryMetrics(user: Principal, employees: EmployeeDTO[], workSites: WorkSite[], selfOnly = false) {
   const [yearMonth, setYearMonth] = useState(() => new Date().toISOString().slice(0, 7));
   const [siteFilter, setSiteFilter] = useState('');
-  const [search, setSearch] = useState('');
   const [summaries, setSummaries] = useState<DailySummaryDTO[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -73,7 +72,6 @@ function useDailySummaryMetrics(user: Principal, employees: EmployeeDTO[], workS
   const rows = useMemo<DailyMetricRow[]>(() => {
     const empByUserId = new Map(employees.map((e) => [e.userId, e]));
     const siteById = new Map(workSites.map((w) => [w.id, w]));
-    const q = search.trim().toLowerCase();
 
     return summaries
       .map((summary) => {
@@ -90,26 +88,15 @@ function useDailySummaryMetrics(user: Principal, employees: EmployeeDTO[], workS
           workSiteName: siteName,
         };
       })
-      .filter((r) => {
-        if (siteFilter && r.workSiteId !== siteFilter) return false;
-        if (q) {
-          return (
-            r.employeeName.toLowerCase().includes(q) ||
-            r.employeeCode.toLowerCase().includes(q) ||
-            r.department.toLowerCase().includes(q) ||
-            r.workSiteName.toLowerCase().includes(q)
-          );
-        }
-        return true;
-      });
-  }, [summaries, employees, workSites, siteFilter, search, user.userId, user.fullName]);
+      .filter((r) => !siteFilter || r.workSiteId === siteFilter);
+  }, [summaries, employees, workSites, siteFilter, user.userId, user.fullName]);
 
-  return { yearMonth, setYearMonth, siteFilter, setSiteFilter, search, setSearch, rows, loading, error, reload: load };
+  return { yearMonth, setYearMonth, siteFilter, setSiteFilter, rows, loading, error, reload: load };
 }
 
 export function LateArrivalsPage({ lang, user, company, employees, workSites }: AnalyticsProps) {
   const t = translations[lang];
-  const { yearMonth, setYearMonth, siteFilter, setSiteFilter, search, setSearch, rows, loading, error } =
+  const { yearMonth, setYearMonth, siteFilter, setSiteFilter, rows, loading, error } =
     useDailySummaryMetrics(user, employees, workSites);
 
   const lateRows = useMemo(
@@ -121,10 +108,22 @@ export function LateArrivalsPage({ lang, user, company, employees, workSites }: 
   );
 
   const columns: Column<DailyMetricRow>[] = [
-    { key: 'date', header: 'Date', render: (r) => <span className={pagesStyles.monoCell}>{r.summary.workDateLocal}</span> },
+    {
+      key: 'date',
+      header: 'Date',
+      sortType: 'date',
+      sortValue: (r) => r.summary.workDateLocal,
+      filterType: 'date',
+      filterValue: (r) => r.summary.workDateLocal,
+      render: (r) => <span className={pagesStyles.monoCell}>{r.summary.workDateLocal}</span>,
+    },
     {
       key: 'emp',
       header: t.employee,
+      sortValue: (r) => r.employeeName,
+      filterType: 'text',
+      filterValue: (r) => `${r.employeeName} ${r.employeeCode} ${r.department}`,
+      searchValue: (r) => `${r.employeeName} ${r.employeeCode} ${r.department}`,
       render: (r) => (
         <div>
           <div>{r.employeeName}</div>
@@ -132,22 +131,32 @@ export function LateArrivalsPage({ lang, user, company, employees, workSites }: 
         </div>
       ),
     },
-    { key: 'site', header: t.site, render: (r) => r.workSiteName },
+    { key: 'site', header: t.site, filterType: 'select', render: (r) => r.workSiteName },
     {
       key: 'late',
       header: 'Late (min)',
       numeric: true,
+      sortType: 'number',
+      sortValue: (r) => r.summary.lateMinutes,
+      filterType: 'text',
+      filterValue: (r) => `${r.summary.lateMinutes}m`,
       render: (r) => <span className={pagesStyles.monoCell}>{r.summary.lateMinutes}m</span>,
     },
     {
       key: 'worked',
       header: 'Worked (min)',
       numeric: true,
+      sortType: 'number',
+      sortValue: (r) => r.summary.workedMinutes,
+      filterType: 'text',
+      filterValue: (r) => `${r.summary.workedMinutes}m`,
       render: (r) => <span className={pagesStyles.monoCell}>{r.summary.workedMinutes}m</span>,
     },
     {
       key: 'status',
       header: t.status,
+      filterType: 'select',
+      filterValue: (r) => r.summary.status,
       render: (r) => <StatusText tone="warning" label={r.summary.status} />,
     },
   ];
@@ -193,23 +202,25 @@ export function LateArrivalsPage({ lang, user, company, employees, workSites }: 
               </option>
             ))}
           </SelectField>
-          <input
-            type="search"
-            className={pagesStyles.searchInput}
-            placeholder={t.employee}
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
         </div>
       </div>
-      <Table columns={columns} rows={lateRows} rowKey={(r) => r.summary.id} loading={loading} loadingText={t.loading} emptyText={t.emptyState} />
+      <Table
+        tableId="analytics-late"
+        userId={user.userId}
+        columns={columns}
+        rows={lateRows}
+        rowKey={(r) => r.summary.id}
+        loading={loading}
+        loadingText={t.loading}
+        emptyText={t.emptyState}
+      />
     </Card>
   );
 }
 
 export function EarlyDeparturesPage({ lang, user, company, employees, workSites }: AnalyticsProps) {
   const t = translations[lang];
-  const { yearMonth, setYearMonth, siteFilter, setSiteFilter, search, setSearch, rows, loading, error } =
+  const { yearMonth, setYearMonth, siteFilter, setSiteFilter, rows, loading, error } =
     useDailySummaryMetrics(user, employees, workSites);
 
   const earlyRows = useMemo(
@@ -221,10 +232,22 @@ export function EarlyDeparturesPage({ lang, user, company, employees, workSites 
   );
 
   const columns: Column<DailyMetricRow>[] = [
-    { key: 'date', header: 'Date', render: (r) => <span className={pagesStyles.monoCell}>{r.summary.workDateLocal}</span> },
+    {
+      key: 'date',
+      header: 'Date',
+      sortType: 'date',
+      sortValue: (r) => r.summary.workDateLocal,
+      filterType: 'date',
+      filterValue: (r) => r.summary.workDateLocal,
+      render: (r) => <span className={pagesStyles.monoCell}>{r.summary.workDateLocal}</span>,
+    },
     {
       key: 'emp',
       header: t.employee,
+      sortValue: (r) => r.employeeName,
+      filterType: 'text',
+      filterValue: (r) => `${r.employeeName} ${r.employeeCode} ${r.department}`,
+      searchValue: (r) => `${r.employeeName} ${r.employeeCode} ${r.department}`,
       render: (r) => (
         <div>
           <div>{r.employeeName}</div>
@@ -232,22 +255,32 @@ export function EarlyDeparturesPage({ lang, user, company, employees, workSites 
         </div>
       ),
     },
-    { key: 'site', header: t.site, render: (r) => r.workSiteName },
+    { key: 'site', header: t.site, filterType: 'select', render: (r) => r.workSiteName },
     {
       key: 'early',
       header: 'Early Leave (min)',
       numeric: true,
+      sortType: 'number',
+      sortValue: (r) => r.summary.earlyLeaveMinutes,
+      filterType: 'text',
+      filterValue: (r) => `${r.summary.earlyLeaveMinutes}m`,
       render: (r) => <span className={pagesStyles.monoCell}>{r.summary.earlyLeaveMinutes}m</span>,
     },
     {
       key: 'worked',
       header: 'Worked (min)',
       numeric: true,
+      sortType: 'number',
+      sortValue: (r) => r.summary.workedMinutes,
+      filterType: 'text',
+      filterValue: (r) => `${r.summary.workedMinutes}m`,
       render: (r) => <span className={pagesStyles.monoCell}>{r.summary.workedMinutes}m</span>,
     },
     {
       key: 'status',
       header: t.status,
+      filterType: 'select',
+      filterValue: (r) => r.summary.status,
       render: (r) => <StatusText tone="warning" label={r.summary.status} />,
     },
   ];
@@ -293,16 +326,18 @@ export function EarlyDeparturesPage({ lang, user, company, employees, workSites 
               </option>
             ))}
           </SelectField>
-          <input
-            type="search"
-            className={pagesStyles.searchInput}
-            placeholder={t.employee}
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
         </div>
       </div>
-      <Table columns={columns} rows={earlyRows} rowKey={(r) => r.summary.id} loading={loading} loadingText={t.loading} emptyText={t.emptyState} />
+      <Table
+        tableId="analytics-early"
+        userId={user.userId}
+        columns={columns}
+        rows={earlyRows}
+        rowKey={(r) => r.summary.id}
+        loading={loading}
+        loadingText={t.loading}
+        emptyText={t.emptyState}
+      />
     </Card>
   );
 }
@@ -323,7 +358,7 @@ interface MonthlyAggregateRow {
 
 export function MonthlySummaryPage({ lang, user, company, employees, workSites }: AnalyticsProps) {
   const t = translations[lang];
-  const { yearMonth, setYearMonth, siteFilter, setSiteFilter, search, setSearch, rows, loading, error } =
+  const { yearMonth, setYearMonth, siteFilter, setSiteFilter, rows, loading, error } =
     useDailySummaryMetrics(user, employees, workSites);
 
   const aggregated = useMemo<MonthlyAggregateRow[]>(() => {
@@ -357,6 +392,10 @@ export function MonthlySummaryPage({ lang, user, company, employees, workSites }
     {
       key: 'emp',
       header: t.employee,
+      sortValue: (r) => r.employeeName,
+      filterType: 'text',
+      filterValue: (r) => `${r.employeeName} ${r.employeeCode} ${r.department}`,
+      searchValue: (r) => `${r.employeeName} ${r.employeeCode} ${r.department}`,
       render: (r) => (
         <div>
           <div>{r.employeeName}</div>
@@ -364,21 +403,25 @@ export function MonthlySummaryPage({ lang, user, company, employees, workSites }
         </div>
       ),
     },
-    { key: 'site', header: t.site, render: (r) => r.workSiteName },
-    { key: 'days', header: 'Days', numeric: true, render: (r) => <span className={pagesStyles.monoCell}>{r.daysRecorded}</span> },
-    { key: 'present', header: 'Present', numeric: true, render: (r) => <span className={pagesStyles.monoCell}>{r.presentDays}</span> },
-    { key: 'late', header: 'Late', numeric: true, render: (r) => <span className={pagesStyles.monoCell}>{r.lateDays}</span> },
-    { key: 'early', header: 'Early', numeric: true, render: (r) => <span className={pagesStyles.monoCell}>{r.earlyDays}</span> },
+    { key: 'site', header: t.site, filterType: 'select', render: (r) => r.workSiteName },
+    { key: 'days', header: 'Days', numeric: true, sortType: 'number', sortValue: (r) => r.daysRecorded, render: (r) => <span className={pagesStyles.monoCell}>{r.daysRecorded}</span> },
+    { key: 'present', header: 'Present', numeric: true, sortType: 'number', sortValue: (r) => r.presentDays, render: (r) => <span className={pagesStyles.monoCell}>{r.presentDays}</span> },
+    { key: 'late', header: 'Late', numeric: true, sortType: 'number', sortValue: (r) => r.lateDays, render: (r) => <span className={pagesStyles.monoCell}>{r.lateDays}</span> },
+    { key: 'early', header: 'Early', numeric: true, sortType: 'number', sortValue: (r) => r.earlyDays, render: (r) => <span className={pagesStyles.monoCell}>{r.earlyDays}</span> },
     {
       key: 'hours',
       header: 'Worked Hrs',
       numeric: true,
+      sortType: 'number',
+      sortValue: (r) => r.workedMinutes,
       render: (r) => <span className={pagesStyles.monoCell}>{(r.workedMinutes / 60).toFixed(1)}h</span>,
     },
     {
       key: 'ot',
       header: 'Overtime Hrs',
       numeric: true,
+      sortType: 'number',
+      sortValue: (r) => r.overtimeMinutes,
       render: (r) => <span className={pagesStyles.monoCell}>{(r.overtimeMinutes / 60).toFixed(1)}h</span>,
     },
   ];
@@ -426,23 +469,25 @@ export function MonthlySummaryPage({ lang, user, company, employees, workSites }
               </option>
             ))}
           </SelectField>
-          <input
-            type="search"
-            className={pagesStyles.searchInput}
-            placeholder={t.employee}
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
         </div>
       </div>
-      <Table columns={columns} rows={aggregated} rowKey={(r) => r.employeeId} loading={loading} loadingText={t.loading} emptyText={t.emptyState} />
+      <Table
+        tableId="analytics-monthly"
+        userId={user.userId}
+        columns={columns}
+        rows={aggregated}
+        rowKey={(r) => r.employeeId}
+        loading={loading}
+        loadingText={t.loading}
+        emptyText={t.emptyState}
+      />
     </Card>
   );
 }
 
 export function TimesheetsPage({ lang, user, company, employees, workSites }: AnalyticsProps) {
   const t = translations[lang];
-  const { yearMonth, setYearMonth, siteFilter, setSiteFilter, search, setSearch, rows, loading, error } =
+  const { yearMonth, setYearMonth, siteFilter, setSiteFilter, rows, loading, error } =
     useDailySummaryMetrics(user, employees, workSites, user.role === 'Employee');
 
   const sorted = useMemo(
@@ -451,24 +496,38 @@ export function TimesheetsPage({ lang, user, company, employees, workSites }: An
   );
 
   const columns: Column<DailyMetricRow>[] = [
-    { key: 'date', header: 'Date', render: (r) => <span className={pagesStyles.monoCell}>{r.summary.workDateLocal}</span> },
+    {
+      key: 'date',
+      header: 'Date',
+      sortType: 'date',
+      sortValue: (r) => r.summary.workDateLocal,
+      filterType: 'date',
+      filterValue: (r) => r.summary.workDateLocal,
+      render: (r) => <span className={pagesStyles.monoCell}>{r.summary.workDateLocal}</span>,
+    },
     { key: 'emp', header: t.employee, render: (r) => r.employeeName },
-    { key: 'site', header: t.site, render: (r) => r.workSiteName },
+    { key: 'site', header: t.site, filterType: 'select', render: (r) => r.workSiteName },
     {
       key: 'hrs',
       header: 'Regular (h)',
       numeric: true,
+      sortType: 'number',
+      sortValue: (r) => r.summary.workedMinutes,
       render: (r) => <span className={pagesStyles.monoCell}>{(r.summary.workedMinutes / 60).toFixed(2)}h</span>,
     },
     {
       key: 'ot',
       header: 'OT (h)',
       numeric: true,
+      sortType: 'number',
+      sortValue: (r) => r.summary.overtimeMinutes,
       render: (r) => <span className={pagesStyles.monoCell}>{(r.summary.overtimeMinutes / 60).toFixed(2)}h</span>,
     },
     {
       key: 'st',
       header: t.status,
+      filterType: 'select',
+      filterValue: (r) => r.summary.status,
       render: (r) => (
         <StatusText
           tone={r.summary.status === 'Present' ? 'success' : r.summary.status === 'MissingPunch' ? 'danger' : 'warning'}
@@ -510,27 +569,27 @@ export function TimesheetsPage({ lang, user, company, employees, workSites }: An
         <div className={pagesStyles.toolbarGroup}>
           <TextField id="ts-ym" type="month" label="Month" value={yearMonth} onChange={(e) => setYearMonth(e.target.value)} />
           {user.role !== 'Employee' && (
-            <>
-              <SelectField id="ts-site" label={t.site} value={siteFilter} onChange={(e) => setSiteFilter(e.target.value)}>
-                <option value="">{t.filterAll}</option>
-                {workSites.map((w) => (
-                  <option key={w.id} value={w.id}>
-                    {w.name}
-                  </option>
-                ))}
-              </SelectField>
-              <input
-                type="search"
-                className={pagesStyles.searchInput}
-                placeholder={t.employee}
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-              />
-            </>
+            <SelectField id="ts-site" label={t.site} value={siteFilter} onChange={(e) => setSiteFilter(e.target.value)}>
+              <option value="">{t.filterAll}</option>
+              {workSites.map((w) => (
+                <option key={w.id} value={w.id}>
+                  {w.name}
+                </option>
+              ))}
+            </SelectField>
           )}
         </div>
       </div>
-      <Table columns={columns} rows={sorted} rowKey={(r) => r.summary.id} loading={loading} loadingText={t.loading} emptyText={t.emptyState} />
+      <Table
+        tableId="analytics-timesheets"
+        userId={user.userId}
+        columns={columns}
+        rows={sorted}
+        rowKey={(r) => r.summary.id}
+        loading={loading}
+        loadingText={t.loading}
+        emptyText={t.emptyState}
+      />
     </Card>
   );
 }

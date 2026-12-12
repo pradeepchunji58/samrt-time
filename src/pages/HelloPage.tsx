@@ -17,9 +17,10 @@ interface Greeting {
 
 interface Props {
   lang: Lang;
+  userId?: string;
 }
 
-export function HelloPage({ lang }: Props) {
+export function HelloPage({ lang, userId }: Props) {
   const t = translations[lang];
   const [items, setItems] = useState<Greeting[]>([]);
   const [message, setMessage] = useState('');
@@ -56,9 +57,32 @@ export function HelloPage({ lang }: Props) {
   }
 
   const columns: Column<Greeting>[] = [
-    { key: 'msg', header: t.helloMessageLabel, render: (g) => g.message },
-    { key: 'by', header: t.actor, render: (g) => g.createdBy },
-    { key: 'at', header: t.occurredAt, render: (g) => <span className={styles.monoCell}>{formatUtcTimestamp(g.createdAtUtc)}</span> },
+    {
+      key: 'msg',
+      header: t.helloMessageLabel,
+      sortType: 'text',
+      filterType: 'text',
+      sortValue: (g) => g.message,
+      filterValue: (g) => g.message,
+      render: (g) => g.message,
+    },
+    {
+      key: 'by',
+      header: t.actor,
+      sortType: 'text',
+      filterType: 'select',
+      sortValue: (g) => g.createdBy,
+      filterValue: (g) => g.createdBy,
+      render: (g) => g.createdBy,
+    },
+    {
+      key: 'at',
+      header: t.occurredAt,
+      sortType: 'date',
+      filterType: 'date',
+      sortValue: (g) => g.createdAtUtc,
+      render: (g) => <span className={styles.monoCell}>{formatUtcTimestamp(g.createdAtUtc)}</span>,
+    },
   ];
 
   return (
@@ -77,6 +101,8 @@ export function HelloPage({ lang }: Props) {
         <Button type="submit">{t.helloSendPing}</Button>
       </form>
       <Table
+        tableId="hello-messages"
+        userId={userId}
         columns={columns}
         rows={items}
         rowKey={(g) => g.id}

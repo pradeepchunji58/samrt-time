@@ -8,9 +8,10 @@ import express from 'express';
 import { FieldCipher, uuidv7 } from '../crypto.ts';
 import { createAppContext, seedModuleSampleData } from '../app-context.ts';
 import { LocalFileStorage } from '../modules/onboarding.ts';
+import { buildZipBuffer, inspectZipArchive } from '../modules/zip-builder.ts';
 import { createMobileRouter } from '../routes/mobile-router.ts';
 import { createModulesRouter, type RequestWithAuth } from '../routes/modules-router.ts';
-import { ServerConfigStore } from '../server-config.ts';
+import { DEFAULT_PUBLIC_APP_URL, ServerConfigStore } from '../server-config.ts';
 import {
   ALL_DEFAULT_MODULES,
   DEMO_COMPANY_CODE,
@@ -27,15 +28,16 @@ interface E1E5Harness {
   store: MemoryStore;
   ctx: ReturnType<typeof createAppContext>;
   tmpDir: string;
-  close: () => Promise<void>;
+  close: (preserveTmpDir?: boolean) => Promise<void>;
 }
 
-async function createE1E5Harness(): Promise<E1E5Harness> {
-  const store = new MemoryStore();
+async function createE1E5Harness(existingTmpDir?: string): Promise<E1E5Harness> {
+  const tmpDir = existingTmpDir || fs.mkdtempSync(path.join(os.tmpdir(), 'smart-time-e1e5-'));
+  const companiesPath = path.join(tmpDir, 'companies.json');
+  const store = new MemoryStore(companiesPath);
   const cipher = new FieldCipher(Buffer.alloc(32, 17), Buffer.alloc(32, 29));
   await ensureDefaultAdminSeed(store, cipher);
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'smart-time-e1e5-'));
   const serverConfig = new ServerConfigStore(path.join(tmpDir, 'server-config.json'), cipher);
   const ctx = createAppContext(() => store, cipher, {
     geofenceFilePath: path.join(tmpDir, 'geofence-zones.json'),
@@ -135,9 +137,11 @@ async function createE1E5Harness(): Promise<E1E5Harness> {
     store,
     ctx,
     tmpDir,
-    close: async () => {
+    close: async (preserveTmpDir = false) => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      if (!preserveTmpDir) {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
     },
   };
 }
@@ -160,102 +164,229 @@ function makeCompanyForRouteTest() {
   };
 }
 
-test('TASK E1: Hosted PUBLIC_APP_URL packaging writes valid ZIP archive and downloadable endpoint', async () => {
+test('TASK E1 / E1b: Default PUBLIC_APP_URL, SuperAdmin APK-only ZIP upload, retention, make-current, download counting, fallback & restart persistence', async () => {
   const h = await createE1E5Harness();
   const appEnvPath = path.resolve(process.cwd(), 'mobile/app.env');
-  const distDir = path.resolve(process.cwd(), 'mobile/dist');
-  const dlDir = path.resolve(process.cwd(), 'server/downloads');
+  const publicDownloadsDir = path.resolve(process.cwd(), 'public/downloads');
   const prevAppEnv = fs.existsSync(appEnvPath) ? fs.readFileSync(appEnvPath, 'utf8') : null;
-  const distExistsBefore = fs.existsSync(distDir);
-  const dlExistsBefore = fs.existsSync(dlDir);
+  const publicDownloadsExisted = fs.existsSync(publicDownloadsDir);
+  const tempFallbackZipPath = path.join(publicDownloadsDir, 'smart-attendance-android-v0.9.9.zip');
+
   try {
     const demoCo = await h.store.findCompanyByCode(DEMO_COMPANY_CODE);
     assert.ok(demoCo);
-    const adminUser = await h.store.findUserByCompanyIdentifier(demoCo.id, 'ADMIN');
-    assert.ok(adminUser);
+    const allUsers = (await h.store.exportAllCollections()).users ?? [];
+    const superAdminUser = allUsers.find((u) => u.role === 'SuperAdmin') as
+      | (Awaited<ReturnType<typeof h.store.findUserByCompanyIdentifier>> & NonNullable<unknown>)
+      | undefined;
+    assert.ok(superAdminUser, 'Expected seeded SuperAdmin user');
+    const companyAdminUser = await h.store.findUserByCompanyIdentifier(demoCo.id, 'ADMIN');
+    assert.ok(companyAdminUser);
 
     const adminSession = h.ctx.sessions.createWorkspaceSession({
-      user: adminUser,
+      user: superAdminUser,
       userAgent: 'test',
       ipAddress: '127.0.0.1',
     });
 
-    // Reject invalid URL
-    const badRes = await fetch(`${h.baseUrl}/api/v1/mobile/package`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${adminSession.rawToken}`,
-      },
-      body: JSON.stringify({ publicAppUrl: 'ftp://invalid-scheme' }),
+    // Non-SuperAdmin (CompanyAdmin) cannot access Settings > Mobile Application release APIs
+    const caSession = h.ctx.sessions.createWorkspaceSession({
+      user: companyAdminUser,
+      userAgent: 'test',
+      ipAddress: '127.0.0.1',
     });
-    assert.equal(badRes.status, 400);
-    const badJson = (await badRes.json()) as { code: string };
-    assert.equal(badJson.code, 'INVALID_PUBLIC_URL');
+    const forbiddenRes = await fetch(`${h.baseUrl}/api/v1/mobile/releases`, {
+      headers: { Authorization: `Bearer ${caSession.rawToken}` },
+    });
+    assert.equal(forbiddenRes.status, 403);
 
-    // Valid hosted URL build
-    const hostedUrl = 'https://attendance.acme.example.com/';
-    const buildRes = await fetch(`${h.baseUrl}/api/v1/mobile/package`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${adminSession.rawToken}`,
-      },
-      body: JSON.stringify({ publicAppUrl: hostedUrl }),
-    });
-    assert.equal(buildRes.status, 200);
-    const buildJson = (await buildRes.json()) as {
-      ok: boolean;
+    // 1. Default PUBLIC_APP_URL is https://tdc-work.ai.studio and no package ready initially
+    const initialInfoRes = await fetch(`${h.baseUrl}/api/v1/mobile/app-info`);
+    assert.equal(initialInfoRes.status, 200);
+    const initialInfo = (await initialInfoRes.json()) as {
       publicAppUrl: string;
-      downloadUrl: string;
-      packageInfo: { zipFileName: string; sha256: string; sizeBytes: number };
-    };
-    assert.equal(buildJson.ok, true);
-    assert.equal(buildJson.publicAppUrl, 'https://attendance.acme.example.com');
-    assert.equal(buildJson.downloadUrl, 'https://attendance.acme.example.com/api/v1/mobile/download');
-    assert.match(buildJson.packageInfo.zipFileName, /^smart-attendance-android-v.+\.zip$/);
-
-    // Confirm mobile/app.env received the updated URL
-    const appEnv = fs.readFileSync(appEnvPath, 'utf8');
-    assert.ok(appEnv.includes('PUBLIC_APP_URL=https://attendance.acme.example.com'));
-    assert.ok(appEnv.includes('API_BASE_URL=https://attendance.acme.example.com'));
-
-    // GET /app-info reflects packageReady + publicAppUrl
-    const infoRes = await fetch(`${h.baseUrl}/api/v1/mobile/app-info`);
-    assert.equal(infoRes.status, 200);
-    const infoJson = (await infoRes.json()) as {
       packageReady: boolean;
-      publicAppUrl: string;
-      packageInfo: { zipFileName: string } | null;
+      downloadCount: number;
     };
-    assert.equal(infoJson.packageReady, true);
-    assert.equal(infoJson.publicAppUrl, 'https://attendance.acme.example.com');
-    assert.equal(infoJson.packageInfo?.zipFileName, buildJson.packageInfo.zipFileName);
+    assert.equal(initialInfo.publicAppUrl, DEFAULT_PUBLIC_APP_URL);
+    assert.equal(initialInfo.publicAppUrl, 'https://tdc-work.ai.studio');
+    assert.equal(initialInfo.packageReady, false);
 
-    // GET /download serves valid PKZIP stream with embedded files
-    const dlRes = await fetch(`${h.baseUrl}/api/v1/mobile/download`);
-    assert.equal(dlRes.status, 200);
-    assert.equal(dlRes.headers.get('content-type'), 'application/zip');
-    const buf = Buffer.from(await dlRes.arrayBuffer());
-    assert.equal(buf[0], 0x50); // 'P'
-    assert.equal(buf[1], 0x4b); // 'K'
-    assert.ok(buf.includes('version.json'));
-    assert.ok(buf.includes('app-config.json'));
-    assert.ok(buf.includes('INSTALL_README.md'));
-    assert.ok(buf.includes('SHA256SUMS.txt'));
+    // 2. public/downloads fallback detection when no uploaded release exists
+    fs.mkdirSync(publicDownloadsDir, { recursive: true });
+    const fallbackApkZip = buildZipBuffer([
+      { name: 'smart-attendance-v0.9.9.apk', content: Buffer.from('PK_FAKE_APK_FALLBACK_099') },
+    ]);
+    fs.writeFileSync(tempFallbackZipPath, fallbackApkZip);
+
+    const fallbackInfoRes = await fetch(`${h.baseUrl}/api/v1/mobile/app-info`);
+    assert.equal(fallbackInfoRes.status, 200);
+    const fallbackInfo = (await fallbackInfoRes.json()) as {
+      packageReady: boolean;
+      source: string;
+      version: string;
+      packageInfo: { zipFileName: string; apkFileName: string } | null;
+    };
+    assert.equal(fallbackInfo.packageReady, true);
+    assert.equal(fallbackInfo.source, 'public_downloads');
+    assert.equal(fallbackInfo.version, '0.9.9');
+
+    const fallbackDlRes = await fetch(`${h.baseUrl}/api/v1/mobile/download`);
+    assert.equal(fallbackDlRes.status, 200);
+    const fallbackDlZip = inspectZipArchive(Buffer.from(await fallbackDlRes.arrayBuffer()));
+    assert.equal(fallbackDlZip.valid, true);
+    assert.equal(fallbackDlZip.entries.length, 1);
+    assert.equal(fallbackDlZip.entries[0].name, 'smart-attendance-v0.9.9.apk');
+
+    // Remove fallback file so vault upload workflow takes over cleanly
+    fs.rmSync(tempFallbackZipPath, { force: true });
+
+    // 3. Reject invalid archives (multi-file zip or zero-APK zip)
+    const multiFileZip = buildZipBuffer([
+      { name: 'smart-attendance-v1.0.0.apk', content: Buffer.from('FAKEAPK1') },
+      { name: 'INSTALL_README.md', content: 'not allowed' },
+    ]);
+    const rejectMultiRes = await fetch(`${h.baseUrl}/api/v1/mobile/releases/upload`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/zip',
+        'X-File-Name': 'smart-attendance-android-v1.0.0.zip',
+        Authorization: `Bearer ${adminSession.rawToken}`,
+      },
+      body: new Uint8Array(multiFileZip),
+    });
+    assert.equal(rejectMultiRes.status, 400);
+    const rejectMultiJson = (await rejectMultiRes.json()) as { code: string };
+    assert.equal(rejectMultiJson.code, 'INVALID_APK_ZIP');
+
+    const noApkZip = buildZipBuffer([{ name: 'version.json', content: '{}' }]);
+    const rejectNoApkRes = await fetch(`${h.baseUrl}/api/v1/mobile/releases/upload`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/zip',
+        'X-File-Name': 'bad-v1.0.0.zip',
+        Authorization: `Bearer ${adminSession.rawToken}`,
+      },
+      body: new Uint8Array(noApkZip),
+    });
+    assert.equal(rejectNoApkRes.status, 400);
+
+    // 4. Upload 5 APK-only ZIPs -> retains current + previous 3 releases (max 4)
+    const uploadedIds: Record<string, string> = {};
+    for (const ver of ['1.0.0', '1.1.0', '1.2.0', '1.3.0', '1.4.0']) {
+      const zipBuf = buildZipBuffer([
+        { name: `smart-attendance-v${ver}.apk`, content: Buffer.from(`ANDROID_APK_BINARY_${ver}`) },
+      ]);
+      const upRes = await fetch(`${h.baseUrl}/api/v1/mobile/releases/upload`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/zip',
+          'X-File-Name': `smart-attendance-android-v${ver}.zip`,
+          Authorization: `Bearer ${adminSession.rawToken}`,
+        },
+        body: new Uint8Array(zipBuf),
+      });
+      assert.equal(upRes.status, 201);
+      const upJson = (await upRes.json()) as {
+        ok: boolean;
+        release: { id: string; version: string; sha256: string; isCurrent: boolean };
+        releases: Array<{ id: string; version: string }>;
+        storage: { externalProviderConfigured: boolean; fallbackFolder: string };
+      };
+      assert.equal(upJson.ok, true);
+      assert.equal(upJson.release.version, ver);
+      assert.equal(upJson.release.isCurrent, true);
+      assert.equal(upJson.storage.externalProviderConfigured, false);
+      assert.equal(upJson.storage.fallbackFolder, 'public/downloads');
+      uploadedIds[ver] = upJson.release.id;
+    }
+
+    const listRes = await fetch(`${h.baseUrl}/api/v1/mobile/releases`, {
+      headers: { Authorization: `Bearer ${adminSession.rawToken}` },
+    });
+    assert.equal(listRes.status, 200);
+    const listJson = (await listRes.json()) as {
+      releases: Array<{ id: string; version: string; isCurrent: boolean }>;
+      currentRelease: { version: string } | null;
+    };
+    assert.equal(listJson.releases.length, 4);
+    assert.deepEqual(
+      listJson.releases.map((r) => r.version),
+      ['1.4.0', '1.3.0', '1.2.0', '1.1.0'],
+    );
+    assert.equal(listJson.currentRelease?.version, '1.4.0');
+
+    // 5. Make v1.2.0 current
+    const switchRes = await fetch(
+      `${h.baseUrl}/api/v1/mobile/releases/${encodeURIComponent(uploadedIds['1.2.0'])}/make-current`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminSession.rawToken}` },
+      },
+    );
+    assert.equal(switchRes.status, 200);
+
+    // 6. Unauthenticated download streams APK-only ZIP & increments DB count
+    const dlRes1 = await fetch(`${h.baseUrl}/api/v1/mobile/download`);
+    assert.equal(dlRes1.status, 200);
+    assert.equal(dlRes1.headers.get('content-type'), 'application/zip');
+    const dlBuf1 = Buffer.from(await dlRes1.arrayBuffer());
+    const dlZip1 = inspectZipArchive(dlBuf1);
+    assert.equal(dlZip1.valid, true);
+    assert.equal(dlZip1.entries.length, 1);
+    assert.equal(dlZip1.entries[0].name, 'smart-attendance-v1.2.0.apk');
+    assert.equal(dlBuf1.includes('version.json'), false);
+    assert.equal(dlBuf1.includes('SHA256SUMS.txt'), false);
+    assert.equal(dlBuf1.includes('README'), false);
+
+    const afterDlInfo = (await (await fetch(`${h.baseUrl}/api/v1/mobile/app-info`)).json()) as {
+      version: string;
+      downloadCount: number;
+      packageInfo: { sha256: string; apkFileName: string } | null;
+    };
+    assert.equal(afterDlInfo.version, '1.2.0');
+    assert.equal(afterDlInfo.downloadCount, 1);
+
+    // 7. Survives server restart with preserved tmpDir persistence
+    const savedTmpDir = h.tmpDir;
+    await h.close(true);
+    const restarted = await createE1E5Harness(savedTmpDir);
+    try {
+      const infoAfterRestart = (await (
+        await fetch(`${restarted.baseUrl}/api/v1/mobile/app-info`)
+      ).json()) as {
+        version: string;
+        packageReady: boolean;
+        downloadCount: number;
+        packageInfo: { sha256: string } | null;
+      };
+      assert.equal(infoAfterRestart.packageReady, true);
+      assert.equal(infoAfterRestart.version, '1.2.0');
+      assert.equal(infoAfterRestart.downloadCount, 1);
+      assert.equal(infoAfterRestart.packageInfo?.sha256, afterDlInfo.packageInfo?.sha256);
+
+      const dlAfterRestart = await fetch(`${restarted.baseUrl}/api/v1/mobile/download`);
+      assert.equal(dlAfterRestart.status, 200);
+      const restartedZip = inspectZipArchive(Buffer.from(await dlAfterRestart.arrayBuffer()));
+      assert.equal(restartedZip.valid, true);
+      assert.equal(restartedZip.entries.length, 1);
+      assert.equal(restartedZip.entries[0].name, 'smart-attendance-v1.2.0.apk');
+    } finally {
+      await restarted.close(false);
+    }
   } finally {
     if (prevAppEnv === null) {
       fs.rmSync(appEnvPath, { force: true });
     } else {
       fs.writeFileSync(appEnvPath, prevAppEnv, 'utf8');
     }
-    if (!distExistsBefore && fs.existsSync(distDir)) {
-      fs.rmSync(distDir, { recursive: true, force: true });
+    fs.rmSync(tempFallbackZipPath, { force: true });
+    if (!publicDownloadsExisted && fs.existsSync(publicDownloadsDir)) {
+      fs.rmSync(publicDownloadsDir, { recursive: true, force: true });
     }
-    if (!dlExistsBefore && fs.existsSync(dlDir)) {
-      fs.rmSync(dlDir, { recursive: true, force: true });
+    if (fs.existsSync(h.tmpDir)) {
+      await h.close(false);
     }
-    await h.close();
   }
 });
 
@@ -287,6 +418,15 @@ test('TASK E3 / E4: authorizeMenuRoute allows dynamic employee detail & transfer
       company,
     }).allowed,
     false,
+  );
+  assert.equal(
+    authorizeMenuRoute({
+      rawPath: '/settings/document-vault',
+      role: 'SuperAdmin',
+      permissions: rolePermissions('SuperAdmin'),
+      company: { ...company, featureFlags: { ...company.featureFlags, documentVault: false } },
+    }).allowed,
+    true,
   );
 });
 

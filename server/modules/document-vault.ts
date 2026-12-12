@@ -31,7 +31,34 @@ export type VaultErrorCode =
   | 'VALIDATION_ERROR'
   | 'ACTIVE_PROVIDER'
   | 'TEST_REQUIRED'
-  | 'FEATURE_DISABLED';
+  | 'FEATURE_DISABLED'
+  | 'OUTSIDE_ROOT_FOLDER'
+  | 'RECONNECT_REQUIRED';
+
+export type GoogleDriveAuthMode = 'service_account' | 'oauth_personal';
+export type GoogleDriveAccessMode = 'app_files_only' | 'full_folder_access';
+
+export const GOOGLE_DRIVE_SCOPES: Record<GoogleDriveAccessMode, string> = {
+  app_files_only: 'https://www.googleapis.com/auth/drive.file',
+  full_folder_access: 'https://www.googleapis.com/auth/drive',
+};
+
+export const DEFAULT_DRIVE_SYNC_INTERVAL_MINUTES = 30;
+
+export function hasRequiredDriveScope(grantedScope: string | undefined, accessMode: GoogleDriveAccessMode): boolean {
+  if (!grantedScope || !grantedScope.trim()) return false;
+  const tokens = new Set(
+    grantedScope
+      .trim()
+      .split(/[\s,+]+/)
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+  if (accessMode === 'full_folder_access') {
+    return tokens.has(GOOGLE_DRIVE_SCOPES.full_folder_access);
+  }
+  return tokens.has(GOOGLE_DRIVE_SCOPES.app_files_only);
+}
 
 export class VaultProviderError extends Error {
   readonly code: VaultErrorCode;
@@ -77,14 +104,61 @@ export interface R2Secrets {
 }
 
 export interface GoogleDrivePublicConfig {
-  authMode: 'service_account';
-  sharedDriveId: string;
+  authMode: GoogleDriveAuthMode;
+  sharedDriveId?: string;
   rootFolderId?: string;
+  rootFolderName?: string;
+  rootFolderUrl?: string;
   serviceAccountEmail?: string;
+  accessMode?: GoogleDriveAccessMode;
+  connectedEmail?: string;
+  grantedScope?: string;
+  requiresReconnect?: boolean;
+  lastSyncedAtUtc?: string | null;
+  syncIntervalMinutes?: number;
+  autoSyncEnabled?: boolean;
+  lastSyncFilesFound?: number;
+  lastSyncUnassignedCount?: number;
 }
 
 export interface GoogleDriveSecrets {
-  serviceAccountJson: string;
+  serviceAccountJson?: string;
+  oauthAccessToken?: string;
+}
+
+export interface DriveFolderCollaboratorDTO {
+  id: string;
+  type: string;
+  role: string;
+  emailAddress?: string;
+  displayName?: string;
+}
+
+export interface GoogleDriveSharingInfoDTO {
+  authMode: GoogleDriveAuthMode;
+  accessMode: GoogleDriveAccessMode;
+  connectedEmail: string | null;
+  rootFolderId: string;
+  rootFolderName: string | null;
+  folderUrl: string | null;
+  requiresReconnect: boolean;
+  collaborators: DriveFolderCollaboratorDTO[];
+  permissionsReadable: boolean;
+  permissionsNote: string;
+}
+
+export interface UnassignedDriveFileRecord {
+  id: string;
+  companyId: string;
+  driveFileId: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  webViewLink?: string;
+  folderPath?: string;
+  rootFolderId: string;
+  modifiedAtUtc?: string;
+  discoveredAtUtc: string;
 }
 
 export interface OneDrivePublicConfig {
@@ -161,6 +235,10 @@ export interface VaultProviderSummaryDTO {
     hasServiceAccountJson?: boolean;
     serviceAccountJsonMasked?: string;
     serviceAccountEmail?: string;
+    hasOauthToken?: boolean;
+    oauthEmail?: string;
+    grantedScope?: string;
+    requiresReconnect?: boolean;
     hasClientSecret?: boolean;
     clientSecretMasked?: string;
   };
@@ -631,8 +709,8 @@ export class BuiltinFileStore implements FileStore {
     const fs = resolveLocalFileStorage(this.fileStorageSource);
     const meta = await fs.put({
       companyId: this.companyId,
-      ownerInvitationId: `employee:${input.employeeId}`,
-      purpose: 'onboarding',
+      ownerInvitationId: input.docType === 'mobile_release' ? 'system:mobile_release' : `employee:${input.employeeId}`,
+      purpose: input.docType === 'mobile_release' ? 'mobile_release' : 'onboarding',
       originalName: input.originalName,
       mimeType: input.mimeType,
       buffer: input.buffer,
@@ -880,7 +958,8 @@ export class GoogleDriveFileStore implements FileStore {
   ) {
     this.config = config;
     try {
-      const parsed = JSON.parse(secrets.serviceAccountJson) as Partial<ServiceAccountCreds>;
+      const rawJson = secrets.serviceAccountJson || '';
+      const parsed = JSON.parse(rawJson) as Partial<ServiceAccountCreds>;
       if (!parsed.client_email || !parsed.private_key) {
         throw new Error('Missing client_email or private_key');
       }
@@ -968,7 +1047,8 @@ export class GoogleDriveFileStore implements FileStore {
 
     const token = await this.getAccessToken();
     const q = `name='${name.replace(/'/g, "\\'")}' and '${parentId}' in parents and mimeType='${FOLDER_MIME}' and trashed=false`;
-    const listUrl = `${this.apiBaseUrl}/files?supportsAllDrives=true&includeItemsFromAllDrives=true&corpora=drive&driveId=${encodeURIComponent(this.config.sharedDriveId)}&fields=files(id,name)&q=${encodeURIComponent(q)}`;
+    const sharedDriveId = (this.config.sharedDriveId || '').trim();
+    const listUrl = `${this.apiBaseUrl}/files?supportsAllDrives=true&includeItemsFromAllDrives=true&corpora=drive&driveId=${encodeURIComponent(sharedDriveId)}&fields=files(id,name)&q=${encodeURIComponent(q)}`;
 
     const folderId = await withVaultRetry(
       'google_drive',
@@ -1023,7 +1103,7 @@ export class GoogleDriveFileStore implements FileStore {
   }
 
   private async ensureFolderPath(segments: string[]): Promise<string> {
-    let parentId = (this.config.rootFolderId || '').trim() || this.config.sharedDriveId.trim();
+    let parentId = (this.config.rootFolderId || '').trim() || (this.config.sharedDriveId || '').trim();
     for (const seg of segments) {
       if (!seg) continue;
       parentId = await this.ensureFolder(seg, parentId);
@@ -1135,8 +1215,9 @@ export class GoogleDriveFileStore implements FileStore {
     await withVaultRetry(
       'google_drive',
       async () => {
+        const sharedDriveId = (this.config.sharedDriveId || '').trim();
         const driveRes = await this.fetchFn(
-          `${this.apiBaseUrl}/drives/${encodeURIComponent(this.config.sharedDriveId)}?fields=id,name`,
+          `${this.apiBaseUrl}/drives/${encodeURIComponent(sharedDriveId)}?fields=id,name`,
           {
             method: 'GET',
             headers: { Authorization: `Bearer ${token}` },
@@ -1164,7 +1245,842 @@ export class GoogleDriveFileStore implements FileStore {
     );
     return {
       ok: true,
-      message: `Connected to Google Shared Drive "${this.config.sharedDriveId}" via ${this.creds.client_email}.`,
+      message: `Connected to Google Shared Drive "${this.config.sharedDriveId || ''}" via ${this.creds.client_email}.`,
+    };
+  }
+}
+
+// ============================================================================
+// Provider 3b: Personal Google Drive (OAuth 2.0, accessMode + root-folder guard)
+// ============================================================================
+
+export interface PersonalDriveListedFile {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  modifiedAtUtc?: string;
+  webViewLink?: string;
+  folderPath?: string;
+  parents: string[];
+}
+
+interface ContainmentCacheEntry {
+  inside: boolean;
+  name?: string;
+  mimeType?: string;
+  parents?: string[];
+  expiresAtMs: number;
+}
+
+const CONTAINMENT_CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_PARENT_CHAIN_DEPTH = 32;
+
+export class PersonalGoogleDriveFileStore implements FileStore {
+  readonly provider: VaultProvider = 'google_drive';
+  private readonly config: GoogleDrivePublicConfig;
+  private readonly secrets: GoogleDriveSecrets;
+  private readonly fetchFn: FetchLike;
+  private readonly apiBaseUrl: string;
+  private readonly uploadBaseUrl: string;
+  private readonly retryBaseMs?: number;
+  private readonly overrideAccessToken?: string;
+  private readonly folderCache = new Map<string, string>();
+  private readonly containmentCache = new Map<string, ContainmentCacheEntry>();
+
+  constructor(
+    config: GoogleDrivePublicConfig,
+    secrets: GoogleDriveSecrets,
+    options?: {
+      fetchFn?: FetchLike;
+      apiBaseUrl?: string;
+      uploadBaseUrl?: string;
+      retryBaseMs?: number;
+      overrideAccessToken?: string;
+    },
+  ) {
+    this.config = config;
+    this.secrets = secrets;
+    this.fetchFn = options?.fetchFn ?? ((url, init) => fetch(url, init));
+    this.apiBaseUrl = (options?.apiBaseUrl || 'https://www.googleapis.com/drive/v3').replace(/\/+$/, '');
+    this.uploadBaseUrl = (options?.uploadBaseUrl || 'https://www.googleapis.com/upload/drive/v3').replace(/\/+$/, '');
+    this.retryBaseMs = options?.retryBaseMs;
+    this.overrideAccessToken = options?.overrideAccessToken?.trim() || undefined;
+  }
+
+  getAccessMode(): GoogleDriveAccessMode {
+    return this.config.accessMode === 'full_folder_access' ? 'full_folder_access' : 'app_files_only';
+  }
+
+  getRootFolderId(): string {
+    return (this.config.rootFolderId || '').trim();
+  }
+
+  private getAccessToken(): string {
+    if (this.config.requiresReconnect && !this.overrideAccessToken) {
+      throw new VaultProviderError(
+        'Google Drive access mode changed or consent expired. Reconnect with Google before accessing Drive.',
+        {
+          code: 'RECONNECT_REQUIRED',
+          statusCode: 403,
+          provider: 'google_drive',
+        },
+      );
+    }
+    const token = this.overrideAccessToken || (this.secrets.oauthAccessToken || '').trim();
+    if (!token) {
+      throw new VaultProviderError('Connect your Google account before accessing Google Drive.', {
+        code: 'RECONNECT_REQUIRED',
+        statusCode: 401,
+        provider: 'google_drive',
+      });
+    }
+    const mode = this.getAccessMode();
+    if (!this.overrideAccessToken && !hasRequiredDriveScope(this.config.grantedScope, mode)) {
+      throw new VaultProviderError(
+        `Google Drive authorization does not match "${mode === 'full_folder_access' ? 'Full access to chosen folder' : 'App files only'}". Reconnect with Google to continue.`,
+        {
+          code: 'RECONNECT_REQUIRED',
+          statusCode: 403,
+          provider: 'google_drive',
+        },
+      );
+    }
+    return token;
+  }
+
+  getContainmentCacheSize(): number {
+    return this.containmentCache.size;
+  }
+
+  getCachedContainment(itemId: string): boolean | undefined {
+    const entry = this.containmentCache.get(itemId);
+    if (!entry) return undefined;
+    if (entry.expiresAtMs <= Date.now()) {
+      this.containmentCache.delete(itemId);
+      return undefined;
+    }
+    return entry.inside;
+  }
+
+  clearContainmentCache(): void {
+    this.containmentCache.clear();
+  }
+
+  private async fetchItemMeta(
+    itemId: string,
+    token: string,
+  ): Promise<{ id: string; name?: string; mimeType?: string; parents: string[]; trashed?: boolean; webViewLink?: string }> {
+    const res = await withVaultRetry(
+      'google_drive',
+      async () => {
+        const r = await this.fetchFn(
+          `${this.apiBaseUrl}/files/${encodeURIComponent(itemId)}?fields=id,name,mimeType,parents,trashed,webViewLink`,
+          {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${token}` },
+          },
+        );
+        if (!r.ok) {
+          const text = await r.text().catch(() => '');
+          throw mapHttpFailureToVaultError('google_drive', r.status, text, `metadata lookup (${itemId})`);
+        }
+        return r;
+      },
+      { retryBaseMs: this.retryBaseMs },
+    );
+    const data = (await res.json()) as {
+      id?: string;
+      name?: string;
+      mimeType?: string;
+      parents?: string[];
+      trashed?: boolean;
+      webViewLink?: string;
+    };
+    return {
+      id: data.id || itemId,
+      name: data.name,
+      mimeType: data.mimeType,
+      parents: Array.isArray(data.parents) ? data.parents.filter((p): p is string => typeof p === 'string' && p.length > 0) : [],
+      trashed: Boolean(data.trashed),
+      webViewLink: data.webViewLink,
+    };
+  }
+
+  /**
+   * Walks up the Google Drive parent chain to guarantee `itemId` lives strictly inside `rootFolderId`.
+   * Caches verified ancestor results cleanly to minimize redundant Drive API calls.
+   */
+  async assertInsideRootFolder(
+    itemId: string,
+    options?: { allowRootItself?: boolean },
+  ): Promise<{ id: string; name?: string; mimeType?: string; parents: string[] }> {
+    const rootFolderId = this.getRootFolderId();
+    if (!rootFolderId) {
+      throw new VaultProviderError('Root Folder ID is required for Personal Google Drive.', {
+        code: 'VALIDATION_ERROR',
+        statusCode: 400,
+        provider: 'google_drive',
+      });
+    }
+    const cleanId = (itemId || '').trim();
+    if (!cleanId) {
+      throw new VaultProviderError('Drive item ID is required.', {
+        code: 'VALIDATION_ERROR',
+        statusCode: 400,
+        provider: 'google_drive',
+      });
+    }
+
+    if (cleanId === rootFolderId) {
+      if (!options?.allowRootItself) {
+        throw new VaultProviderError('Cannot read, rename, or delete the root folder itself.', {
+          code: 'OUTSIDE_ROOT_FOLDER',
+          statusCode: 403,
+          provider: 'google_drive',
+        });
+      }
+      return { id: rootFolderId, mimeType: FOLDER_MIME, parents: [] };
+    }
+
+    const token = this.getAccessToken();
+    const now = Date.now();
+    const cached = this.containmentCache.get(cleanId);
+    if (cached && cached.expiresAtMs > now) {
+      if (!cached.inside) {
+        throw new VaultProviderError(
+          `Refused: item "${cleanId}" is outside the chosen Google Drive root folder.`,
+          {
+            code: 'OUTSIDE_ROOT_FOLDER',
+            statusCode: 403,
+            provider: 'google_drive',
+          },
+        );
+      }
+      return {
+        id: cleanId,
+        name: cached.name,
+        mimeType: cached.mimeType,
+        parents: cached.parents ?? [],
+      };
+    }
+
+    const fetchedNodes = new Map<string, { id: string; name?: string; mimeType?: string; parents: string[]; trashed?: boolean }>();
+    const queue: Array<{ id: string; depth: number }> = [{ id: cleanId, depth: 0 }];
+    const visited = new Set<string>();
+    let targetMeta: { id: string; name?: string; mimeType?: string; parents: string[]; trashed?: boolean } | null = null;
+    let foundRoot = false;
+    let unknownOrMissingTarget = false;
+
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (visited.has(current.id) || current.depth > MAX_PARENT_CHAIN_DEPTH) continue;
+      visited.add(current.id);
+
+      const nodeCache = this.containmentCache.get(current.id);
+      if (nodeCache && nodeCache.expiresAtMs > now) {
+        if (nodeCache.inside) {
+          foundRoot = true;
+          if (!targetMeta && current.id === cleanId) {
+            targetMeta = { id: cleanId, name: nodeCache.name, mimeType: nodeCache.mimeType, parents: nodeCache.parents ?? [] };
+          }
+          break;
+        }
+        continue;
+      }
+
+      let meta: { id: string; name?: string; mimeType?: string; parents: string[]; trashed?: boolean };
+      try {
+        meta = await this.fetchItemMeta(current.id, token);
+      } catch (err) {
+        if (current.id === cleanId && err instanceof VaultProviderError && err.code === 'NOT_FOUND') {
+          unknownOrMissingTarget = true;
+          break;
+        }
+        // Unreadable ancestor means we cannot confirm containment inside rootFolderId
+        continue;
+      }
+
+      if (meta.trashed) {
+        if (current.id === cleanId) {
+          this.containmentCache.set(cleanId, { inside: false, expiresAtMs: now + CONTAINMENT_CACHE_TTL_MS });
+        }
+        continue;
+      }
+
+      fetchedNodes.set(current.id, meta);
+      if (current.id === cleanId) {
+        targetMeta = meta;
+      }
+
+      if (meta.parents.includes(rootFolderId)) {
+        foundRoot = true;
+        break;
+      }
+
+      for (const pId of meta.parents) {
+        if (pId === rootFolderId) {
+          foundRoot = true;
+          break;
+        }
+        if (!visited.has(pId)) {
+          queue.push({ id: pId, depth: current.depth + 1 });
+        }
+      }
+      if (foundRoot) break;
+    }
+
+    if (unknownOrMissingTarget) {
+      throw new VaultProviderError(`Google Drive item "${cleanId}" was not found.`, {
+        code: 'NOT_FOUND',
+        statusCode: 404,
+        provider: 'google_drive',
+      });
+    }
+
+    const expiry = Date.now() + CONTAINMENT_CACHE_TTL_MS;
+    if (foundRoot) {
+      for (const [nid, nmeta] of fetchedNodes.entries()) {
+        this.containmentCache.set(nid, {
+          inside: true,
+          name: nmeta.name,
+          mimeType: nmeta.mimeType,
+          parents: nmeta.parents,
+          expiresAtMs: expiry,
+        });
+      }
+      this.containmentCache.set(cleanId, {
+        inside: true,
+        name: targetMeta?.name,
+        mimeType: targetMeta?.mimeType,
+        parents: targetMeta?.parents ?? [],
+        expiresAtMs: expiry,
+      });
+      return {
+        id: cleanId,
+        name: targetMeta?.name,
+        mimeType: targetMeta?.mimeType,
+        parents: targetMeta?.parents ?? [],
+      };
+    }
+
+    for (const [nid, nmeta] of fetchedNodes.entries()) {
+      this.containmentCache.set(nid, {
+        inside: false,
+        name: nmeta.name,
+        mimeType: nmeta.mimeType,
+        parents: nmeta.parents,
+        expiresAtMs: expiry,
+      });
+    }
+    this.containmentCache.set(cleanId, { inside: false, expiresAtMs: expiry });
+
+    throw new VaultProviderError(
+      `Refused: item "${cleanId}" is outside the chosen Google Drive root folder.`,
+      {
+        code: 'OUTSIDE_ROOT_FOLDER',
+        statusCode: 403,
+        provider: 'google_drive',
+      },
+    );
+  }
+
+  private async ensureFolder(name: string, parentId: string): Promise<string> {
+    await this.assertInsideRootFolder(parentId, { allowRootItself: true });
+    const cacheKey = `${parentId}:${name}`;
+    const cached = this.folderCache.get(cacheKey);
+    if (cached) {
+      await this.assertInsideRootFolder(cached, { allowRootItself: false });
+      return cached;
+    }
+
+    const token = this.getAccessToken();
+    const q = `name='${name.replace(/'/g, "\\'")}' and '${parentId}' in parents and mimeType='${FOLDER_MIME}' and trashed=false`;
+    const listUrl = `${this.apiBaseUrl}/files?fields=files(id,name,parents)&q=${encodeURIComponent(q)}`;
+
+    const folderId = await withVaultRetry(
+      'google_drive',
+      async () => {
+        const listRes = await this.fetchFn(listUrl, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!listRes.ok) {
+          const text = await listRes.text().catch(() => '');
+          throw mapHttpFailureToVaultError('google_drive', listRes.status, text, 'folder lookup');
+        }
+        const listData = (await listRes.json()) as { files?: Array<{ id: string; parents?: string[] }> };
+        if (listData.files && listData.files.length > 0 && listData.files[0].id) {
+          return listData.files[0].id;
+        }
+
+        const createRes = await this.fetchFn(`${this.apiBaseUrl}/files?fields=id,name,parents`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            name,
+            mimeType: FOLDER_MIME,
+            parents: [parentId],
+          }),
+        });
+        if (!createRes.ok) {
+          const text = await createRes.text().catch(() => '');
+          throw mapHttpFailureToVaultError('google_drive', createRes.status, text, 'folder create');
+        }
+        const created = (await createRes.json()) as { id?: string };
+        if (!created.id) {
+          throw new VaultProviderError('Google Drive folder creation did not return an ID.', {
+            code: 'PROVIDER_ERROR',
+            statusCode: 502,
+            provider: 'google_drive',
+          });
+        }
+        return created.id;
+      },
+      { retryBaseMs: this.retryBaseMs },
+    );
+
+    this.folderCache.set(cacheKey, folderId);
+    this.containmentCache.set(folderId, {
+      inside: true,
+      name,
+      mimeType: FOLDER_MIME,
+      parents: [parentId],
+      expiresAtMs: Date.now() + CONTAINMENT_CACHE_TTL_MS,
+    });
+    return folderId;
+  }
+
+  private async ensureFolderPath(segments: string[]): Promise<string> {
+    let parentId = this.getRootFolderId();
+    if (!parentId) {
+      throw new VaultProviderError('Root Folder ID is required for Personal Google Drive.', {
+        code: 'VALIDATION_ERROR',
+        statusCode: 400,
+        provider: 'google_drive',
+      });
+    }
+    for (const seg of segments) {
+      if (!seg) continue;
+      parentId = await this.ensureFolder(seg, parentId);
+    }
+    return parentId;
+  }
+
+  async put(input: FileStorePutInput): Promise<FileStorePutResult> {
+    const parts = input.key.split('/').filter(Boolean);
+    const fileName = parts.pop() || input.originalName;
+    const parentId = await this.ensureFolderPath(parts);
+    await this.assertInsideRootFolder(parentId, { allowRootItself: true });
+    const token = this.getAccessToken();
+
+    const boundary = `sa_vault_${crypto.randomBytes(8).toString('hex')}`;
+    const metadataJson = JSON.stringify({
+      name: fileName,
+      parents: [parentId],
+    });
+    const head = Buffer.from(
+      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadataJson}\r\n--${boundary}\r\nContent-Type: ${input.mimeType}\r\n\r\n`,
+      'utf8',
+    );
+    const tail = Buffer.from(`\r\n--${boundary}--`, 'utf8');
+    const body = Buffer.concat([head, input.buffer, tail]);
+
+    const res = await withVaultRetry(
+      'google_drive',
+      async () => {
+        const r = await this.fetchFn(
+          `${this.uploadBaseUrl}/files?uploadType=multipart&fields=id,size,parents`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': `multipart/related; boundary=${boundary}`,
+            },
+            body: new Uint8Array(body),
+          },
+        );
+        if (!r.ok) {
+          const text = await r.text().catch(() => '');
+          throw mapHttpFailureToVaultError('google_drive', r.status, text, 'file upload');
+        }
+        return r;
+      },
+      { retryBaseMs: this.retryBaseMs },
+    );
+
+    const parsed = (await res.json()) as { id?: string };
+    if (!parsed.id) {
+      throw new VaultProviderError('Google Drive upload did not return a file ID.', {
+        code: 'PROVIDER_ERROR',
+        statusCode: 502,
+        provider: 'google_drive',
+      });
+    }
+    this.containmentCache.set(parsed.id, {
+      inside: true,
+      name: fileName,
+      mimeType: input.mimeType,
+      parents: [parentId],
+      expiresAtMs: Date.now() + CONTAINMENT_CACHE_TTL_MS,
+    });
+    return {
+      providerRef: parsed.id,
+      sizeBytes: input.buffer.length,
+    };
+  }
+
+  async get(providerRef: string): Promise<Buffer> {
+    await this.assertInsideRootFolder(providerRef, { allowRootItself: false });
+    const token = this.getAccessToken();
+    const res = await withVaultRetry(
+      'google_drive',
+      async () => {
+        const r = await this.fetchFn(
+          `${this.apiBaseUrl}/files/${encodeURIComponent(providerRef)}?alt=media`,
+          {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${token}` },
+          },
+        );
+        if (!r.ok) {
+          const text = await r.text().catch(() => '');
+          throw mapHttpFailureToVaultError('google_drive', r.status, text, 'file download');
+        }
+        return r;
+      },
+      { retryBaseMs: this.retryBaseMs },
+    );
+    return Buffer.from(await res.arrayBuffer());
+  }
+
+  async delete(providerRef: string): Promise<void> {
+    await this.assertInsideRootFolder(providerRef, { allowRootItself: false });
+    const token = this.getAccessToken();
+    await withVaultRetry(
+      'google_drive',
+      async () => {
+        const r = await this.fetchFn(
+          `${this.apiBaseUrl}/files/${encodeURIComponent(providerRef)}`,
+          {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${token}` },
+          },
+        );
+        if (!r.ok) {
+          const text = await r.text().catch(() => '');
+          throw mapHttpFailureToVaultError('google_drive', r.status, text, 'file delete');
+        }
+      },
+      { retryBaseMs: this.retryBaseMs },
+    );
+    this.containmentCache.delete(providerRef);
+  }
+
+  async renameFile(fileId: string, newName: string): Promise<{ id: string; name: string }> {
+    const cleanName = String(newName || '').trim();
+    if (!cleanName) {
+      throw new VaultProviderError('New filename is required.', {
+        code: 'VALIDATION_ERROR',
+        statusCode: 400,
+        provider: 'google_drive',
+      });
+    }
+    await this.assertInsideRootFolder(fileId, { allowRootItself: false });
+    const token = this.getAccessToken();
+    const res = await withVaultRetry(
+      'google_drive',
+      async () => {
+        const r = await this.fetchFn(
+          `${this.apiBaseUrl}/files/${encodeURIComponent(fileId)}?fields=id,name,parents`,
+          {
+            method: 'PATCH',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ name: cleanName }),
+          },
+        );
+        if (!r.ok) {
+          const text = await r.text().catch(() => '');
+          throw mapHttpFailureToVaultError('google_drive', r.status, text, 'file rename');
+        }
+        return r;
+      },
+      { retryBaseMs: this.retryBaseMs },
+    );
+    const updated = (await res.json()) as { id?: string; name?: string; parents?: string[] };
+    const cached = this.containmentCache.get(fileId);
+    if (cached) {
+      this.containmentCache.set(fileId, { ...cached, name: updated.name || cleanName });
+    }
+    return { id: updated.id || fileId, name: updated.name || cleanName };
+  }
+
+  async listFolderFiles(): Promise<PersonalDriveListedFile[]> {
+    const rootFolderId = this.getRootFolderId();
+    await this.assertInsideRootFolder(rootFolderId, { allowRootItself: true });
+    const token = this.getAccessToken();
+
+    // Verify root folder exists and is not trashed
+    const rootMeta = await this.fetchItemMeta(rootFolderId, token);
+    if (rootMeta.trashed || (rootMeta.mimeType && rootMeta.mimeType !== FOLDER_MIME)) {
+      throw new VaultProviderError('Chosen Google Drive root folder is missing or is not a folder.', {
+        code: 'NOT_FOUND',
+        statusCode: 404,
+        provider: 'google_drive',
+      });
+    }
+
+    const results: PersonalDriveListedFile[] = [];
+    const seenFiles = new Set<string>();
+    const visitedFolders = new Set<string>();
+    const folderQueue: Array<{ id: string; relPath: string }> = [{ id: rootFolderId, relPath: '' }];
+
+    while (folderQueue.length > 0) {
+      const current = folderQueue.shift()!;
+      if (visitedFolders.has(current.id)) continue;
+      visitedFolders.add(current.id);
+
+      await this.assertInsideRootFolder(current.id, { allowRootItself: true });
+
+      let pageToken = '';
+      do {
+        const q = `'${current.id}' in parents and trashed=false`;
+        const url =
+          `${this.apiBaseUrl}/files?q=${encodeURIComponent(q)}` +
+          `&fields=${encodeURIComponent('nextPageToken,files(id,name,mimeType,size,modifiedTime,parents,webViewLink)')}` +
+          `&pageSize=200` +
+          (pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '');
+
+        const res = await withVaultRetry(
+          'google_drive',
+          async () => {
+            const r = await this.fetchFn(url, {
+              method: 'GET',
+              headers: { Authorization: `Bearer ${token}` },
+            });
+            if (!r.ok) {
+              const text = await r.text().catch(() => '');
+              throw mapHttpFailureToVaultError('google_drive', r.status, text, 'folder list');
+            }
+            return r;
+          },
+          { retryBaseMs: this.retryBaseMs },
+        );
+
+        const data = (await res.json()) as {
+          nextPageToken?: string;
+          files?: Array<{
+            id: string;
+            name: string;
+            mimeType?: string;
+            size?: string | number;
+            modifiedTime?: string;
+            parents?: string[];
+            webViewLink?: string;
+          }>;
+        };
+
+        for (const item of data.files || []) {
+          if (!item.id) continue;
+          const parents = Array.isArray(item.parents) ? item.parents : [];
+          // Guard: ignore anything returned by API/mock whose parent doesn't match the queried folder or fails root containment
+          if (parents.length > 0 && !parents.includes(current.id)) continue;
+          const verified = await this.assertInsideRootFolder(item.id, { allowRootItself: false }).catch(() => null);
+          if (!verified) continue;
+
+          if (item.mimeType === FOLDER_MIME) {
+            const nextRel = current.relPath ? `${current.relPath}/${item.name}` : item.name;
+            folderQueue.push({ id: item.id, relPath: nextRel });
+            continue;
+          }
+          if (seenFiles.has(item.id)) continue;
+          seenFiles.add(item.id);
+          results.push({
+            id: item.id,
+            name: item.name || item.id,
+            mimeType: item.mimeType || 'application/octet-stream',
+            sizeBytes: Number(item.size) || 0,
+            modifiedAtUtc: item.modifiedTime,
+            webViewLink: item.webViewLink,
+            folderPath: current.relPath || undefined,
+            parents,
+          });
+        }
+        pageToken = data.nextPageToken || '';
+      } while (pageToken);
+    }
+
+    return results;
+  }
+
+  async getSharingInfo(): Promise<GoogleDriveSharingInfoDTO> {
+    const rootFolderId = this.getRootFolderId();
+    const token = this.getAccessToken();
+    const mode = this.getAccessMode();
+    let connectedEmail: string | null = this.config.connectedEmail || null;
+    let rootFolderName: string | null = this.config.rootFolderName || null;
+    let folderUrl: string | null =
+      this.config.rootFolderUrl || (rootFolderId ? `https://drive.google.com/drive/folders/${encodeURIComponent(rootFolderId)}` : null);
+
+    try {
+      const aboutRes = await this.fetchFn(
+        `${this.apiBaseUrl}/about?fields=${encodeURIComponent('user(emailAddress,displayName)')}`,
+        { method: 'GET', headers: { Authorization: `Bearer ${token}` } },
+      );
+      if (aboutRes.ok) {
+        const about = (await aboutRes.json()) as { user?: { emailAddress?: string } };
+        if (about.user?.emailAddress) {
+          connectedEmail = about.user.emailAddress;
+        }
+      }
+    } catch {
+      // ignore non-fatal about lookup
+    }
+
+    if (rootFolderId) {
+      const folderMeta = await this.fetchItemMeta(rootFolderId, token);
+      if (folderMeta.name) rootFolderName = folderMeta.name;
+      if (folderMeta.webViewLink) folderUrl = folderMeta.webViewLink;
+    }
+
+    const collaborators: DriveFolderCollaboratorDTO[] = [];
+    let permissionsReadable = false;
+    let permissionsNote =
+      'Permissions list retrieved from Google Drive. Anyone added as Editor in Drive bypasses website role checks—keep the collaborator list short.';
+
+    if (rootFolderId) {
+      try {
+        const permRes = await this.fetchFn(
+          `${this.apiBaseUrl}/files/${encodeURIComponent(rootFolderId)}/permissions?fields=${encodeURIComponent('permissions(id,type,role,emailAddress,displayName)')}`,
+          { method: 'GET', headers: { Authorization: `Bearer ${token}` } },
+        );
+        if (permRes.ok) {
+          const permData = (await permRes.json()) as {
+            permissions?: Array<{
+              id?: string;
+              type?: string;
+              role?: string;
+              emailAddress?: string;
+              displayName?: string;
+            }>;
+          };
+          permissionsReadable = true;
+          for (const perm of permData.permissions || []) {
+            collaborators.push({
+              id: perm.id || uuidv7(),
+              type: perm.type || 'user',
+              role: perm.role || 'reader',
+              emailAddress: perm.emailAddress,
+              displayName: perm.displayName,
+            });
+          }
+        } else {
+          permissionsNote =
+            'Google Drive did not allow listing folder collaborators under the current consent scope or folder permissions. Manage sharing directly in Google Drive.';
+        }
+      } catch {
+        permissionsNote =
+          'Could not retrieve collaborator permissions from Google Drive right now. You can still view and manage sharing directly in Google Drive.';
+      }
+    }
+
+    return {
+      authMode: 'oauth_personal',
+      accessMode: mode,
+      connectedEmail,
+      rootFolderId,
+      rootFolderName,
+      folderUrl,
+      requiresReconnect: Boolean(this.config.requiresReconnect),
+      collaborators,
+      permissionsReadable,
+      permissionsNote,
+    };
+  }
+
+  async ping(): Promise<{ ok: boolean; message: string; connectedEmail?: string; rootFolderName?: string; folderUrl?: string }> {
+    const rootFolderId = this.getRootFolderId();
+    if (!rootFolderId) {
+      throw new VaultProviderError('Root Folder ID is required for Personal Google Drive.', {
+        code: 'VALIDATION_ERROR',
+        statusCode: 400,
+        provider: 'google_drive',
+      });
+    }
+    const token = this.getAccessToken();
+    const mode = this.getAccessMode();
+    let connectedEmail = this.config.connectedEmail;
+
+    await withVaultRetry(
+      'google_drive',
+      async () => {
+        try {
+          const aboutRes = await this.fetchFn(
+            `${this.apiBaseUrl}/about?fields=${encodeURIComponent('user(emailAddress,displayName)')}`,
+            { method: 'GET', headers: { Authorization: `Bearer ${token}` } },
+          );
+          if (aboutRes.ok) {
+            const about = (await aboutRes.json()) as { user?: { emailAddress?: string } };
+            if (about.user?.emailAddress) {
+              connectedEmail = about.user.emailAddress;
+            }
+          } else if (aboutRes.status === 401) {
+            const text = await aboutRes.text().catch(() => '');
+            throw mapHttpFailureToVaultError('google_drive', aboutRes.status, text, 'Google user info check');
+          }
+        } catch (err) {
+          if (err instanceof VaultProviderError) throw err;
+        }
+
+        const folderRes = await this.fetchFn(
+          `${this.apiBaseUrl}/files/${encodeURIComponent(rootFolderId)}?fields=${encodeURIComponent('id,name,mimeType,trashed,webViewLink')}`,
+          { method: 'GET', headers: { Authorization: `Bearer ${token}` } },
+        );
+        if (!folderRes.ok) {
+          const text = await folderRes.text().catch(() => '');
+          throw mapHttpFailureToVaultError('google_drive', folderRes.status, text, 'chosen root folder check');
+        }
+        const folder = (await folderRes.json()) as {
+          id?: string;
+          name?: string;
+          mimeType?: string;
+          trashed?: boolean;
+          webViewLink?: string;
+        };
+        if (folder.trashed) {
+          throw new VaultProviderError('Chosen Google Drive folder is in the trash.', {
+            code: 'NOT_FOUND',
+            statusCode: 404,
+            provider: 'google_drive',
+          });
+        }
+        if (folder.mimeType && folder.mimeType !== FOLDER_MIME) {
+          throw new VaultProviderError('The specified Root Folder ID does not point to a Google Drive folder.', {
+            code: 'VALIDATION_ERROR',
+            statusCode: 400,
+            provider: 'google_drive',
+          });
+        }
+        this.config.rootFolderName = folder.name || this.config.rootFolderName;
+        this.config.rootFolderUrl =
+          folder.webViewLink || `https://drive.google.com/drive/folders/${encodeURIComponent(rootFolderId)}`;
+      },
+      { retryBaseMs: this.retryBaseMs },
+    );
+
+    const modeLabel = mode === 'full_folder_access' ? 'Full access to chosen folder' : 'App files only';
+    return {
+      ok: true,
+      message: `Connected to Personal Google Drive (${modeLabel})${connectedEmail ? ` as ${connectedEmail}` : ''} — folder "${this.config.rootFolderName || rootFolderId}".`,
+      connectedEmail,
+      rootFolderName: this.config.rootFolderName,
+      folderUrl: this.config.rootFolderUrl || `https://drive.google.com/drive/folders/${encodeURIComponent(rootFolderId)}`,
     };
   }
 }
@@ -1469,18 +2385,40 @@ export class FileStoreResolver {
     return Array.from(this.cache.keys()).filter((k) => k.startsWith(prefix));
   }
 
-  buildStoreFromConfig(companyId: string, cfg: DocumentVaultConfigRecord | null): FileStore {
+  buildStoreFromConfig(
+    companyId: string,
+    cfg: DocumentVaultConfigRecord | null,
+    options?: { overrideGoogleAccessToken?: string },
+  ): FileStore {
     if (!cfg || cfg.provider === 'builtin') {
       return new BuiltinFileStore(this.localFileStorage, companyId);
     }
-    if (!cfg.encryptedSecrets) {
+    if (cfg.provider === 'google_drive') {
+      const gdCheck = cfg.config as unknown as Partial<GoogleDrivePublicConfig>;
+      if (
+        gdCheck.authMode === 'oauth_personal' &&
+        (gdCheck.requiresReconnect || (!cfg.encryptedSecrets && !options?.overrideGoogleAccessToken))
+      ) {
+        throw new VaultProviderError(
+          'Personal Google Drive access mode changed or authorization expired. Reconnect with Google to grant consent.',
+          {
+            code: 'RECONNECT_REQUIRED',
+            statusCode: 403,
+            provider: 'google_drive',
+          },
+        );
+      }
+    }
+    if (!cfg.encryptedSecrets && !options?.overrideGoogleAccessToken) {
       throw new VaultProviderError(`Missing credentials for provider "${cfg.provider}".`, {
         code: 'BAD_CREDENTIALS',
         statusCode: 400,
         provider: cfg.provider,
       });
     }
-    const secrets = this.cipher.decryptJson<Record<string, string>>(cfg.encryptedSecrets);
+    const secrets = cfg.encryptedSecrets
+      ? this.cipher.decryptJson<Record<string, string>>(cfg.encryptedSecrets)
+      : {};
 
     if (cfg.provider === 'r2') {
       return new R2FileStore(cfg.config as unknown as R2PublicConfig, secrets as unknown as R2Secrets, {
@@ -1489,8 +2427,16 @@ export class FileStoreResolver {
       });
     }
     if (cfg.provider === 'google_drive') {
+      const gdConfig = cfg.config as unknown as GoogleDrivePublicConfig;
+      if (gdConfig.authMode === 'oauth_personal') {
+        return new PersonalGoogleDriveFileStore(gdConfig, secrets as unknown as GoogleDriveSecrets, {
+          fetchFn: this.fetchFn,
+          retryBaseMs: this.retryBaseMs,
+          overrideAccessToken: options?.overrideGoogleAccessToken,
+        });
+      }
       return new GoogleDriveFileStore(
-        cfg.config as unknown as GoogleDrivePublicConfig,
+        gdConfig,
         secrets as unknown as GoogleDriveSecrets,
         {
           fetchFn: this.fetchFn,
@@ -1512,6 +2458,39 @@ export class FileStoreResolver {
       code: 'VALIDATION_ERROR',
       statusCode: 400,
     });
+  }
+
+  async resolvePersonalDriveStore(
+    companyId: string,
+    overrideAccessToken?: string,
+  ): Promise<{ store: PersonalGoogleDriveFileStore; configRecord: DocumentVaultConfigRecord }> {
+    const cfg = await this.getStore().getDocumentVaultConfig(companyId, 'google_drive');
+    if (!cfg) {
+      throw new VaultProviderError('Google Drive is not configured for this company.', {
+        code: 'NOT_FOUND',
+        statusCode: 404,
+        provider: 'google_drive',
+      });
+    }
+    const gdConfig = cfg.config as unknown as GoogleDrivePublicConfig;
+    if (gdConfig.authMode !== 'oauth_personal') {
+      throw new VaultProviderError('Personal Google Drive OAuth mode is not selected.', {
+        code: 'VALIDATION_ERROR',
+        statusCode: 400,
+        provider: 'google_drive',
+      });
+    }
+    const built = this.buildStoreFromConfig(companyId, cfg, {
+      overrideGoogleAccessToken: overrideAccessToken,
+    });
+    if (!(built instanceof PersonalGoogleDriveFileStore)) {
+      throw new VaultProviderError('Failed to resolve Personal Google Drive store.', {
+        code: 'PROVIDER_ERROR',
+        statusCode: 500,
+        provider: 'google_drive',
+      });
+    }
+    return { store: built, configRecord: cfg };
   }
 
   async resolveActiveStore(companyId: string): Promise<{
@@ -1573,6 +2552,7 @@ export class DocumentVaultService {
   private readonly getStore: () => DataStore;
   private readonly localFileStorage: LocalFileStorageSource;
   private readonly migrationJobs = new Map<string, VaultMigrationJobDTO>();
+  private syncSchedulerTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(params: {
     getStore: () => DataStore;
@@ -1591,6 +2571,10 @@ export class DocumentVaultService {
       fetchFn: params.fetchFn,
       retryBaseMs: params.retryBaseMs,
     });
+  }
+
+  private unassignedDraftKey(companyId: string): string {
+    return `vault:unassigned:${companyId}`;
   }
 
   private toSummaryDTO(
@@ -1626,32 +2610,48 @@ export class DocumentVaultService {
     }
 
     const secretStatus: VaultProviderSummaryDTO['secretStatus'] = {};
+    let isConfigured = Boolean(cfg && cfg.encryptedSecrets);
+    let extraReadyForActivation = true;
+
     if (provider === 'r2') {
       secretStatus.hasAccessKeyId = Boolean(decrypted.accessKeyId);
       secretStatus.accessKeyIdMasked = maskSecretTail(decrypted.accessKeyId);
       secretStatus.hasSecretAccessKey = Boolean(decrypted.secretAccessKey);
       secretStatus.secretAccessKeyMasked = maskSecretTail(decrypted.secretAccessKey);
     } else if (provider === 'google_drive') {
-      let parsedEmail = String((cfg?.config as { serviceAccountEmail?: string } | undefined)?.serviceAccountEmail || '');
-      if (!parsedEmail && decrypted.serviceAccountJson) {
-        try {
-          parsedEmail = String(JSON.parse(decrypted.serviceAccountJson).client_email || '');
-        } catch {
-          // ignore
+      const gdCfg = (cfg?.config ?? {}) as Partial<GoogleDrivePublicConfig>;
+      if (gdCfg.authMode === 'oauth_personal') {
+        const mode: GoogleDriveAccessMode = gdCfg.accessMode === 'full_folder_access' ? 'full_folder_access' : 'app_files_only';
+        const hasToken = Boolean(decrypted.oauthAccessToken);
+        const requiresReconnect = Boolean(gdCfg.requiresReconnect) || !hasToken || !hasRequiredDriveScope(gdCfg.grantedScope, mode);
+        secretStatus.hasOauthToken = hasToken;
+        secretStatus.oauthEmail = String(gdCfg.connectedEmail || '');
+        secretStatus.grantedScope = String(gdCfg.grantedScope || '');
+        secretStatus.requiresReconnect = requiresReconnect;
+        isConfigured = Boolean(cfg && hasToken && !requiresReconnect);
+        extraReadyForActivation = Boolean(hasToken && !requiresReconnect);
+      } else {
+        let parsedEmail = String(gdCfg.serviceAccountEmail || '');
+        if (!parsedEmail && decrypted.serviceAccountJson) {
+          try {
+            parsedEmail = String(JSON.parse(decrypted.serviceAccountJson).client_email || '');
+          } catch {
+            // ignore
+          }
         }
+        secretStatus.hasServiceAccountJson = Boolean(decrypted.serviceAccountJson);
+        secretStatus.serviceAccountEmail = parsedEmail;
+        secretStatus.serviceAccountJsonMasked = decrypted.serviceAccountJson ? `SA:${parsedEmail || 'configured'}` : '';
       }
-      secretStatus.hasServiceAccountJson = Boolean(decrypted.serviceAccountJson);
-      secretStatus.serviceAccountEmail = parsedEmail;
-      secretStatus.serviceAccountJsonMasked = decrypted.serviceAccountJson ? `SA:${parsedEmail || 'configured'}` : '';
     } else if (provider === 'onedrive') {
       secretStatus.hasClientSecret = Boolean(decrypted.clientSecret);
       secretStatus.clientSecretMasked = maskSecretTail(decrypted.clientSecret);
     }
 
-    const isConfigured = Boolean(cfg && cfg.encryptedSecrets);
     const canActivate = Boolean(
       cfg &&
       isConfigured &&
+      extraReadyForActivation &&
       cfg.lastTestStatus === 'ok' &&
       cfg.testedConfigHash &&
       cfg.testedConfigHash === cfg.configHash,
@@ -1685,7 +2685,7 @@ export class DocumentVaultService {
     const localFs = resolveLocalFileStorage(this.localFileStorage);
     const legacyCompanyFiles = localFs
       .listAll()
-      .filter((m) => m.companyId === company.id && m.purpose !== 'company_logo');
+      .filter((m) => m.companyId === company.id && m.purpose !== 'company_logo' && m.purpose !== 'mobile_release');
     const trackedLegacyIds = new Set(docs.map((d) => d.legacyFileId || d.id));
     let extraCount = 0;
     let extraBytes = 0;
@@ -1714,7 +2714,15 @@ export class DocumentVaultService {
       lastTestStatus = cfg?.lastTestStatus ?? null;
       lastTestMessage = cfg?.lastTestMessage ?? null;
       if (!cfg) health = 'not_configured';
-      else if (cfg.lastTestStatus === 'ok') health = 'connected';
+      else if (
+        cfg.provider === 'google_drive' &&
+        (cfg.config as Partial<GoogleDrivePublicConfig>)?.authMode === 'oauth_personal' &&
+        ((cfg.config as Partial<GoogleDrivePublicConfig>)?.requiresReconnect || !cfg.encryptedSecrets)
+      ) {
+        health = 'error';
+        lastTestStatus = 'error';
+        lastTestMessage = cfg.lastTestMessage || 'Reconnect with Google required after changing access mode.';
+      } else if (cfg.lastTestStatus === 'ok') health = 'connected';
       else if (cfg.lastTestStatus === 'error') health = 'error';
       else health = 'not_configured';
     }
@@ -1805,6 +2813,116 @@ export class DocumentVaultService {
       nextConfig = { accountId, bucketName, ...(customEndpoint ? { customEndpoint } : {}), ...(keyPrefix ? { keyPrefix } : {}) };
       nextSecrets = { accessKeyId, secretAccessKey };
     } else if (provider === 'google_drive') {
+      const requestedAuthMode = String(body.authMode ?? '').trim().toLowerCase();
+      if (requestedAuthMode === 'oauth_personal') {
+        const existingGd = (existing?.config ?? {}) as Partial<GoogleDrivePublicConfig>;
+        const prevAccessMode: GoogleDriveAccessMode =
+          existingGd.authMode === 'oauth_personal' && existingGd.accessMode === 'full_folder_access'
+            ? 'full_folder_access'
+            : 'app_files_only';
+        const nextAccessMode: GoogleDriveAccessMode =
+          body.accessMode === 'full_folder_access' ? 'full_folder_access' : 'app_files_only';
+        const rootFolderId = String(body.rootFolderId ?? existingGd.rootFolderId ?? '').trim();
+        if (!rootFolderId) {
+          throw new VaultProviderError('Root Folder ID is required for Personal Google Drive.', {
+            code: 'VALIDATION_ERROR',
+            statusCode: 400,
+            provider,
+          });
+        }
+        const syncIntervalRaw = Number(body.syncIntervalMinutes ?? existingGd.syncIntervalMinutes ?? DEFAULT_DRIVE_SYNC_INTERVAL_MINUTES);
+        const syncIntervalMinutes = Number.isFinite(syncIntervalRaw)
+          ? Math.min(1440, Math.max(1, Math.round(syncIntervalRaw)))
+          : DEFAULT_DRIVE_SYNC_INTERVAL_MINUTES;
+        const autoSyncEnabled =
+          body.autoSyncEnabled !== undefined ? Boolean(body.autoSyncEnabled) : existingGd.autoSyncEnabled !== false;
+
+        const modeSwitched =
+          existingGd.authMode === 'oauth_personal'
+            ? prevAccessMode !== nextAccessMode
+            : Boolean(existing);
+        const folderChanged = existingGd.authMode === 'oauth_personal' && Boolean(existingGd.rootFolderId) && existingGd.rootFolderId !== rootFolderId;
+        const hasPrevToken = Boolean(existingSecrets.oauthAccessToken);
+        const requiresReconnect = Boolean(modeSwitched || !hasPrevToken || existingGd.requiresReconnect);
+
+        const gdConfig: GoogleDrivePublicConfig = {
+          authMode: 'oauth_personal',
+          accessMode: nextAccessMode,
+          rootFolderId,
+          ...(folderChanged ? {} : existingGd.rootFolderName ? { rootFolderName: existingGd.rootFolderName } : {}),
+          rootFolderUrl: `https://drive.google.com/drive/folders/${encodeURIComponent(rootFolderId)}`,
+          syncIntervalMinutes,
+          autoSyncEnabled,
+          ...(existingGd.lastSyncedAtUtc ? { lastSyncedAtUtc: existingGd.lastSyncedAtUtc } : {}),
+          ...(typeof existingGd.lastSyncFilesFound === 'number' ? { lastSyncFilesFound: existingGd.lastSyncFilesFound } : {}),
+          ...(typeof existingGd.lastSyncUnassignedCount === 'number' ? { lastSyncUnassignedCount: existingGd.lastSyncUnassignedCount } : {}),
+          requiresReconnect,
+          ...(!modeSwitched && existingGd.connectedEmail ? { connectedEmail: existingGd.connectedEmail } : {}),
+          ...(!modeSwitched && existingGd.grantedScope ? { grantedScope: existingGd.grantedScope } : {}),
+        };
+
+        nextConfig = gdConfig as unknown as Record<string, unknown>;
+        nextSecrets = !modeSwitched && existingSecrets.oauthAccessToken
+          ? { oauthAccessToken: existingSecrets.oauthAccessToken }
+          : {};
+
+        const configHash = sha256Hex(JSON.stringify({ provider, config: nextConfig, secrets: nextSecrets }));
+        const encryptedSecrets = Object.keys(nextSecrets).length > 0 ? this.cipher.encryptJson(nextSecrets) : null;
+        const nowIso = new Date().toISOString();
+        const unchanged = Boolean(existing && existing.configHash === configHash && !modeSwitched && !folderChanged);
+        const record: DocumentVaultConfigRecord = {
+          id: existing?.id ?? `vault-${uuidv7()}`,
+          companyId: company.id,
+          provider,
+          isActive: existing?.isActive ?? false,
+          config: nextConfig,
+          encryptedSecrets,
+          configHash,
+          lastTestAtUtc: unchanged ? existing?.lastTestAtUtc ?? null : null,
+          lastTestStatus: modeSwitched ? 'error' : unchanged ? existing?.lastTestStatus ?? null : null,
+          lastTestMessage: modeSwitched
+            ? 'Access mode changed — reconnect with Google to grant updated consent.'
+            : unchanged
+              ? existing?.lastTestMessage ?? null
+              : null,
+          testedConfigHash: unchanged && !requiresReconnect ? existing?.testedConfigHash ?? null : null,
+          configVersion: (existing?.configVersion ?? 0) + 1,
+          updatedBy: params.actorUserId,
+          updatedByName: params.actorName,
+          updatedAtUtc: nowIso,
+        };
+
+        await store.upsertDocumentVaultConfig(record);
+        this.resolver.invalidateCompany(company.id);
+
+        if (modeSwitched) {
+          await store.appendAudit({
+            companyId: company.id,
+            actorUserId: params.actorUserId,
+            actorRole: params.actorRole,
+            action: 'document_vault.google_drive_mode_switched',
+            targetType: 'document_vault',
+            targetId: record.id,
+            summary: `Switched Google Drive access mode for ${company.name} to ${nextAccessMode} (reconnect required)`,
+            before: { authMode: existingGd.authMode || 'none', accessMode: prevAccessMode },
+            after: { authMode: 'oauth_personal', accessMode: nextAccessMode, requiresReconnect: true },
+          });
+        } else {
+          await store.appendAudit({
+            companyId: company.id,
+            actorUserId: params.actorUserId,
+            actorRole: params.actorRole,
+            action: 'document_vault.saved',
+            targetType: 'document_vault',
+            targetId: record.id,
+            summary: `Saved Personal Google Drive configuration for ${company.name} (version ${record.configVersion})`,
+            after: { provider, config: nextConfig, configVersion: record.configVersion },
+          });
+        }
+
+        return this.toSummaryDTO(provider, record, activeProvider);
+      }
+
       const sharedDriveId = String(body.sharedDriveId ?? '').trim();
       const rootFolderId = String(body.rootFolderId ?? '').trim();
       if (!sharedDriveId) {
@@ -2024,7 +3142,27 @@ export class DocumentVaultService {
 
     if (provider !== 'builtin') {
       const target = configs.find((c) => c.provider === provider);
-      if (!target || !target.encryptedSecrets) {
+      if (!target) {
+        throw new VaultProviderError(`Configure and test ${providerLabel(provider)} before activating it.`, {
+          code: 'TEST_REQUIRED',
+          statusCode: 400,
+          provider,
+        });
+      }
+      if (provider === 'google_drive') {
+        const gdCfg = target.config as Partial<GoogleDrivePublicConfig>;
+        if (gdCfg.authMode === 'oauth_personal' && gdCfg.requiresReconnect) {
+          throw new VaultProviderError(
+            'Reconnect with Google to grant consent for the selected access mode before activating Google Drive.',
+            {
+              code: 'RECONNECT_REQUIRED',
+              statusCode: 403,
+              provider,
+            },
+          );
+        }
+      }
+      if (!target.encryptedSecrets) {
         throw new VaultProviderError(`Configure and test ${providerLabel(provider)} before activating it.`, {
           code: 'TEST_REQUIRED',
           statusCode: 400,
@@ -2355,5 +3493,681 @@ export class DocumentVaultService {
     job.status = job.failedFiles > 0 ? 'failed' : 'completed';
     job.finishedAtUtc = new Date().toISOString();
     return job;
+  }
+
+  // ==========================================================================
+  // Task E6b: Personal Google Drive OAuth Modes, Root-Folder Sync & Sharing
+  // ==========================================================================
+
+  async switchGoogleDriveAccessMode(params: {
+    company: Company;
+    accessMode: GoogleDriveAccessMode;
+    rootFolderId?: string;
+    actorUserId: string;
+    actorRole: string;
+    actorName: string;
+  }): Promise<{ summary: VaultProviderSummaryDTO; overview: DocumentVaultOverviewDTO }> {
+    const store = this.getStore();
+    const { company } = params;
+    const nextMode: GoogleDriveAccessMode =
+      params.accessMode === 'full_folder_access' ? 'full_folder_access' : 'app_files_only';
+    const existing = await store.getDocumentVaultConfig(company.id, 'google_drive');
+    const existingGd = (existing?.config ?? {}) as Partial<GoogleDrivePublicConfig>;
+    const prevAuthMode = existingGd.authMode || 'none';
+    const prevAccessMode = existingGd.accessMode || 'app_files_only';
+    const prevEmail = existingGd.connectedEmail || null;
+    const prevScope = existingGd.grantedScope || null;
+
+    const rootFolderId = String(params.rootFolderId ?? existingGd.rootFolderId ?? '').trim();
+    const nowIso = new Date().toISOString();
+
+    const nextConfig: GoogleDrivePublicConfig = {
+      authMode: 'oauth_personal',
+      accessMode: nextMode,
+      rootFolderId,
+      ...(existingGd.rootFolderName && existingGd.rootFolderId === rootFolderId
+        ? { rootFolderName: existingGd.rootFolderName }
+        : {}),
+      ...(rootFolderId
+        ? { rootFolderUrl: `https://drive.google.com/drive/folders/${encodeURIComponent(rootFolderId)}` }
+        : {}),
+      syncIntervalMinutes: Math.max(1, Number(existingGd.syncIntervalMinutes) || DEFAULT_DRIVE_SYNC_INTERVAL_MINUTES),
+      autoSyncEnabled: existingGd.autoSyncEnabled !== false,
+      ...(existingGd.lastSyncedAtUtc ? { lastSyncedAtUtc: existingGd.lastSyncedAtUtc } : {}),
+      requiresReconnect: true,
+    };
+
+    const configHash = sha256Hex(
+      JSON.stringify({ provider: 'google_drive', config: nextConfig, secrets: {} }),
+    );
+    const record: DocumentVaultConfigRecord = {
+      id: existing?.id ?? `vault-${uuidv7()}`,
+      companyId: company.id,
+      provider: 'google_drive',
+      isActive: existing?.isActive ?? false,
+      config: nextConfig as unknown as Record<string, unknown>,
+      encryptedSecrets: null, // Invalidate OAuth token immediately on mode switch
+      configHash,
+      lastTestAtUtc: nowIso,
+      lastTestStatus: 'error',
+      lastTestMessage: 'Access mode switched — reconnect with Google required to grant updated permissions.',
+      testedConfigHash: null,
+      configVersion: (existing?.configVersion ?? 0) + 1,
+      updatedBy: params.actorUserId,
+      updatedByName: params.actorName,
+      updatedAtUtc: nowIso,
+    };
+
+    await store.upsertDocumentVaultConfig(record);
+    this.resolver.invalidateCompany(company.id);
+
+    await store.appendAudit({
+      companyId: company.id,
+      actorUserId: params.actorUserId,
+      actorRole: params.actorRole,
+      action: 'document_vault.google_drive_mode_switched',
+      targetType: 'document_vault',
+      targetId: record.id,
+      summary: `Switched Personal Google Drive access mode for ${company.name} from ${prevAccessMode} to ${nextMode} (reconnect required)`,
+      before: {
+        authMode: prevAuthMode,
+        accessMode: prevAccessMode,
+        connectedEmail: prevEmail,
+        grantedScope: prevScope,
+      },
+      after: {
+        authMode: 'oauth_personal',
+        accessMode: nextMode,
+        requiresReconnect: true,
+      },
+    });
+
+    const overview = await this.getOverview(company);
+    const summary = overview.providers.find((p) => p.provider === 'google_drive')!;
+    return { summary, overview };
+  }
+
+  async connectPersonalGoogleDrive(params: {
+    company: Company;
+    accessToken: string;
+    accessMode?: GoogleDriveAccessMode;
+    rootFolderId: string;
+    grantedScope?: string;
+    connectedEmail?: string;
+    syncIntervalMinutes?: number;
+    autoSyncEnabled?: boolean;
+    actorUserId: string;
+    actorRole: string;
+    actorName: string;
+  }): Promise<{
+    summary: VaultProviderSummaryDTO;
+    overview: DocumentVaultOverviewDTO;
+    sharing: GoogleDriveSharingInfoDTO;
+  }> {
+    const store = this.getStore();
+    const { company } = params;
+    const accessToken = String(params.accessToken || '').trim();
+    const rootFolderId = String(params.rootFolderId || '').trim();
+    if (!accessToken) {
+      throw new VaultProviderError('Google OAuth access token is required.', {
+        code: 'BAD_CREDENTIALS',
+        statusCode: 400,
+        provider: 'google_drive',
+      });
+    }
+    if (!rootFolderId) {
+      throw new VaultProviderError('Root Folder ID is required for Personal Google Drive.', {
+        code: 'VALIDATION_ERROR',
+        statusCode: 400,
+        provider: 'google_drive',
+      });
+    }
+
+    const existing = await store.getDocumentVaultConfig(company.id, 'google_drive');
+    const existingGd = (existing?.config ?? {}) as Partial<GoogleDrivePublicConfig>;
+    const targetMode: GoogleDriveAccessMode =
+      params.accessMode === 'full_folder_access' || params.accessMode === 'app_files_only'
+        ? params.accessMode
+        : existingGd.accessMode === 'full_folder_access'
+          ? 'full_folder_access'
+          : 'app_files_only';
+
+    const effectiveGrantedScope = String(params.grantedScope || GOOGLE_DRIVE_SCOPES[targetMode]).trim();
+    if (!hasRequiredDriveScope(effectiveGrantedScope, targetMode)) {
+      throw new VaultProviderError(
+        `Google OAuth consent did not include the required scope (${GOOGLE_DRIVE_SCOPES[targetMode]}) for "${targetMode}".`,
+        {
+          code: 'PERMISSION_DENIED',
+          statusCode: 403,
+          provider: 'google_drive',
+        },
+      );
+    }
+
+    const syncIntervalRaw = Number(params.syncIntervalMinutes ?? existingGd.syncIntervalMinutes ?? DEFAULT_DRIVE_SYNC_INTERVAL_MINUTES);
+    const syncIntervalMinutes = Number.isFinite(syncIntervalRaw)
+      ? Math.min(1440, Math.max(1, Math.round(syncIntervalRaw)))
+      : DEFAULT_DRIVE_SYNC_INTERVAL_MINUTES;
+    const autoSyncEnabled =
+      params.autoSyncEnabled !== undefined ? Boolean(params.autoSyncEnabled) : existingGd.autoSyncEnabled !== false;
+
+    const probeConfig: GoogleDrivePublicConfig = {
+      authMode: 'oauth_personal',
+      accessMode: targetMode,
+      rootFolderId,
+      connectedEmail: params.connectedEmail?.trim() || undefined,
+      grantedScope: effectiveGrantedScope,
+      requiresReconnect: false,
+      syncIntervalMinutes,
+      autoSyncEnabled,
+    };
+
+    const tempStore = this.resolver.buildStoreFromConfig(
+      company.id,
+      {
+        id: existing?.id ?? `vault-${uuidv7()}`,
+        companyId: company.id,
+        provider: 'google_drive',
+        isActive: existing?.isActive ?? false,
+        config: probeConfig as unknown as Record<string, unknown>,
+        encryptedSecrets: this.cipher.encryptJson({ oauthAccessToken: accessToken }),
+        configHash: '',
+        configVersion: existing?.configVersion ?? 1,
+        updatedAtUtc: new Date().toISOString(),
+      },
+      { overrideGoogleAccessToken: accessToken },
+    ) as PersonalGoogleDriveFileStore;
+
+    const pingResult = await tempStore.ping();
+    const sharing = await tempStore.getSharingInfo();
+    const nowIso = new Date().toISOString();
+
+    const finalEmail = sharing.connectedEmail || pingResult.connectedEmail || params.connectedEmail?.trim() || '';
+    const finalFolderName = sharing.rootFolderName || pingResult.rootFolderName || '';
+    const finalFolderUrl =
+      sharing.folderUrl || pingResult.folderUrl || `https://drive.google.com/drive/folders/${encodeURIComponent(rootFolderId)}`;
+
+    const finalConfig: GoogleDrivePublicConfig = {
+      authMode: 'oauth_personal',
+      accessMode: targetMode,
+      rootFolderId,
+      ...(finalFolderName ? { rootFolderName: finalFolderName } : {}),
+      rootFolderUrl: finalFolderUrl,
+      ...(finalEmail ? { connectedEmail: finalEmail } : {}),
+      grantedScope: effectiveGrantedScope,
+      requiresReconnect: false,
+      syncIntervalMinutes,
+      autoSyncEnabled,
+      ...(existingGd.lastSyncedAtUtc ? { lastSyncedAtUtc: existingGd.lastSyncedAtUtc } : {}),
+      ...(typeof existingGd.lastSyncFilesFound === 'number' ? { lastSyncFilesFound: existingGd.lastSyncFilesFound } : {}),
+      ...(typeof existingGd.lastSyncUnassignedCount === 'number' ? { lastSyncUnassignedCount: existingGd.lastSyncUnassignedCount } : {}),
+    };
+
+    const nextSecrets: GoogleDriveSecrets = { oauthAccessToken: accessToken };
+    const encryptedSecrets = this.cipher.encryptJson(nextSecrets as Record<string, unknown>);
+    const configHash = sha256Hex(
+      JSON.stringify({ provider: 'google_drive', config: finalConfig, secrets: nextSecrets }),
+    );
+
+    const record: DocumentVaultConfigRecord = {
+      id: existing?.id ?? `vault-${uuidv7()}`,
+      companyId: company.id,
+      provider: 'google_drive',
+      isActive: existing?.isActive ?? false,
+      config: finalConfig as unknown as Record<string, unknown>,
+      encryptedSecrets,
+      configHash,
+      lastTestAtUtc: nowIso,
+      lastTestStatus: 'ok',
+      lastTestMessage: pingResult.message,
+      testedConfigHash: configHash,
+      configVersion: (existing?.configVersion ?? 0) + 1,
+      updatedBy: params.actorUserId,
+      updatedByName: params.actorName,
+      updatedAtUtc: nowIso,
+    };
+
+    await store.upsertDocumentVaultConfig(record);
+    this.resolver.invalidateCompany(company.id);
+
+    await store.appendAudit({
+      companyId: company.id,
+      actorUserId: params.actorUserId,
+      actorRole: params.actorRole,
+      action: 'document_vault.google_drive_connected',
+      targetType: 'document_vault',
+      targetId: record.id,
+      summary: `Connected Personal Google Drive (${targetMode}) for ${company.name}${finalEmail ? ` as ${finalEmail}` : ''}`,
+      after: {
+        authMode: 'oauth_personal',
+        accessMode: targetMode,
+        rootFolderId,
+        rootFolderName: finalFolderName || null,
+        connectedEmail: finalEmail || null,
+        grantedScope: effectiveGrantedScope,
+      },
+    });
+
+    const overview = await this.getOverview(company);
+    const summary = overview.providers.find((p) => p.provider === 'google_drive')!;
+    return {
+      summary,
+      overview,
+      sharing: {
+        ...sharing,
+        connectedEmail: finalEmail || null,
+        rootFolderName: finalFolderName || null,
+        folderUrl: finalFolderUrl,
+      },
+    };
+  }
+
+  async getPersonalGoogleDriveSharing(params: {
+    company: Company;
+    overrideAccessToken?: string;
+  }): Promise<GoogleDriveSharingInfoDTO> {
+    const store = this.getStore();
+    const cfg = await store.getDocumentVaultConfig(params.company.id, 'google_drive');
+    const gdCfg = (cfg?.config ?? {}) as Partial<GoogleDrivePublicConfig>;
+    const rootFolderId = String(gdCfg.rootFolderId || '').trim();
+    const accessMode: GoogleDriveAccessMode =
+      gdCfg.accessMode === 'full_folder_access' ? 'full_folder_access' : 'app_files_only';
+    const fallbackUrl = rootFolderId
+      ? gdCfg.rootFolderUrl || `https://drive.google.com/drive/folders/${encodeURIComponent(rootFolderId)}`
+      : null;
+
+    if (!cfg || gdCfg.authMode !== 'oauth_personal') {
+      return {
+        authMode: gdCfg.authMode === 'service_account' ? 'service_account' : 'oauth_personal',
+        accessMode,
+        connectedEmail: null,
+        rootFolderId,
+        rootFolderName: gdCfg.rootFolderName || null,
+        folderUrl: fallbackUrl,
+        requiresReconnect: true,
+        collaborators: [],
+        permissionsReadable: false,
+        permissionsNote: 'Personal Google Drive OAuth is not connected yet.',
+      };
+    }
+
+    if (gdCfg.requiresReconnect && !params.overrideAccessToken) {
+      return {
+        authMode: 'oauth_personal',
+        accessMode,
+        connectedEmail: gdCfg.connectedEmail || null,
+        rootFolderId,
+        rootFolderName: gdCfg.rootFolderName || null,
+        folderUrl: fallbackUrl,
+        requiresReconnect: true,
+        collaborators: [],
+        permissionsReadable: false,
+        permissionsNote: 'Reconnect with Google to refresh folder access and collaborator permissions.',
+      };
+    }
+
+    try {
+      const { store: driveStore } = await this.resolver.resolvePersonalDriveStore(
+        params.company.id,
+        params.overrideAccessToken,
+      );
+      return await driveStore.getSharingInfo();
+    } catch (err) {
+      return {
+        authMode: 'oauth_personal',
+        accessMode,
+        connectedEmail: gdCfg.connectedEmail || null,
+        rootFolderId,
+        rootFolderName: gdCfg.rootFolderName || null,
+        folderUrl: fallbackUrl,
+        requiresReconnect: err instanceof VaultProviderError && err.code === 'RECONNECT_REQUIRED',
+        collaborators: [],
+        permissionsReadable: false,
+        permissionsNote:
+          err instanceof Error
+            ? err.message
+            : 'Unable to retrieve folder sharing details from Google Drive.',
+      };
+    }
+  }
+
+  private async loadUnassignedRecords(companyId: string): Promise<UnassignedDriveFileRecord[]> {
+    const raw = (await this.getStore().getWizardDraft(this.unassignedDraftKey(companyId))) as unknown;
+    if (!raw || typeof raw !== 'object') return [];
+    const items = (raw as { items?: unknown }).items;
+    if (!Array.isArray(items)) return [];
+    return items.filter(
+      (x): x is UnassignedDriveFileRecord =>
+        Boolean(x && typeof x === 'object' && typeof (x as UnassignedDriveFileRecord).driveFileId === 'string'),
+    );
+  }
+
+  private async saveUnassignedRecords(companyId: string, items: UnassignedDriveFileRecord[]): Promise<void> {
+    await this.getStore().saveWizardDraft(this.unassignedDraftKey(companyId), {
+      items,
+      updatedAtUtc: new Date().toISOString(),
+    } as unknown as import('../store.ts').WizardDraftPayload);
+  }
+
+  async listUnassignedDriveFiles(companyId: string): Promise<{
+    items: UnassignedDriveFileRecord[];
+    syncState: {
+      configured: boolean;
+      authMode: GoogleDriveAuthMode | null;
+      accessMode: GoogleDriveAccessMode | null;
+      rootFolderId: string | null;
+      rootFolderName: string | null;
+      folderUrl: string | null;
+      connectedEmail: string | null;
+      requiresReconnect: boolean;
+      lastSyncedAtUtc: string | null;
+      syncIntervalMinutes: number;
+      autoSyncEnabled: boolean;
+    };
+  }> {
+    const store = this.getStore();
+    const [items, cfg] = await Promise.all([
+      this.loadUnassignedRecords(companyId),
+      store.getDocumentVaultConfig(companyId, 'google_drive'),
+    ]);
+    const gd = (cfg?.config ?? {}) as Partial<GoogleDrivePublicConfig>;
+    const isPersonal = Boolean(cfg && gd.authMode === 'oauth_personal');
+    const rootFolderId = gd.rootFolderId ? String(gd.rootFolderId) : null;
+    return {
+      items,
+      syncState: {
+        configured: isPersonal && Boolean(rootFolderId),
+        authMode: cfg ? (gd.authMode ?? 'service_account') : null,
+        accessMode: isPersonal ? (gd.accessMode === 'full_folder_access' ? 'full_folder_access' : 'app_files_only') : null,
+        rootFolderId,
+        rootFolderName: gd.rootFolderName ? String(gd.rootFolderName) : null,
+        folderUrl: rootFolderId
+          ? gd.rootFolderUrl || `https://drive.google.com/drive/folders/${encodeURIComponent(rootFolderId)}`
+          : null,
+        connectedEmail: gd.connectedEmail ? String(gd.connectedEmail) : null,
+        requiresReconnect: isPersonal ? Boolean(gd.requiresReconnect || !cfg?.encryptedSecrets) : false,
+        lastSyncedAtUtc: gd.lastSyncedAtUtc ?? null,
+        syncIntervalMinutes: Math.max(1, Number(gd.syncIntervalMinutes) || DEFAULT_DRIVE_SYNC_INTERVAL_MINUTES),
+        autoSyncEnabled: gd.autoSyncEnabled !== false,
+      },
+    };
+  }
+
+  async syncPersonalGoogleDriveFolder(params: {
+    company: Company;
+    trigger: 'manual' | 'scheduled';
+    actorUserId?: string;
+    actorRole?: string;
+    actorName?: string;
+    overrideAccessToken?: string;
+  }): Promise<{
+    syncedAtUtc: string;
+    scannedCount: number;
+    unassignedCount: number;
+    items: UnassignedDriveFileRecord[];
+  }> {
+    const store = this.getStore();
+    const { company } = params;
+    const { store: driveStore, configRecord } = await this.resolver.resolvePersonalDriveStore(
+      company.id,
+      params.overrideAccessToken,
+    );
+
+    const listed = await driveStore.listFolderFiles();
+    const [storedDocs, prevUnassigned] = await Promise.all([
+      store.listStoredDocuments(company.id),
+      this.loadUnassignedRecords(company.id),
+    ]);
+
+    const assignedRefs = new Set(
+      storedDocs
+        .filter((d) => d.provider === 'google_drive' && d.providerRef)
+        .map((d) => d.providerRef),
+    );
+    const prevById = new Map(prevUnassigned.map((u) => [u.driveFileId, u]));
+    const nowIso = new Date().toISOString();
+    const rootFolderId = driveStore.getRootFolderId();
+
+    const nextUnassigned: UnassignedDriveFileRecord[] = [];
+    for (const file of listed) {
+      if (assignedRefs.has(file.id)) continue;
+      const prev = prevById.get(file.id);
+      nextUnassigned.push({
+        id: file.id,
+        companyId: company.id,
+        driveFileId: file.id,
+        name: file.name,
+        mimeType: file.mimeType,
+        sizeBytes: file.sizeBytes,
+        ...(file.webViewLink ? { webViewLink: file.webViewLink } : {}),
+        ...(file.folderPath ? { folderPath: file.folderPath } : {}),
+        rootFolderId,
+        ...(file.modifiedAtUtc ? { modifiedAtUtc: file.modifiedAtUtc } : {}),
+        discoveredAtUtc: prev?.discoveredAtUtc ?? nowIso,
+      });
+    }
+
+    await this.saveUnassignedRecords(company.id, nextUnassigned);
+
+    const updatedConfigObj: GoogleDrivePublicConfig = {
+      ...(configRecord.config as unknown as GoogleDrivePublicConfig),
+      lastSyncedAtUtc: nowIso,
+      lastSyncFilesFound: listed.length,
+      lastSyncUnassignedCount: nextUnassigned.length,
+    };
+    const nextConfigRecord: DocumentVaultConfigRecord = {
+      ...configRecord,
+      config: updatedConfigObj as unknown as Record<string, unknown>,
+      configHash: sha256Hex(
+        JSON.stringify({
+          provider: 'google_drive',
+          config: updatedConfigObj,
+          secrets: configRecord.encryptedSecrets
+            ? this.cipher.decryptJson<Record<string, string>>(configRecord.encryptedSecrets)
+            : {},
+        }),
+      ),
+      updatedAtUtc: nowIso,
+    };
+    if (configRecord.testedConfigHash === configRecord.configHash) {
+      nextConfigRecord.testedConfigHash = nextConfigRecord.configHash;
+    }
+    await store.upsertDocumentVaultConfig(nextConfigRecord);
+
+    await store.appendAudit({
+      companyId: company.id,
+      actorUserId: params.actorUserId || 'system',
+      actorRole: params.actorRole || 'System',
+      action: 'document_vault.google_drive_synced',
+      targetType: 'document_vault',
+      targetId: configRecord.id,
+      summary: `${params.trigger === 'scheduled' ? 'Scheduled' : 'Manual'} Google Drive folder sync scanned ${listed.length} file(s); ${nextUnassigned.length} unassigned`,
+      after: {
+        trigger: params.trigger,
+        rootFolderId,
+        scannedCount: listed.length,
+        unassignedCount: nextUnassigned.length,
+        syncedAtUtc: nowIso,
+      },
+    });
+
+    return {
+      syncedAtUtc: nowIso,
+      scannedCount: listed.length,
+      unassignedCount: nextUnassigned.length,
+      items: nextUnassigned,
+    };
+  }
+
+  async assignUnassignedDriveFile(params: {
+    company: Company;
+    itemId: string;
+    employeeId: string;
+    docType: string;
+    renameInDrive?: boolean;
+    actorUserId: string;
+    actorRole: string;
+    actorName: string;
+    overrideAccessToken?: string;
+  }): Promise<{
+    document: StoredDocumentRecord;
+    renamedInDrive: boolean;
+    unassignedCount: number;
+  }> {
+    const store = this.getStore();
+    const { company } = params;
+    const itemId = String(params.itemId || '').trim();
+    const employeeKey = String(params.employeeId || '').trim();
+    const docType = String(params.docType || '').trim();
+    if (!itemId || !employeeKey || !docType) {
+      throw new VaultProviderError('itemId, employeeId, and docType are required to assign an unassigned file.', {
+        code: 'VALIDATION_ERROR',
+        statusCode: 400,
+        provider: 'google_drive',
+      });
+    }
+
+    const [unassigned, employees] = await Promise.all([
+      this.loadUnassignedRecords(company.id),
+      store.listEmployees(company.id, '', ''),
+    ]);
+    const item = unassigned.find((u) => u.id === itemId || u.driveFileId === itemId);
+    if (!item) {
+      throw new VaultProviderError('Unassigned Drive file not found.', {
+        code: 'NOT_FOUND',
+        statusCode: 404,
+        provider: 'google_drive',
+      });
+    }
+    const emp = employees.find((e) => e.id === employeeKey || e.userId === employeeKey);
+    if (!emp) {
+      throw new VaultProviderError('Target employee not found in this company.', {
+        code: 'NOT_FOUND',
+        statusCode: 404,
+        provider: 'google_drive',
+      });
+    }
+
+    const { store: driveStore, configRecord } = await this.resolver.resolvePersonalDriveStore(
+      company.id,
+      params.overrideAccessToken,
+    );
+
+    // Strictly verify the Drive item lives inside the chosen root folder before assigning or renaming
+    await driveStore.assertInsideRootFolder(item.driveFileId, { allowRootItself: false });
+
+    let finalName = item.name;
+    let renamedInDrive = false;
+    if (params.renameInDrive === true) {
+      const empCodeSeg = sanitizeVaultSegment(emp.employeeCode || emp.id, 'EMP');
+      const docTypeSeg = sanitizeVaultSegment(docType, 'document');
+      const extMatch = /\.([a-zA-Z0-9]{1,10})$/.exec(item.name);
+      const ext = extMatch ? `.${extMatch[1].toLowerCase()}` : '';
+      const autoName = `${empCodeSeg}_${docTypeSeg}${ext}`;
+      const renamed = await driveStore.renameFile(item.driveFileId, autoName);
+      finalName = renamed.name || autoName;
+      renamedInDrive = true;
+    }
+
+    const nowIso = new Date().toISOString();
+    const docRecord: StoredDocumentRecord = {
+      id: uuidv7(),
+      companyId: company.id,
+      employeeId: emp.userId,
+      docType,
+      provider: 'google_drive',
+      providerRef: item.driveFileId,
+      vaultConfigId: configRecord.id,
+      originalName: finalName,
+      sizeBytes: item.sizeBytes,
+      mimeType: item.mimeType || 'application/octet-stream',
+      checksumSha256: '',
+      uploaderUserId: params.actorUserId,
+      uploadedAtUtc: item.modifiedAtUtc || nowIso,
+      reviewStatus: 'pending',
+    };
+
+    await store.createStoredDocument(docRecord);
+    const remaining = unassigned.filter((u) => u.driveFileId !== item.driveFileId);
+    await this.saveUnassignedRecords(company.id, remaining);
+
+    await store.appendAudit({
+      companyId: company.id,
+      actorUserId: params.actorUserId,
+      actorRole: params.actorRole,
+      action: 'document_vault.unassigned_assigned',
+      targetType: 'stored_document',
+      targetId: docRecord.id,
+      summary: `Assigned Drive file "${item.name}" to ${emp.fullName} (${emp.employeeCode || emp.id}) as ${docType}${renamedInDrive ? ` and renamed to "${finalName}"` : ''}`,
+      after: {
+        employeeId: emp.id,
+        employeeCode: emp.employeeCode,
+        docType,
+        driveFileId: item.driveFileId,
+        originalName: finalName,
+        renamedInDrive,
+      },
+    });
+
+    return {
+      document: docRecord,
+      renamedInDrive,
+      unassignedCount: remaining.length,
+    };
+  }
+
+  async runDueScheduledSyncs(nowMs = Date.now()): Promise<Array<{ companyId: string; ok: boolean; scannedCount?: number; error?: string }>> {
+    const store = this.getStore();
+    const companies = await store.listCompanies();
+    const results: Array<{ companyId: string; ok: boolean; scannedCount?: number; error?: string }> = [];
+
+    for (const company of companies) {
+      if (!company.featureFlags?.documentVault) continue;
+      const cfg = await store.getDocumentVaultConfig(company.id, 'google_drive');
+      if (!cfg || !cfg.encryptedSecrets) continue;
+      const gd = cfg.config as Partial<GoogleDrivePublicConfig>;
+      if (gd.authMode !== 'oauth_personal' || gd.requiresReconnect || gd.autoSyncEnabled === false) continue;
+      if (!gd.rootFolderId) continue;
+
+      const intervalMin = Math.max(1, Number(gd.syncIntervalMinutes) || DEFAULT_DRIVE_SYNC_INTERVAL_MINUTES);
+      const lastMs = gd.lastSyncedAtUtc ? Date.parse(gd.lastSyncedAtUtc) : 0;
+      if (lastMs && Number.isFinite(lastMs) && nowMs - lastMs < intervalMin * 60_000) {
+        continue;
+      }
+
+      try {
+        const res = await this.syncPersonalGoogleDriveFolder({
+          company,
+          trigger: 'scheduled',
+          actorUserId: 'system',
+          actorRole: 'System',
+          actorName: 'Drive Sync Scheduler',
+        });
+        results.push({ companyId: company.id, ok: true, scannedCount: res.scannedCount });
+      } catch (err) {
+        results.push({
+          companyId: company.id,
+          ok: false,
+          error: err instanceof Error ? err.message : 'Scheduled sync failed',
+        });
+      }
+    }
+    return results;
+  }
+
+  startSyncScheduler(options?: { tickIntervalMs?: number }): void {
+    this.stopSyncScheduler();
+    const tickMs = Math.max(10_000, options?.tickIntervalMs ?? 60_000);
+    this.syncSchedulerTimer = setInterval(() => {
+      void this.runDueScheduledSyncs().catch(() => undefined);
+    }, tickMs);
+    this.syncSchedulerTimer.unref?.();
+  }
+
+  stopSyncScheduler(): void {
+    if (this.syncSchedulerTimer) {
+      clearInterval(this.syncSchedulerTimer);
+      this.syncSchedulerTimer = null;
+    }
   }
 }

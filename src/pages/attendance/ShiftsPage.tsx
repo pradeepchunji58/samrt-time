@@ -44,6 +44,7 @@ export function ShiftsPage({ lang, user: _user, company: _company, workSites }: 
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editShift, setEditShift] = useState<ShiftDefinitionDTO | null>(null);
+  const [deleteShiftTarget, setDeleteShiftTarget] = useState<ShiftDefinitionDTO | null>(null);
 
   const [formCode, setFormCode] = useState('');
   const [formNameEn, setFormNameEn] = useState('');
@@ -108,11 +109,13 @@ export function ShiftsPage({ lang, user: _user, company: _company, workSites }: 
     }
   }
 
-  async function handleDeleteShift(s: ShiftDefinitionDTO) {
-    if (!window.confirm(`Delete shift "${s.nameEn}"?`)) return;
+  async function confirmDeleteShift() {
+    if (!deleteShiftTarget) return;
+    const target = deleteShiftTarget;
+    setDeleteShiftTarget(null);
     setError(null);
     try {
-      await api.deleteCompanyShift(s.id);
+      await api.deleteCompanyShift(target.id);
       setNotice('Shift deleted.');
       void loadShifts();
     } catch (err) {
@@ -121,14 +124,58 @@ export function ShiftsPage({ lang, user: _user, company: _company, workSites }: 
   }
 
   const columns: Column<ShiftDefinitionDTO>[] = [
-    { key: 'code', header: 'Code', render: (s) => <span style={{ fontWeight: 600 }}>{s.code}</span> },
-    { key: 'name', header: 'Shift Name', render: (s) => <div>{lang === 'ar' ? s.nameAr : s.nameEn} <span style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>({s.type})</span></div> },
-    { key: 'time', header: 'Timing', render: (s) => <span>{s.startLocal} - {s.endLocal} {s.crossMidnight ? '(Overnight)' : ''}</span> },
-    { key: 'grace', header: 'Grace / OT', render: (s) => <span>{s.graceMinutes}m grace · {s.overtimeAllowed ? 'OT Allowed' : 'No OT'}</span> },
-    { key: 'staff', header: 'Assigned Staff', render: (s) => <span>{s.staffCount ?? 0} employees</span> },
+    {
+      key: 'code',
+      header: 'Code',
+      sortType: 'text',
+      filterType: 'text',
+      sortValue: (s) => s.code,
+      filterValue: (s) => s.code,
+      render: (s) => <span style={{ fontWeight: 600 }}>{s.code}</span>,
+    },
+    {
+      key: 'name',
+      header: 'Shift Name',
+      sortType: 'text',
+      filterType: 'select',
+      sortValue: (s) => (lang === 'ar' ? s.nameAr : s.nameEn),
+      filterValue: (s) => s.type,
+      searchValue: (s) => `${s.nameEn} ${s.nameAr} ${s.type}`,
+      render: (s) => <div>{lang === 'ar' ? s.nameAr : s.nameEn} <span style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>({s.type})</span></div>,
+    },
+    {
+      key: 'time',
+      header: 'Timing',
+      sortType: 'text',
+      filterType: 'text',
+      sortValue: (s) => s.startLocal,
+      filterValue: (s) => `${s.startLocal} - ${s.endLocal}${s.crossMidnight ? ' Overnight' : ''}`,
+      render: (s) => <span>{s.startLocal} - {s.endLocal} {s.crossMidnight ? '(Overnight)' : ''}</span>,
+    },
+    {
+      key: 'grace',
+      header: 'Grace / OT',
+      sortType: 'number',
+      filterType: 'text',
+      sortValue: (s) => s.graceMinutes,
+      filterValue: (s) => `${s.graceMinutes}m ${s.overtimeAllowed ? 'OT Allowed' : 'No OT'}`,
+      render: (s) => <span>{s.graceMinutes}m grace · {s.overtimeAllowed ? 'OT Allowed' : 'No OT'}</span>,
+    },
+    {
+      key: 'staff',
+      header: 'Assigned Staff',
+      numeric: true,
+      sortType: 'number',
+      filterType: 'text',
+      sortValue: (s) => s.staffCount ?? 0,
+      filterValue: (s) => String(s.staffCount ?? 0),
+      render: (s) => <span>{s.staffCount ?? 0} employees</span>,
+    },
     {
       key: 'actions',
       header: 'Actions',
+      sortable: false,
+      filterType: 'none',
       render: (s) => (
         <div style={{ display: 'flex', gap: 6 }}>
           <Button
@@ -151,7 +198,7 @@ export function ShiftsPage({ lang, user: _user, company: _company, workSites }: 
           >
             Edit
           </Button>
-          <Button size="sm" variant="secondary" onClick={() => void handleDeleteShift(s)}>
+          <Button size="sm" variant="secondary" onClick={() => setDeleteShiftTarget(s)}>
             Delete
           </Button>
         </div>
@@ -192,6 +239,8 @@ export function ShiftsPage({ lang, user: _user, company: _company, workSites }: 
         </p>
 
         <Table
+          tableId="company-shifts"
+          userId={_user.userId}
           columns={columns}
           rows={shifts}
           rowKey={(s) => s.id}
@@ -316,6 +365,28 @@ export function ShiftsPage({ lang, user: _user, company: _company, workSites }: 
             <Button type="submit">Save Shift</Button>
           </div>
         </form>
+      </Modal>
+
+      <Modal
+        open={Boolean(deleteShiftTarget)}
+        title={deleteShiftTarget ? `Delete Shift · ${deleteShiftTarget.nameEn}` : 'Delete Shift'}
+        onClose={() => setDeleteShiftTarget(null)}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <p style={{ margin: 0, fontSize: 13 }}>
+            {deleteShiftTarget
+              ? `Delete shift "${deleteShiftTarget.nameEn}" (${deleteShiftTarget.code})?`
+              : ''}
+          </p>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+            <Button type="button" variant="secondary" onClick={() => setDeleteShiftTarget(null)}>
+              {t.cancel}
+            </Button>
+            <Button type="button" variant="danger" onClick={() => void confirmDeleteShift()}>
+              Delete
+            </Button>
+          </div>
+        </div>
       </Modal>
     </div>
   );

@@ -111,6 +111,7 @@ test('TASK N1 / C2: SuperAdmin menu groups and item labels follow the exact 9-gr
     'Roles and Access',
     'System Updates',
     'Data Connections',
+    'Mobile Application',
     'Mobile Emulator',
   ]);
 

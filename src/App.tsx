@@ -6,8 +6,10 @@ import { SessionDevicesModal } from './components/SessionDevicesModal';
 import { PhotoPipelineModal } from './components/PhotoPipelineModal';
 import { Button } from './components/ui/Button';
 import { Card } from './components/ui/Card';
+import { setCurrentTableUserKey } from './components/ui/tableUtils';
 import { translations, type Lang } from './i18n/translations';
 import { SetupOrLoginPage } from './pages/SetupOrLoginPage';
+import { MobileDownloadPage } from './pages/MobileDownloadPage';
 import { PublicAssetQrPage } from './pages/assets/PublicAssetQrPage';
 import { renderRegisteredPage, resolveClientLegacyRoute } from './routes/pageRegistry';
 import type {
@@ -153,6 +155,7 @@ export default function App() {
       try {
         setActiveCompanyHeader(companyIdOverride || null);
         const [meRes, modRes, compRes] = await Promise.all([api.me(), api.modules(), api.companies()]);
+        setCurrentTableUserKey(meRes.user.userId);
         setUser(meRes.user);
         if (isValidThemeMode(meRes.user.themePreference)) {
           setThemeMode(meRes.user.themePreference);
@@ -287,6 +290,7 @@ export default function App() {
   async function handleLogout() {
     await api.logout();
     clearAuthMemory();
+    setCurrentTableUserKey(null);
     setActiveCompanyHeader(null);
     setUser(null);
     setSecurityOpen(false);
@@ -311,6 +315,23 @@ export default function App() {
   }
 
   const browserPath = readBrowserPathname();
+  const normalizedBrowserPath = browserPath.replace(/\/+$/, '') || '/';
+  if (normalizedBrowserPath === '/download') {
+    return (
+      <MobileDownloadPage
+        lang={lang}
+        onToggleLang={() => setLang((l) => (l === 'en' ? 'ar' : 'en'))}
+        themeMode={themeMode}
+        onChangeTheme={handleChangeTheme}
+        isAuthenticated={Boolean(user)}
+        onGoSignIn={() => {
+          const target = user ? (user.role === 'Employee' ? '/attendance/my' : '/attendance/dashboard') : '/';
+          window.history.pushState(null, '', target);
+          setActivePath(target);
+        }}
+      />
+    );
+  }
   if (browserPath.startsWith('/qr/asset/')) {
     const qrToken = decodeURIComponent(browserPath.slice('/qr/asset/'.length).split('/')[0] || '');
     return (

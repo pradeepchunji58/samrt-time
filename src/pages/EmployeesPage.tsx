@@ -9,7 +9,13 @@ import { Card } from '../components/ui/Card';
 import { SelectField, TextField } from '../components/ui/Input';
 import { Modal } from '../components/ui/Modal';
 import { StatusText } from '../components/ui/StatusText';
-import { Table, type Column } from '../components/ui/Table';
+import {
+  getStoredPageSize,
+  PAGE_SIZE_OPTIONS,
+  saveStoredPageSize,
+  Table,
+  type Column,
+} from '../components/ui/Table';
 import { Tabs } from '../components/ui/Tabs';
 import { translations, type Lang } from '../i18n/translations';
 import type {
@@ -104,9 +110,11 @@ export function EmployeesPage({
   const [selectedDepartments, setSelectedDepartments] = useState<string[]>([]);
   const [siteFilterOpen, setSiteFilterOpen] = useState(false);
   const [deptFilterOpen, setDeptFilterOpen] = useState(false);
-  const [sortBy, setSortBy] = useState<string>('fullName');
-  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
-  const [pageSize, setPageSize] = useState<number>(25);
+  const [sortBy] = useState<string>('fullName');
+  const [sortDir] = useState<'asc' | 'desc'>('asc');
+  const [pageSize, setPageSize] = useState<number>(() =>
+    getStoredPageSize('employees-directory', user.userId),
+  );
   const [pageIndex, setPageIndex] = useState<number>(1);
 
   // Columns Chooser & Per-User Persisted Ordering
@@ -413,15 +421,6 @@ export function EmployeesPage({
     }
   }
 
-  function handleSortHeader(field: string) {
-    if (sortBy === field) {
-      setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
-    } else {
-      setSortBy(field);
-      setSortDir('asc');
-    }
-  }
-
   const COLUMN_LABELS: Record<string, string> = {
     employeeCode: t.employeeCode || 'Employee ID',
     fullName: t.fullName || 'Employee Name',
@@ -440,20 +439,20 @@ export function EmployeesPage({
   const columnDefs: Record<string, Column<EmployeeDTO>> = {
     employeeCode: {
       key: 'employeeCode',
-      header: (
-        <button type="button" className={styles.sortableHeaderBtn} onClick={() => handleSortHeader('employeeCode')}>
-          {COLUMN_LABELS.employeeCode} {sortBy === 'employeeCode' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
-        </button>
-      ),
+      header: COLUMN_LABELS.employeeCode,
+      sortType: 'text',
+      filterType: 'text',
+      sortValue: (e) => e.employeeCode || e.userId,
+      filterValue: (e) => e.employeeCode || e.userId,
       render: (e) => <span className={styles.monoCell}>{e.employeeCode || e.userId}</span>,
     },
     fullName: {
       key: 'fullName',
-      header: (
-        <button type="button" className={styles.sortableHeaderBtn} onClick={() => handleSortHeader('fullName')}>
-          {COLUMN_LABELS.fullName} {sortBy === 'fullName' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
-        </button>
-      ),
+      header: COLUMN_LABELS.fullName,
+      sortType: 'text',
+      filterType: 'text',
+      sortValue: (e) => e.fullName,
+      filterValue: (e) => `${e.fullName} ${e.fullNameAr || ''} ${e.designation || e.jobTitle || e.email}`,
       render: (e) => (
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
           <EmployeeAvatar name={e.fullName} photoUrl={e.processedPhotoUrl} photoStatus={e.photoStatus} size="sm" />
@@ -475,11 +474,11 @@ export function EmployeesPage({
     },
     workSiteName: {
       key: 'workSiteName',
-      header: (
-        <button type="button" className={styles.sortableHeaderBtn} onClick={() => handleSortHeader('projectName')}>
-          {COLUMN_LABELS.workSiteName} {sortBy === 'projectName' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
-        </button>
-      ),
+      header: COLUMN_LABELS.workSiteName,
+      sortType: 'text',
+      filterType: 'select',
+      sortValue: (e) => e.workSiteName || siteNameMap.get(e.workSiteId) || e.workSiteId,
+      filterValue: (e) => e.workSiteName || siteNameMap.get(e.workSiteId) || e.workSiteId,
       render: (e) => {
         const name = e.workSiteName || siteNameMap.get(e.workSiteId) || e.workSiteId;
         const count = e.assignedProjectIds?.length || 1;
@@ -493,11 +492,12 @@ export function EmployeesPage({
     },
     departmentRole: {
       key: 'departmentRole',
-      header: (
-        <button type="button" className={styles.sortableHeaderBtn} onClick={() => handleSortHeader('department')}>
-          {COLUMN_LABELS.departmentRole} {sortBy === 'department' ? (sortDir === 'asc' ? '↑' : '↓') : ''}
-        </button>
-      ),
+      header: COLUMN_LABELS.departmentRole,
+      sortType: 'text',
+      filterType: 'select',
+      sortValue: (e) => e.department,
+      filterValue: (e) => e.department,
+      searchValue: (e) => `${e.department} ${e.role} ${e.employeeType || ''}`,
       render: (e) => (
         <div>
           <div>{e.department}</div>
@@ -511,6 +511,10 @@ export function EmployeesPage({
     nationalId: {
       key: 'nationalId',
       header: COLUMN_LABELS.nationalId,
+      sortType: 'text',
+      filterType: 'text',
+      sortValue: (e) => (canViewSensitive && e.nationalId ? e.nationalId : e.nationalIdMasked),
+      filterValue: (e) => (canViewSensitive && e.nationalId ? e.nationalId : e.nationalIdMasked),
       render: (e) => (
         <span className={styles.monoCell}>
           {canViewSensitive && e.nationalId ? e.nationalId : e.nationalIdMasked}
@@ -520,6 +524,10 @@ export function EmployeesPage({
     mobile: {
       key: 'mobile',
       header: COLUMN_LABELS.mobile,
+      sortType: 'text',
+      filterType: 'text',
+      sortValue: (e) => (canUnmaskPhone && e.mobile ? e.mobile : e.mobileMasked),
+      filterValue: (e) => (canUnmaskPhone && e.mobile ? e.mobile : e.mobileMasked),
       render: (e) => (
         <span className={styles.monoCell}>
           {canUnmaskPhone && e.mobile ? e.mobile : e.mobileMasked}
@@ -529,31 +537,56 @@ export function EmployeesPage({
     email: {
       key: 'email',
       header: COLUMN_LABELS.email,
+      sortType: 'text',
+      filterType: 'text',
+      sortValue: (e) => e.email,
+      filterValue: (e) => e.email,
       render: (e) => <span>{e.email}</span>,
     },
     designation: {
       key: 'designation',
       header: COLUMN_LABELS.designation,
+      sortType: 'text',
+      filterType: 'text',
+      sortValue: (e) => e.designation || e.jobTitle || '',
+      filterValue: (e) => e.designation || e.jobTitle || '',
       render: (e) => <span>{e.designation || e.jobTitle || '—'}</span>,
     },
     employeeType: {
       key: 'employeeType',
       header: COLUMN_LABELS.employeeType,
+      sortType: 'text',
+      filterType: 'select',
+      sortValue: (e) => e.employeeType || 'TDC',
+      filterValue: (e) => e.employeeType || 'TDC',
       render: (e) => <span>{e.employeeType || 'TDC'}</span>,
     },
     photoStatus: {
       key: 'photoStatus',
       header: COLUMN_LABELS.photoStatus,
+      sortType: 'text',
+      filterType: 'select',
+      sortValue: (e) => e.photoStatus || 'none',
+      filterValue: (e) => e.photoStatus || 'none',
       render: (e) => <span className={styles.monoCell}>{e.photoStatus || 'none'}</span>,
     },
     consent: {
       key: 'consent',
       header: COLUMN_LABELS.consent,
+      sortType: 'date',
+      filterType: 'date',
+      sortValue: (e) => e.consentRecordedAtUtc,
+      filterValue: (e) => e.consentRecordedAtUtc?.slice(0, 10) || '',
+      searchValue: (e) => `${e.consentVersion} ${e.consentRecordedAtUtc?.slice(0, 10) || ''}`,
       render: (e) => <span className={styles.monoCell}>{e.consentVersion} · {e.consentRecordedAtUtc.slice(0, 10)}</span>,
     },
     active: {
       key: 'active',
       header: COLUMN_LABELS.active,
+      sortType: 'text',
+      filterType: 'select',
+      sortValue: (e) => (e.active ? 'Active' : 'Inactive'),
+      filterValue: (e) => (e.active ? 'Active' : 'Inactive'),
       render: (e) => <StatusText tone={e.active ? 'success' : 'neutral'} label={e.active ? 'Active' : 'Inactive'} />,
     },
   };
@@ -563,6 +596,8 @@ export function EmployeesPage({
     {
       key: 'actions',
       header: t.actions,
+      sortable: false,
+      filterType: 'none',
       render: (e) => (
         <div className={styles.iconActionGroup}>
           <button
@@ -609,6 +644,10 @@ export function EmployeesPage({
     {
       key: 'emp',
       header: t.employee,
+      sortType: 'text',
+      filterType: 'text',
+      sortValue: (p) => p.fullName,
+      filterValue: (p) => `${p.fullName} ${p.employeeCode || p.userId} ${p.department}`,
       render: (p) => (
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
           <EmployeeAvatar name={p.fullName} photoUrl={p.pendingPhotoUrl || p.processedPhotoUrl} photoStatus={p.photoStatus} size="sm" />
@@ -622,6 +661,10 @@ export function EmployeesPage({
     {
       key: 'status',
       header: t.status,
+      sortType: 'text',
+      filterType: 'select',
+      sortValue: (p) => p.photoStatus,
+      filterValue: (p) => p.photoStatus,
       render: (p) => (
         <div>
           <StatusText
@@ -635,6 +678,8 @@ export function EmployeesPage({
     {
       key: 'act',
       header: t.actions,
+      sortable: false,
+      filterType: 'none',
       render: (p) => (
         <div className={styles.actionRow}>
           <Button
@@ -671,6 +716,10 @@ export function EmployeesPage({
     {
       key: 'emp',
       header: t.employee,
+      sortType: 'text',
+      filterType: 'text',
+      sortValue: (r) => r.fullNameEn || r.employeeId,
+      filterValue: (r) => `${r.fullNameEn || ''} ${r.fullNameAr || ''} ${r.employeeId} ${r.department}`,
       render: (r) => (
         <div>
           <div>{r.fullNameEn || r.employeeId}</div>
@@ -685,11 +734,19 @@ export function EmployeesPage({
       key: 'docs',
       header: t.uploadedDocumentsLabel,
       numeric: true,
+      sortType: 'number',
+      filterType: 'text',
+      sortValue: (r) => r.documents.length,
+      filterValue: (r) => String(r.documents.length),
       render: (r) => <span className={styles.monoCell}>{r.documents.length}</span>,
     },
     {
       key: 'status',
       header: t.status,
+      sortType: 'text',
+      filterType: 'select',
+      sortValue: (r) => r.submissionStatus,
+      filterValue: (r) => r.submissionStatus,
       render: (r) => (
         <StatusText
           tone={
@@ -708,6 +765,8 @@ export function EmployeesPage({
     {
       key: 'action',
       header: t.actions,
+      sortable: false,
+      filterType: 'none',
       render: (r) => (
         <Button
           size="sm"
@@ -805,16 +864,18 @@ export function EmployeesPage({
                   )}
                 </div>
 
-                <input
-                  type="search"
-                  className={styles.searchInput}
-                  value={query}
-                  onChange={(e) => {
-                    setQuery(e.target.value);
-                    onSearch(e.target.value);
-                  }}
-                  placeholder={t.searchEmployeesPlaceholder}
-                />
+                {viewMode === 'tiles' && (
+                  <input
+                    type="search"
+                    className={styles.searchInput}
+                    value={query}
+                    onChange={(e) => {
+                      setQuery(e.target.value);
+                      onSearch(e.target.value);
+                    }}
+                    placeholder={t.searchEmployeesPlaceholder}
+                  />
+                )}
 
                 <div className={styles.popoverAnchor}>
                   <Button
@@ -916,12 +977,15 @@ export function EmployeesPage({
 
             {viewMode === 'table' ? (
               <Table
+                tableId="employees-directory"
+                userId={user.userId}
                 columns={columns}
-                rows={pagedEmployees}
+                rows={directoryItems}
                 rowKey={(e) => e.id}
                 emptyText={t.emptyState}
                 loading={loading || directoryLoading}
                 loadingText={t.loading}
+                searchPlaceholder={t.searchEmployeesPlaceholder}
               />
             ) : (
               <div className={styles.tileGrid}>
@@ -984,48 +1048,56 @@ export function EmployeesPage({
               </div>
             )}
 
-            <div className={styles.paginationBar}>
-              <div>
-                Showing {pagedEmployees.length} of {directoryItems.length} employee(s)
+            {viewMode === 'tiles' && (
+              <div className={styles.paginationBar}>
+                <div>
+                  Showing {pagedEmployees.length} of {directoryItems.length} employee(s)
+                </div>
+                <div className={styles.actionRow}>
+                  <select
+                    className={styles.selectInput}
+                    aria-label="Records per page"
+                    value={pageSize}
+                    onChange={(e) => {
+                      const saved = saveStoredPageSize('employees-directory', Number(e.target.value), user.userId);
+                      setPageSize(saved);
+                    }}
+                  >
+                    {PAGE_SIZE_OPTIONS.map((sz) => (
+                      <option key={sz} value={sz}>
+                        {sz} / page
+                      </option>
+                    ))}
+                  </select>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={safePageIndex <= 1}
+                    onClick={() => setPageIndex((p) => Math.max(1, p - 1))}
+                  >
+                    Prev
+                  </Button>
+                  <span className={styles.monoCell}>
+                    Page {safePageIndex} / {totalPages}
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={safePageIndex >= totalPages}
+                    onClick={() => setPageIndex((p) => Math.min(totalPages, p + 1))}
+                  >
+                    Next
+                  </Button>
+                </div>
               </div>
-              <div className={styles.actionRow}>
-                <select
-                  className={styles.selectInput}
-                  aria-label="Rows per page"
-                  value={pageSize}
-                  onChange={(e) => setPageSize(Number(e.target.value) || 25)}
-                >
-                  <option value={15}>15 / page</option>
-                  <option value={25}>25 / page</option>
-                  <option value={50}>50 / page</option>
-                  <option value={100}>100 / page</option>
-                </select>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={safePageIndex <= 1}
-                  onClick={() => setPageIndex((p) => Math.max(1, p - 1))}
-                >
-                  Prev
-                </Button>
-                <span className={styles.monoCell}>
-                  Page {safePageIndex} / {totalPages}
-                </span>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={safePageIndex >= totalPages}
-                  onClick={() => setPageIndex((p) => Math.min(totalPages, p + 1))}
-                >
-                  Next
-                </Button>
-              </div>
-            </div>
+            )}
           </>
         )}
 
         {tab === 'photos' && (
           <Table
+            tableId="employees-photo-reviews"
+            userId={user.userId}
             columns={photoReviewColumns}
             rows={photoReviews}
             rowKey={(p) => p.employeeId}
@@ -1037,6 +1109,8 @@ export function EmployeesPage({
 
         {tab === 'reviews' && (
           <Table
+            tableId="employees-profile-reviews"
+            userId={user.userId}
             columns={reviewColumns}
             rows={reviews}
             rowKey={(r) => r.userId}

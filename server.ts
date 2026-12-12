@@ -40,6 +40,7 @@ import { createCompanyRouter } from './server/routes/company-router.ts';
 import { createWorkSiteRouter } from './server/routes/worksite-router.ts';
 import { createSystemRouter, type SafeSwitchVerification } from './server/routes/system-router.ts';
 import { createAssetsRouter } from './server/routes/assets-router.ts';
+import { createPresentationRouter } from './server/routes/presentation-router.ts';
 import { resolveEffectiveRbac, syncRolesAndMatrixWithCatalog } from './server/modules/rbac.ts';
 import { evaluateStartupGate } from './server/modules/migrations.ts';
 import { getCodeVersion } from './server/version.ts';
@@ -1330,12 +1331,19 @@ async function startServer() {
   // Keep every server request timeout shorter than the hosting platform's proxy timeout so users receive JSON 503 instead of a bare 408
   const defaultReqTimeoutMs = Math.min(20_000, Math.max(4_000, Number(process.env.REQUEST_TIMEOUT_MS || 12_000) || 12_000));
   app.use('/api', (req, res, next) => {
+    const isMobileUpload = req.path.includes('/mobile/releases/upload');
     const isLongControlOp =
       req.path.includes('/data-connections/database/verify-and-switch') ||
       req.path.includes('/data-connections/migrate/') ||
       req.path.includes('/system/backups') ||
       req.path.includes('/system/updates');
-    const budgetMs = isLongControlOp ? Math.max(defaultReqTimeoutMs, 22_000) : req.path === '/v1/auth/login' ? Math.min(defaultReqTimeoutMs, 8_000) : defaultReqTimeoutMs;
+    const budgetMs = isMobileUpload
+      ? Math.max(defaultReqTimeoutMs, 120_000)
+      : isLongControlOp
+        ? Math.max(defaultReqTimeoutMs, 22_000)
+        : req.path === '/v1/auth/login'
+          ? Math.min(defaultReqTimeoutMs, 8_000)
+          : defaultReqTimeoutMs;
     const timer = setTimeout(() => {
       if (res.headersSent || res.writableEnded) return;
       const dep = storeRef.current.adapterName || 'server';
@@ -1412,6 +1420,9 @@ async function startServer() {
         p.startsWith('/api/v1/setup/') ||
         p === '/api/v1/companies/public' ||
         p === '/api/v1/modules' ||
+        p === '/api/v1/mobile/app-info' ||
+        p === '/api/v1/mobile/download' ||
+        p === '/download' ||
         p.startsWith('/assets/') ||
         p.startsWith('/@vite') ||
         p.startsWith('/src/') ||
@@ -3692,16 +3703,136 @@ async function startServer() {
       const cid = req.principal!.activeCompanyId;
       const actionFilter = typeof req.query.action === 'string' ? req.query.action.trim() : undefined;
       const cursorRaw = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : undefined;
-      const limitRaw = Number(req.query.limit || 50);
-      const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(200, Math.floor(limitRaw)) : 50;
+      const hasTableQuery =
+        req.query.page !== undefined ||
+        req.query.pageSize !== undefined ||
+        req.query.q !== undefined ||
+        req.query.actor !== undefined ||
+        req.query.target !== undefined ||
+        req.query.summary !== undefined ||
+        req.query.diff !== undefined ||
+        req.query.reason !== undefined ||
+        req.query.dateFrom !== undefined ||
+        req.query.dateTo !== undefined ||
+        req.query.sortBy !== undefined;
 
-      const page = await storeRef.current.queryAudit({
+      if (!hasTableQuery) {
+        const limitRaw = Number(req.query.limit || 50);
+        const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(500, Math.floor(limitRaw)) : 50;
+        const page = await storeRef.current.queryAudit({
+          companyId: cid,
+          action: actionFilter || undefined,
+          cursor: cursorRaw || undefined,
+          limit,
+        });
+        res.json(page);
+        return;
+      }
+
+      const full = await storeRef.current.queryAudit({
         companyId: cid,
-        action: actionFilter || undefined,
-        cursor: cursorRaw || undefined,
-        limit,
+        limit: 5000,
       });
-      res.json(page);
+      const allEntries = full.items;
+
+      const actorSet = new Set<string>();
+      const actionSet = new Set<string>();
+      const targetSet = new Set<string>();
+      for (const e of allEntries) {
+        if (e.actorUserId) actorSet.add(e.actorUserId);
+        if (e.action) actionSet.add(e.action);
+        if (e.targetType) targetSet.add(e.targetType);
+      }
+
+      const q = String(req.query.q || '').trim().toLowerCase();
+      const actorQ = String(req.query.actor || '').trim().toLowerCase();
+      const actionQ = String(req.query.action || '').trim().toLowerCase();
+      const targetQ = String(req.query.target || '').trim().toLowerCase();
+      const summaryQ = String(req.query.summary || '').trim().toLowerCase();
+      const diffQ = String(req.query.diff || '').trim().toLowerCase();
+      const reasonQ = String(req.query.reason || '').trim().toLowerCase();
+      const dateFrom = String(req.query.dateFrom || '').trim();
+      const dateTo = String(req.query.dateTo || '').trim();
+
+      const filtered = allEntries.filter((e) => {
+        const actorStr = String(e.actorUserId || '');
+        const targetStr = `${e.targetType}:${e.targetId}`;
+        const diffStr = e.before || e.after ? JSON.stringify({ before: e.before, after: e.after }) : '';
+        if (actorQ && actorStr.toLowerCase() !== actorQ && !actorStr.toLowerCase().includes(actorQ)) return false;
+        if (actionQ && String(e.action || '').toLowerCase() !== actionQ) return false;
+        if (targetQ && String(e.targetType || '').toLowerCase() !== targetQ && !targetStr.toLowerCase().includes(targetQ)) {
+          return false;
+        }
+        if (summaryQ && !String(e.summary || '').toLowerCase().includes(summaryQ)) return false;
+        if (diffQ && !diffStr.toLowerCase().includes(diffQ)) return false;
+        if (reasonQ && !String(e.reason || '').toLowerCase().includes(reasonQ)) return false;
+        if (dateFrom || dateTo) {
+          const ymd = String(e.occurredAtUtc || '').slice(0, 10);
+          if (!ymd) return false;
+          if (dateFrom && ymd < dateFrom) return false;
+          if (dateTo && ymd > dateTo) return false;
+        }
+        if (q) {
+          const hay = [e.occurredAtUtc, actorStr, e.action, targetStr, e.summary, diffStr, e.reason]
+            .filter(Boolean)
+            .join(' ')
+            .toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      const sortBy = String(req.query.sortBy || '').trim();
+      const sortDir = String(req.query.sortDir || '').trim();
+      if (sortBy && sortBy !== 'none' && sortDir && sortDir !== 'none') {
+        const mult = sortDir === 'desc' ? -1 : 1;
+        filtered.sort((a, b) => {
+          const getVal = (row: typeof a): string => {
+            switch (sortBy) {
+              case 'at':
+              case 'occurredAtUtc':
+                return row.occurredAtUtc || '';
+              case 'actor':
+                return row.actorUserId || '';
+              case 'action':
+                return row.action || '';
+              case 'target':
+                return `${row.targetType}:${row.targetId}`;
+              case 'summary':
+                return row.summary || '';
+              case 'diff':
+                return row.before || row.after ? JSON.stringify({ before: row.before, after: row.after }) : '';
+              case 'reason':
+                return row.reason || '';
+              default:
+                return '';
+            }
+          };
+          const va = getVal(a);
+          const vb = getVal(b);
+          if (sortBy === 'at' || sortBy === 'occurredAtUtc') {
+            return (Date.parse(va) - Date.parse(vb)) * mult;
+          }
+          return va.localeCompare(vb, undefined, { numeric: true, sensitivity: 'base' }) * mult;
+        });
+      }
+
+      const pageNum = Math.max(1, Number(req.query.page || 1));
+      const pageSize = Math.max(1, Math.min(500, Number(req.query.pageSize || 50)));
+      const start = (pageNum - 1) * pageSize;
+      const items = filtered.slice(start, start + pageSize);
+      res.json({
+        items,
+        total: filtered.length,
+        page: pageNum,
+        pageSize,
+        hasMore: start + pageSize < filtered.length,
+        selectOptions: {
+          actor: Array.from(actorSet).sort((x, y) => x.localeCompare(y)),
+          action: Array.from(actionSet).sort((x, y) => x.localeCompare(y)),
+          target: Array.from(targetSet).sort((x, y) => x.localeCompare(y)),
+        },
+      });
     }),
   );
 
@@ -3781,6 +3912,14 @@ async function startServer() {
       requirePermission,
       asyncHandler,
       getStore: () => storeRef.current,
+    }),
+  );
+
+  app.use(
+    '/api/v1',
+    createPresentationRouter({
+      authMiddleware,
+      asyncHandler,
     }),
   );
 
@@ -3900,10 +4039,13 @@ async function startServer() {
   }, 15 * 60 * 1000);
   redisKeepAliveTimer.unref();
 
+  ctx.documentVault.startSyncScheduler();
+
   const shutdown = (signal: string) => {
     console.log(`Received ${signal}, shutting down Smart Attendance server...`);
     clearInterval(locationPurgeTimer);
     clearInterval(redisKeepAliveTimer);
+    ctx.documentVault.stopSyncScheduler();
     ctx.healthMonitor.stop();
     httpServer.close(() => {
       if (viteInstance) {

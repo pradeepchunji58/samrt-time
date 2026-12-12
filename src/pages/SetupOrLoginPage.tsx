@@ -311,21 +311,29 @@ export function SetupOrLoginPage({
               <span>{lang === 'ar' ? 'تحميل تطبيق الأندرويد' : 'Download Android App'}</span>
             </span>
             <span style={{ fontFamily: 'var(--font-mono)', fontSize: 12, color: 'var(--color-text-muted)' }}>
-              v{mobileInfo.version}+{mobileInfo.buildNumber}
+              v{mobileInfo.version}
             </span>
           </div>
           <div className={styles.mobileDownloadBody}>
             <QrCodeMatrix
-              value={`${(mobileInfo.publicAppUrl || (typeof window !== 'undefined' ? window.location.origin : '')).replace(/\/+$/, '')}${mobileInfo.downloadUrl}`}
+              value={`${(mobileInfo.publicAppUrl || (typeof window !== 'undefined' ? window.location.origin : 'https://tdc-work.ai.studio')).replace(/\/+$/, '')}/download`}
               size={104}
               label="Android App Download QR"
             />
             <div className={styles.mobileDownloadMeta}>
               <div>
                 {lang === 'ar'
-                  ? `أندرويد ${mobileInfo.minimumAndroidVersion} أو أحدث`
-                  : `Android ${mobileInfo.minimumAndroidVersion}+`}
+                  ? `أندرويد ${mobileInfo.minimumAndroidVersion} · ${(mobileInfo.packageInfo?.sizeBytes ? (mobileInfo.packageInfo.sizeBytes / (1024 * 1024)).toFixed(2) : '0')} MB`
+                  : `Android ${mobileInfo.minimumAndroidVersion} · ${mobileInfo.packageInfo?.sizeBytes ? `${(mobileInfo.packageInfo.sizeBytes / (1024 * 1024)).toFixed(2)} MB` : '—'}`}
               </div>
+              {mobileInfo.packageInfo?.releaseDateUtc && (
+                <div style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>
+                  {lang === 'ar' ? 'التاريخ:' : 'Released:'}{' '}
+                  {new Date(mobileInfo.packageInfo.releaseDateUtc).toLocaleDateString(lang === 'ar' ? 'ar-SA' : 'en-US')}
+                  {' · '}
+                  {lang === 'ar' ? 'التحميلات:' : 'Downloads:'} {mobileInfo.downloadCount ?? mobileInfo.packageInfo.downloadCount ?? 0}
+                </div>
+              )}
               {mobileInfo.packageInfo?.sha256 && (
                 <div
                   style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--color-text-muted)' }}
@@ -334,19 +342,35 @@ export function SetupOrLoginPage({
                   SHA-256: {mobileInfo.packageInfo.sha256.slice(0, 16)}…
                 </div>
               )}
-              <div>
-                {lang === 'ar'
-                  ? 'فك الضغط، ثبّت الـ APK، وسجّل برمز الشركة والرقم الوظيفي.'
-                  : 'Extract ZIP, install the APK, then enter Company Code & Employee ID.'}
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, marginTop: 2 }}>
+                <a
+                  href={api.mobileDownloadUrl()}
+                  download={mobileInfo.packageInfo?.zipFileName || `smart-attendance-android-v${mobileInfo.version}.zip`}
+                  onClick={() => {
+                    window.setTimeout(() => {
+                      void api
+                        .mobileAppInfo()
+                        .then((fresh) => setMobileInfo(fresh))
+                        .catch(() => undefined);
+                    }, 1200);
+                  }}
+                  className={styles.mobileDownloadBtn}
+                >
+                  <Download size={14} aria-hidden="true" />
+                  <span>{lang === 'ar' ? 'تحميل ZIP' : 'Download ZIP'}</span>
+                </a>
+                <a
+                  href="/download"
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 600,
+                    color: 'var(--color-primary)',
+                    textDecoration: 'none',
+                  }}
+                >
+                  {lang === 'ar' ? 'صفحة التحميل' : 'Details (/download)'}
+                </a>
               </div>
-              <a
-                href={api.mobileDownloadUrl()}
-                download={mobileInfo.packageInfo?.zipFileName || `smart-attendance-android-v${mobileInfo.version}.zip`}
-                className={styles.mobileDownloadBtn}
-              >
-                <Download size={14} aria-hidden="true" />
-                <span>{lang === 'ar' ? 'تحميل ملف ZIP' : 'Download ZIP'}</span>
-              </a>
             </div>
           </div>
         </section>

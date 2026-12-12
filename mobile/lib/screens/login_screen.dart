@@ -55,7 +55,7 @@ class _LoginScreenState extends State<LoginScreen> {
     final empId = _employeeIdCtrl.text.trim();
     final pwd = _passwordCtrl.text;
     if (empId.isEmpty || pwd.isEmpty) {
-      setState(() => _error = 'Enter your Employee ID (or username/email) and password.');
+      setState(() => _error = 'Enter your Company code, Username (or Employee ID), and Password.');
       return;
     }
     setState(() {

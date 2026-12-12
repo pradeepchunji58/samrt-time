@@ -13,7 +13,7 @@ export interface StoredFileMeta {
   id: string;
   companyId: string;
   ownerInvitationId: string;
-  purpose?: 'onboarding' | 'company_logo';
+  purpose?: 'onboarding' | 'company_logo' | 'mobile_release';
   originalName: string;
   mimeType: string;
   sizeBytes: number;
@@ -25,7 +25,7 @@ export interface FileStorage {
   put(params: {
     companyId: string;
     ownerInvitationId: string;
-    purpose?: 'onboarding' | 'company_logo';
+    purpose?: 'onboarding' | 'company_logo' | 'mobile_release';
     originalName: string;
     mimeType: string;
     buffer: Buffer;
@@ -39,6 +39,7 @@ export interface FileStorage {
 
 const ALLOWED_UPLOAD_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'application/pdf']);
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB
+const MAX_MOBILE_RELEASE_BYTES = 200 * 1024 * 1024; // 200 MB
 
 export class LocalFileStorage implements FileStorage {
   private readonly baseDir: string;
@@ -92,20 +93,31 @@ export class LocalFileStorage implements FileStorage {
   async put(params: {
     companyId: string;
     ownerInvitationId: string;
-    purpose?: 'onboarding' | 'company_logo';
+    purpose?: 'onboarding' | 'company_logo' | 'mobile_release';
     originalName: string;
     mimeType: string;
     buffer: Buffer;
   }): Promise<StoredFileMeta> {
-    if (!ALLOWED_UPLOAD_MIMES.has(params.mimeType)) {
-      throw new Error('Unsupported file type. Allowed: JPEG, PNG, WEBP, PDF');
-    }
-    if (params.buffer.length === 0 || params.buffer.length > MAX_UPLOAD_BYTES) {
-      throw new Error('File size must be between 1 byte and 5 MB');
+    const isMobileRelease = params.purpose === 'mobile_release';
+    if (isMobileRelease) {
+      if (params.mimeType !== 'application/zip' && params.mimeType !== 'application/octet-stream') {
+        throw new Error('Unsupported mobile release file type. Allowed: application/zip');
+      }
+      if (params.buffer.length === 0 || params.buffer.length > MAX_MOBILE_RELEASE_BYTES) {
+        throw new Error('Mobile release ZIP size must be between 1 byte and 200 MB');
+      }
+    } else {
+      if (!ALLOWED_UPLOAD_MIMES.has(params.mimeType)) {
+        throw new Error('Unsupported file type. Allowed: JPEG, PNG, WEBP, PDF');
+      }
+      if (params.buffer.length === 0 || params.buffer.length > MAX_UPLOAD_BYTES) {
+        throw new Error('File size must be between 1 byte and 5 MB');
+      }
     }
     const id = uuidv7();
-    const ext =
-      params.mimeType === 'image/png'
+    const ext = isMobileRelease
+      ? '.zip'
+      : params.mimeType === 'image/png'
         ? '.png'
         : params.mimeType === 'image/webp'
           ? '.webp'

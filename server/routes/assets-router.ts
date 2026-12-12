@@ -1216,6 +1216,20 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
     const missingOracleFilter = req.query.missingOracle === 'true' || req.query.missingOracle === '1';
     const missingMandatoryFilter = req.query.missingMandatory === 'true' || req.query.missingMandatory === '1';
 
+    // Per-column inline table filters
+    const colTag = String(req.query.colTag || '').trim().toLowerCase();
+    const colDescription = String(req.query.colDescription || '').trim().toLowerCase();
+    const colSerial = String(req.query.colSerial || '').trim().toLowerCase();
+    const colCategory = String(req.query.colCategory || '').trim().toLowerCase();
+    const colStatus = String(req.query.colStatus || '').trim().toLowerCase();
+    const colProject = String(req.query.colProject || '').trim().toLowerCase();
+    const colCustodian = String(req.query.colCustodian || '').trim().toLowerCase();
+    const colWarranty = String(req.query.colWarranty || '').trim().toLowerCase();
+    const colValue = String(req.query.colValue || '').trim().toLowerCase();
+    const colFlags = String(req.query.colFlags || '').trim().toLowerCase();
+    const warrantyFrom = String(req.query.warrantyFrom || '').trim();
+    const warrantyTo = String(req.query.warrantyTo || '').trim();
+
     const scopedAll = allAssets.filter((a) => !allowedProjects || allowedProjects.has(a.projectId));
 
     let missingBillCount = 0;
@@ -1267,6 +1281,68 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
             return false;
           }
         }
+        if (colTag && !String(dto.tag || '').toLowerCase().includes(colTag)) return false;
+        if (colDescription) {
+          const dHay = [dto.description, dto.brand, dto.model].filter(Boolean).join(' ').toLowerCase();
+          if (!dHay.includes(colDescription)) return false;
+        }
+        if (colSerial) {
+          const sHay = [dto.serialNumber, dto.oemSerialNumber].filter(Boolean).join(' ').toLowerCase();
+          if (!sHay.includes(colSerial)) return false;
+        }
+        if (colCategory) {
+          const catMatch =
+            String(dto.categoryKey || '').toLowerCase() === colCategory ||
+            String(dto.categoryName || '').toLowerCase() === colCategory ||
+            String(dto.assetClass || '').toLowerCase() === colCategory;
+          if (!catMatch) return false;
+        }
+        if (colStatus && String(dto.status || '').toLowerCase() !== colStatus) return false;
+        if (colProject) {
+          const projMatch =
+            String(dto.projectId || '').toLowerCase() === colProject ||
+            String(dto.projectName || '').toLowerCase() === colProject ||
+            String(dto.locationName || '').toLowerCase() === colProject;
+          if (!projMatch) return false;
+        }
+        if (colCustodian) {
+          const cHay = [
+            dto.activeCustody?.primaryEmployeeName,
+            dto.activeCustody?.primaryEmployeeCode,
+            dto.activeCustody?.secondaryEmployeeName,
+          ]
+            .filter(Boolean)
+            .join(' ')
+            .toLowerCase();
+          if (!cHay.includes(colCustodian)) return false;
+        }
+        if (colWarranty) {
+          const wLabel = dto.warrantyExpiry || dto.warrantyStatus || '';
+          if (
+            String(dto.warrantyStatus || '').toLowerCase() !== colWarranty &&
+            !wLabel.toLowerCase().includes(colWarranty)
+          ) {
+            return false;
+          }
+        }
+        if (warrantyFrom || warrantyTo) {
+          const wYmd = dto.warrantyExpiry ? String(dto.warrantyExpiry).slice(0, 10) : '';
+          if (!wYmd) return false;
+          if (warrantyFrom && wYmd < warrantyFrom) return false;
+          if (warrantyTo && wYmd > warrantyTo) return false;
+        }
+        if (colValue) {
+          const vHay = `${dto.currentBookValue ?? ''} ${dto.totalCostValue ?? ''}`.toLowerCase();
+          if (!vHay.includes(colValue)) return false;
+        }
+        if (colFlags) {
+          const flags: string[] = [];
+          if (dto.missingBill) flags.push('no bill');
+          if (dto.missingOracle) flags.push('no oracle');
+          if (dto.missingMandatoryDetails) flags.push('incomplete');
+          const flagHay = flags.join(' ').toLowerCase();
+          if (!flagHay.includes(colFlags)) return false;
+        }
         if (q) {
           const hay = [
             dto.tag,
@@ -1278,6 +1354,10 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
             dto.invoiceNumber,
             dto.oracleRef,
             dto.vendor,
+            dto.categoryName,
+            dto.status,
+            dto.projectName,
+            dto.locationName,
             activeCustody?.primaryEmployeeCode,
             activeCustody?.primaryEmployeeName,
             activeCustody?.secondaryEmployeeName,
@@ -1291,14 +1371,49 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
       })
       .map((x) => x.dto);
 
-    const sortBy = String(req.query.sortBy || 'updatedAtUtc');
-    const sortDir = req.query.sortDir === 'asc' ? 1 : -1;
-    filtered.sort((a, b) => {
-      const va = (a as Record<string, unknown>)[sortBy];
-      const vb = (b as Record<string, unknown>)[sortBy];
-      if (typeof va === 'number' && typeof vb === 'number') return (va - vb) * sortDir;
-      return String(va ?? '').localeCompare(String(vb ?? '')) * sortDir;
-    });
+    const rawSortBy = req.query.sortBy !== undefined ? String(req.query.sortBy).trim() : 'updatedAtUtc';
+    const rawSortDir = req.query.sortDir !== undefined ? String(req.query.sortDir).trim() : 'desc';
+
+    if (rawSortBy && rawSortBy !== 'none' && rawSortDir !== 'none' && rawSortDir !== '') {
+      const sortDir = rawSortDir === 'asc' ? 1 : -1;
+      const getSortKeyVal = (item: typeof filtered[number]): unknown => {
+        switch (rawSortBy) {
+          case 'category':
+          case 'categoryName':
+            return item.categoryName || item.categoryKey || '';
+          case 'project':
+          case 'projectName':
+            return `${item.projectName || ''} ${item.locationName || ''}`.trim();
+          case 'custodian':
+            return item.activeCustody?.primaryEmployeeName || '';
+          case 'warranty':
+          case 'warrantyExpiry':
+            return item.warrantyExpiry || '';
+          case 'value':
+          case 'currentBookValue':
+            return item.totalCostValue ?? item.currentBookValue ?? null;
+          case 'flags':
+            return (item.missingBill ? 1 : 0) + (item.missingOracle ? 1 : 0) + (item.missingMandatoryDetails ? 1 : 0);
+          default:
+            return (item as Record<string, unknown>)[rawSortBy];
+        }
+      };
+
+      filtered.sort((a, b) => {
+        const va = getSortKeyVal(a);
+        const vb = getSortKeyVal(b);
+        const aEmpty = va === null || va === undefined || va === '';
+        const bEmpty = vb === null || vb === undefined || vb === '';
+        if (aEmpty && bEmpty) return 0;
+        if (aEmpty) return 1;
+        if (bEmpty) return -1;
+        if (typeof va === 'number' && typeof vb === 'number') return (va - vb) * sortDir;
+        const aDate = /^\d{4}-\d{2}-\d{2}/.test(String(va)) ? Date.parse(String(va)) : NaN;
+        const bDate = /^\d{4}-\d{2}-\d{2}/.test(String(vb)) ? Date.parse(String(vb)) : NaN;
+        if (Number.isFinite(aDate) && Number.isFinite(bDate)) return (aDate - bDate) * sortDir;
+        return String(va).localeCompare(String(vb), undefined, { numeric: true, sensitivity: 'base' }) * sortDir;
+      });
+    }
 
     return {
       filtered,
@@ -1321,7 +1436,7 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
     asyncHandler(async (req, res) => {
       const { filtered, summaryCounters, canViewValue } = await queryFilteredAssets(req);
       const page = Math.max(1, Number(req.query.page || 1));
-      const pageSize = Math.max(1, Math.min(200, Number(req.query.pageSize || 25)));
+      const pageSize = Math.max(1, Math.min(500, Number(req.query.pageSize || 50)));
       const start = (page - 1) * pageSize;
       const items = filtered.slice(start, start + pageSize);
       res.json({
@@ -4268,8 +4383,13 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
       const cid = p.activeCompanyId;
       const store = resolveStore();
       const canViewValue = hasPerm(p, 'assets:view_value');
-      const actionFilter = String(req.query.action || '').trim();
+      const actionFilter = String(req.query.action || '').trim().toLowerCase();
       const assetIdFilter = String(req.query.assetId || '').trim();
+      const assetTagFilter = String(req.query.assetTag || '').trim().toLowerCase();
+      const summaryFilter = String(req.query.summary || '').trim().toLowerCase();
+      const actorNameFilter = String(req.query.actorName || '').trim().toLowerCase();
+      const dateFrom = String(req.query.dateFrom || '').trim();
+      const dateTo = String(req.query.dateTo || '').trim();
       const q = String(req.query.q || '').trim().toLowerCase();
       const [activities, assets, employees] = await Promise.all([
         store.listAssetActivities(cid, assetIdFilter || undefined),
@@ -4279,27 +4399,56 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
       const allowedProjects = getAllowedProjectIds(p, employees);
       const assetMap = new Map(assets.map((a) => [a.id, a]));
 
+      const actionSet = new Set<string>();
+      for (const act of activities) {
+        if (act.action) actionSet.add(act.action);
+      }
+
       const filtered = activities
         .filter((act) => {
           const asset = assetMap.get(act.assetId);
           if (allowedProjects && asset && !allowedProjects.has(asset.projectId)) return false;
-          if (actionFilter && act.action !== actionFilter) return false;
+          if (actionFilter && String(act.action || '').toLowerCase() !== actionFilter) return false;
+          if (assetTagFilter && !String(act.assetTag || '').toLowerCase().includes(assetTagFilter)) return false;
+          if (summaryFilter && !String(act.summary || '').toLowerCase().includes(summaryFilter)) return false;
+          if (actorNameFilter && !String(act.actorName || '').toLowerCase().includes(actorNameFilter)) return false;
+          if (dateFrom || dateTo) {
+            const ymd = String(act.createdAtUtc || '').slice(0, 10);
+            if (!ymd) return false;
+            if (dateFrom && ymd < dateFrom) return false;
+            if (dateTo && ymd > dateTo) return false;
+          }
           if (q) {
-            const hay = [act.assetTag, act.action, act.summary, act.actorName].join(' ').toLowerCase();
+            const hay = [act.assetTag, act.action, act.summary, act.actorName, act.createdAtUtc].join(' ').toLowerCase();
             if (!hay.includes(q)) return false;
           }
           return true;
         })
         .map((act) => stripMonetaryFromActivity(act, canViewValue));
 
+      const sortBy = req.query.sortBy !== undefined ? String(req.query.sortBy).trim() : '';
+      const sortDir = req.query.sortDir !== undefined ? String(req.query.sortDir).trim() : '';
+      if (sortBy && sortBy !== 'none' && sortDir && sortDir !== 'none') {
+        const mult = sortDir === 'desc' ? -1 : 1;
+        filtered.sort((a, b) => {
+          const va = (a as unknown as Record<string, unknown>)[sortBy];
+          const vb = (b as unknown as Record<string, unknown>)[sortBy];
+          if (sortBy === 'createdAtUtc') {
+            return (Date.parse(String(va || '')) - Date.parse(String(vb || ''))) * mult;
+          }
+          return String(va ?? '').localeCompare(String(vb ?? ''), undefined, { numeric: true, sensitivity: 'base' }) * mult;
+        });
+      }
+
       const page = Math.max(1, Number(req.query.page || 1));
-      const pageSize = Math.max(1, Math.min(200, Number(req.query.pageSize || 50)));
+      const pageSize = Math.max(1, Math.min(500, Number(req.query.pageSize || 50)));
       const start = (page - 1) * pageSize;
       res.json({
         items: filtered.slice(start, start + pageSize),
         total: filtered.length,
         page,
         pageSize,
+        actions: Array.from(actionSet).sort((a, b) => a.localeCompare(b)),
       });
     }),
   );
