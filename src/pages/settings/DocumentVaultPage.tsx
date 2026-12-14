@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { api } from '../../api/client';
+import { appPublicUrl, getBasePath } from '../../config/runtime';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { TextAreaField, TextField } from '../../components/ui/Input';
@@ -1002,6 +1003,13 @@ export function DocumentVaultPage({ lang, user, company, onRefresh }: Props) {
                       ) : (
                         <span className={`${styles.vaultBadge} ${styles.vaultBadgeNeutral}`}>Not connected</span>
                       )}
+                    </div>
+
+                    <div className={styles.moduleMeta} data-testid="gd-oauth-callback-info">
+                      <strong>Google OAuth Callback / App Address (BASE_PATH {getBasePath()}):</strong>{' '}
+                      <span className={styles.monoCell} style={{ wordBreak: 'break-all' }}>
+                        {appPublicUrl('/settings/document-vault')}
+                      </span>
                     </div>
 
                     <div className={styles.actionRow}>

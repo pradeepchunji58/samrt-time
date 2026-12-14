@@ -900,12 +900,29 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
       roles = sync.roles;
       const matrix = sync.matrix;
       const pages = buildMatrixPagesFromModules(REGISTERED_MODULES);
-      const employees = await store.listEmployees(cid, '', '');
+      const [employees, sites] = await Promise.all([
+        store.listEmployees(cid, '', ''),
+        store.listWorkSites(cid),
+      ]);
+      const departments = Array.from(
+        new Set(
+          [
+            ...employees.map((e) => (e.department || '').trim()),
+            ...sites.map((s) => (s.department || '').trim()),
+          ].filter(Boolean),
+        ),
+      ).sort((a, b) => a.localeCompare(b));
       const rolesWithCounts = roles.map((r) => ({
         ...r,
         accountsCount: employees.filter((e) => e.role === r.key).length,
       }));
-      res.json({ roles: rolesWithCounts, pages, cells: matrix.cells, permissionVersion: matrix.permissionVersion });
+      res.json({
+        roles: rolesWithCounts,
+        pages,
+        cells: matrix.cells,
+        departments,
+        permissionVersion: matrix.permissionVersion,
+      });
     }),
   );
 
@@ -1006,6 +1023,32 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
         return;
       }
       const b = req.body ?? {};
+      const nextProjectScope: 'all' | 'assigned' =
+        b.dataScope?.projectScope === 'all' || b.dataScope?.projectScope === 'assigned'
+          ? b.dataScope.projectScope
+          : b.projectScope === 'all' || b.projectScope === 'assigned'
+            ? b.projectScope
+            : existing.projectScope;
+      const nextDeptScope: 'all' | 'assigned' | 'specific' =
+        b.dataScope?.departmentScope === 'all' ||
+        b.dataScope?.departmentScope === 'assigned' ||
+        b.dataScope?.departmentScope === 'specific'
+          ? b.dataScope.departmentScope
+          : existing.dataScope?.departmentScope ?? (nextProjectScope === 'all' ? 'all' : 'assigned');
+      const nextAllowedDepts: string[] = Array.isArray(b.dataScope?.allowedDepartments)
+        ? Array.from(new Set(b.dataScope.allowedDepartments.map((d: unknown) => String(d || '').trim()).filter(Boolean)))
+        : existing.dataScope?.allowedDepartments ?? [];
+      const nextSensitiveData =
+        b.sensitiveData && typeof b.sensitiveData === 'object'
+          ? {
+              salaryPayroll: Boolean(b.sensitiveData.salaryPayroll),
+              nationalId: Boolean(b.sensitiveData.nationalId),
+              contactInfo: Boolean(b.sensitiveData.contactInfo),
+              gpsLocation: Boolean(b.sensitiveData.gpsLocation),
+              confidentialDocs: Boolean(b.sensitiveData.confidentialDocs),
+            }
+          : existing.sensitiveData;
+
       const updated: CompanyRole = {
         ...existing,
         nameEn: typeof b.nameEn === 'string' ? b.nameEn.trim() : existing.nameEn,
@@ -1013,13 +1056,55 @@ export function createCompanyRouter(deps: CompanyRouterDeps): express.Router {
         description: typeof b.description === 'string' ? b.description.trim() : existing.description,
         color: b.color || existing.color,
         icon: b.icon || existing.icon,
-        projectScope: b.projectScope || existing.projectScope,
+        projectScope: nextProjectScope,
+        dataScope: {
+          projectScope: nextProjectScope,
+          departmentScope: nextDeptScope,
+          allowedDepartments: nextDeptScope === 'specific' ? nextAllowedDepts : [],
+        },
+        ...(nextSensitiveData ? { sensitiveData: nextSensitiveData } : {}),
         version: existing.version + 1,
         lastChangedAtUtc: new Date().toISOString(),
         lastChangedBy: p.userId,
         lastChangedByName: p.fullName,
       };
       await store.updateCompanyRole(updated);
+
+      // Sync sensitiveData flags into permission matrix cells & bump permissionVersion when changed
+      if (b.sensitiveData && typeof b.sensitiveData === 'object') {
+        const matrix = await store.getCompanyPermissionMatrix(cid);
+        if (matrix) {
+          const rCells = matrix.cells[existing.key] ? { ...matrix.cells[existing.key] } : {};
+          const setExtra = (pageId: string, key: string, val: boolean) => {
+            if (!rCells[pageId]) return;
+            rCells[pageId] = {
+              ...rCells[pageId],
+              ...(val ? { view: true } : {}),
+              extras: { ...(rCells[pageId].extras ?? {}), [key]: val },
+            };
+          };
+          setExtra('teams-employees-all', 'viewSensitiveId', Boolean(nextSensitiveData?.nationalId));
+          setExtra('teams-employees-documents', 'viewSensitiveId', Boolean(nextSensitiveData?.nationalId));
+          setExtra('teams-employees-all', 'unmaskPhone', Boolean(nextSensitiveData?.contactInfo));
+          matrix.cells[existing.key] = rCells;
+          matrix.version += 1;
+          matrix.permissionVersion += 1;
+          matrix.updatedAtUtc = new Date().toISOString();
+          matrix.updatedBy = p.userId;
+          matrix.updatedByName = p.fullName;
+          await store.saveCompanyPermissionMatrix(matrix);
+        }
+      }
+
+      await store.appendAudit({
+        companyId: cid,
+        actorUserId: p.userId,
+        actorRole: p.role,
+        action: 'rbac.role_updated',
+        targetType: 'company_role',
+        targetId: updated.id,
+        summary: `Updated role ${updated.key} scope and settings`,
+      });
       res.json(updated);
     }),
   );

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ArrowLeft, CheckCircle2, Copy, Download, ShieldCheck, Smartphone } from 'lucide-react';
 import { api } from '../api/client';
+import { appPublicUrl } from '../config/runtime';
 import { ArabesqueBackground } from '../components/ArabesqueBackground';
 import { CompanyLogo } from '../components/CompanyLogo';
 import { QrCodeMatrix } from '../components/QrCodeMatrix';
@@ -69,9 +70,7 @@ export function MobileDownloadPage({
     void loadInfo();
   }, [loadInfo]);
 
-  const origin = typeof window !== 'undefined' ? window.location.origin : '';
-  const base = (info?.publicAppUrl || origin || 'https://tdc-work.ai.studio').replace(/\/+$/, '');
-  const qrValue = `${base}/download`;
+  const qrValue = appPublicUrl('/download', info?.publicAppUrl);
   const pkg = info?.packageInfo || null;
   const appTitle = branding?.appName || info?.appName || 'Smart Attendance';
 

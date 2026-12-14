@@ -126,13 +126,14 @@ export function createAppContext(
     getStore,
     storage: backupStorage,
     fileStorage,
-    encryptionKey: options?.backupEncryptionKey ?? process.env.BACKUP_ENCRYPTION_KEY,
+    encryptionKey: options?.backupEncryptionKey ?? process.env.BACKUP_ENCRYPTION_KEY ?? process.env.ENCRYPTION_KEY,
   });
   const updates = new UpdateManager({
     getStore,
     runner: migrations,
     backupManager: backups,
     fileStorage,
+    serverConfig: options?.serverConfig,
     publicKeyPem: options?.releasePublicKeyPem,
     stagingDir: options?.stagingDir,
   });

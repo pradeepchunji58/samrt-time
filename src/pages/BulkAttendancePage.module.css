@@ -278,8 +278,8 @@
 }
 
 .gridScroll {
-  overflow: auto;
-  max-height: clamp(320px, 54vh, 620px);
+  overflow-x: auto;
+  overflow-y: visible;
 }
 
 .gridHeader,

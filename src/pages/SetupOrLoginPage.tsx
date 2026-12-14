@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Download, Smartphone } from 'lucide-react';
-import { api } from '../api/client';
+import { api, type ApiError } from '../api/client';
 import { ActivationPortalPage } from '../components/ActivationPortalPage';
 import { ArabesqueBackground } from '../components/ArabesqueBackground';
 import { CompanyLogo } from '../components/CompanyLogo';
@@ -11,7 +11,19 @@ import { Button } from '../components/ui/Button';
 import { TextField } from '../components/ui/Input';
 import { Tabs } from '../components/ui/Tabs';
 import { translations, type Lang } from '../i18n/translations';
-import type { MobileAppInfoDTO, Principal, PublicCompanyBrandingDTO, ThemeMode } from '../types/api';
+import type {
+  MaintenanceStatusDTO,
+  MobileAppInfoDTO,
+  Principal,
+  PublicCompanyBrandingDTO,
+  ThemeMode,
+} from '../types/api';
+import {
+  appPath,
+  appPublicUrl,
+  getStaticDomainMismatchWarning,
+  stripAppBasePath,
+} from '../config/runtime';
 import { DEMO_CODE, getInitialLoginCompanyCode, saveLastRealCompanyCode } from '../utils/theme';
 import styles from './SetupOrLoginPage.module.css';
 
@@ -21,6 +33,7 @@ interface Props {
   themeMode: ThemeMode;
   onChangeTheme: (mode: ThemeMode) => void;
   needsBootstrap: boolean;
+  maintenance?: MaintenanceStatusDTO | null;
   onAuthenticated: (user: Principal) => Promise<void> | void;
 }
 
@@ -37,9 +50,11 @@ export function SetupOrLoginPage({
   themeMode,
   onChangeTheme,
   needsBootstrap,
+  maintenance,
   onAuthenticated,
 }: Props) {
   const t = translations[lang];
+  const isAr = lang === 'ar';
   const [showLoginOverride, setShowLoginOverride] = useState(false);
   const [authTab, setAuthTab] = useState<'login' | 'activate'>('login');
   const [linkToken, setLinkToken] = useState('');
@@ -49,7 +64,7 @@ export function SetupOrLoginPage({
   const [password, setPassword] = useState('');
   const [branding, setBranding] = useState<PublicCompanyBrandingDTO | null>(null);
   const [mobileInfo, setMobileInfo] = useState<MobileAppInfoDTO | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [errorState, setErrorState] = useState<{ code?: string; message: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -69,7 +84,8 @@ export function SetupOrLoginPage({
     const params = new URLSearchParams(window.location.search);
     const tok = params.get('token');
     const code = params.get('code');
-    if (window.location.pathname === '/activate' || tok) {
+    const internalPath = stripAppBasePath(window.location.pathname).replace(/\/+$/, '') || '/';
+    if (internalPath === '/activate' || tok) {
       setAuthTab('activate');
       if (tok) setLinkToken(tok);
       if (code) setInitialCode(code);
@@ -108,14 +124,18 @@ export function SetupOrLoginPage({
 
   async function handleLoginSubmit(e: FormEvent) {
     e.preventDefault();
-    setError(null);
+    setErrorState(null);
     setSubmitting(true);
     try {
       const user = await api.login(identifier, password, companyCode);
       saveLastRealCompanyCode(companyCode);
       await onAuthenticated(user);
     } catch (err) {
-      setError(err instanceof Error ? err.message : t.invalidCredentialsFallback);
+      const apiErr = err as ApiError;
+      setErrorState({
+        code: apiErr?.code,
+        message: err instanceof Error ? err.message : t.invalidCredentialsFallback,
+      });
     } finally {
       setSubmitting(false);
     }
@@ -155,7 +175,12 @@ export function SetupOrLoginPage({
             </div>
           </div>
 
-          {error && <div className={styles.errorBox}>{error}</div>}
+          {errorState && (
+            <div className={styles.errorBox}>
+              {errorState.code && <span className={styles.errorCode}>{errorState.code}</span>}
+              <span>{errorState.message}</span>
+            </div>
+          )}
 
           <OnboardingWizard
             mode="first-run"
@@ -163,10 +188,14 @@ export function SetupOrLoginPage({
             onCompleted={async ({ user }) => {
               if (user) {
                 try {
-                  setError(null);
+                  setErrorState(null);
                   await onAuthenticated(user);
                 } catch (err) {
-                  setError(err instanceof Error ? err.message : t.invalidCredentialsFallback);
+                  const apiErr = err as ApiError;
+                  setErrorState({
+                    code: apiErr?.code,
+                    message: err instanceof Error ? err.message : t.invalidCredentialsFallback,
+                  });
                 }
               }
             }}
@@ -232,7 +261,48 @@ export function SetupOrLoginPage({
           ]}
         />
 
-        {error && <div className={styles.errorBox}>{error}</div>}
+        {(() => {
+          const domainCmp = getStaticDomainMismatchWarning();
+          if (!domainCmp.comparable || domainCmp.sameMainDomain) return null;
+          return (
+            <div className={styles.maintenanceBox} role="status" data-testid="login-domain-mismatch-warning">
+              <strong>
+                {isAr
+                  ? 'تنبيه: اختلاف النطاق الرئيسي بين الواجهة والخادم'
+                  : 'Domain Mismatch Warning'}
+              </strong>
+              <span>
+                {isAr
+                  ? `الموقع الثابت (${domainCmp.domainA}) وخادم API (${domainCmp.domainB}) لا يشتركان في نفس النطاق الرئيسي. قد تمنع المتصفحات ملفات تعريف الارتباط للجلسة.`
+                  : `This static site (${domainCmp.domainA}) and API server (${domainCmp.domainB}) do not share the same main domain. Session cookies with SameSite=Lax require the same main domain.`}
+              </span>
+            </div>
+          );
+        })()}
+
+        {maintenance?.active && (
+          <div className={styles.maintenanceBox} role="status" data-testid="login-maintenance-notice">
+            <strong>{isAr ? 'النظام في وضع الصيانة' : 'System Maintenance Mode'}</strong>
+            <span>
+              {maintenance.message ||
+                (isAr
+                  ? 'قاعدة البيانات تحتاج إلى التهيئة أو الترحيل. يمكن لحسابات SuperAdmin تسجيل الدخول لإصلاحها.'
+                  : 'Database setup or migration is required. Only SuperAdmin accounts can sign in to run migrations or update data connections.')}
+            </span>
+          </div>
+        )}
+
+        {errorState && (
+          <div
+            className={
+              errorState.code === 'MAINTENANCE_MODE' ? styles.maintenanceBox : styles.errorBox
+            }
+            role="alert"
+          >
+            {errorState.code && <span className={styles.errorCode}>{errorState.code}</span>}
+            <span>{errorState.message}</span>
+          </div>
+        )}
 
         <form className={styles.form} onSubmit={handleLoginSubmit}>
           <TextField
@@ -316,7 +386,7 @@ export function SetupOrLoginPage({
           </div>
           <div className={styles.mobileDownloadBody}>
             <QrCodeMatrix
-              value={`${(mobileInfo.publicAppUrl || (typeof window !== 'undefined' ? window.location.origin : 'https://tdc-work.ai.studio')).replace(/\/+$/, '')}/download`}
+              value={appPublicUrl('/download', mobileInfo.publicAppUrl)}
               size={104}
               label="Android App Download QR"
             />
@@ -360,7 +430,7 @@ export function SetupOrLoginPage({
                   <span>{lang === 'ar' ? 'تحميل ZIP' : 'Download ZIP'}</span>
                 </a>
                 <a
-                  href="/download"
+                  href={appPath('/download')}
                   style={{
                     fontSize: 12,
                     fontWeight: 600,

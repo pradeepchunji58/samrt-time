@@ -12,6 +12,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { api } from '../../api/client';
+import { appPath, appPublicUrl } from '../../config/runtime';
 import { QrCodeMatrix } from '../../components/QrCodeMatrix';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
@@ -227,9 +228,10 @@ export function MobileApplicationPage({ lang, user, company, onNavigate, onRefre
     }, 1200);
   }
 
-  const origin = typeof window !== 'undefined' ? window.location.origin : '';
-  const resolvedBase = (data?.publicAppUrl || publicUrlInput || origin || 'https://tdc-work.ai.studio').replace(/\/+$/, '');
-  const fullDownloadPageUrl = `${resolvedBase}/download`;
+  const fullDownloadPageUrl = appPublicUrl(
+    '/download',
+    data?.publicAppUrl || publicUrlInput || 'https://tdc-work.ai.studio',
+  );
   const activePkg = data?.packageInfo ?? null;
   const externalConfigured = Boolean(data?.storage.externalProviderConfigured);
 
@@ -445,7 +447,7 @@ export function MobileApplicationPage({ lang, user, company, onNavigate, onRefre
         title={isAr ? 'الإصدار الحالي ورابط التحميل العام (/download)' : 'Current Release & Public Download (/download)'}
         action={
           <a
-            href="/download"
+            href={appPath('/download')}
             target="_blank"
             rel="noopener noreferrer"
             style={{

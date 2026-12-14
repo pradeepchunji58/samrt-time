@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
+import { apiUrl } from '../config/runtime';
 import { MapView } from '../components/MapView';
 import { ReportHeader } from '../components/ReportHeader';
 import { Button } from '../components/ui/Button';
@@ -65,7 +66,7 @@ export function MonitoringPage({ lang, user, company, workSites }: Props) {
   }, [loadSnapshot]);
 
   useEffect(() => {
-    const es = new EventSource('/api/v1/monitoring/stream', { withCredentials: true });
+    const es = new EventSource(apiUrl('/monitoring/stream'), { withCredentials: true });
     es.addEventListener('snapshot', () => {
       setSseConnected(true);
       void loadSnapshot();
@@ -88,7 +89,7 @@ export function MonitoringPage({ lang, user, company, workSites }: Props) {
   }, [loadSnapshot]);
 
   async function handleExportRollCallCsv() {
-    window.location.href = `/api/v1/monitoring/roll-call?format=csv${siteFilter ? `&workSiteId=${encodeURIComponent(siteFilter)}` : ''}`;
+    window.location.href = apiUrl(`/monitoring/roll-call?format=csv${siteFilter ? `&workSiteId=${encodeURIComponent(siteFilter)}` : ''}`);
   }
 
   async function handlePurgeExpired() {

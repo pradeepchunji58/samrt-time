@@ -263,6 +263,7 @@ function serializeFormSnapshot(state: WorkSiteFormState): string {
 
 export function WorkSitesPage({ lang, user, company, workSites, employees, loading, onRefresh }: Props) {
   const t = translations[lang];
+  const isAr = lang === 'ar';
   const canWrite = user.permissions.includes('*') || user.permissions.includes('worksites:write');
 
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
@@ -764,6 +765,11 @@ export function WorkSitesPage({ lang, user, company, workSites, employees, loadi
           <div className={styles.siteNameMain}>{w.name}</div>
           {w.nameAr && <div className={styles.siteNameSub}>{w.nameAr}</div>}
           {w.department && <div className={styles.siteNameSub}>Dept: {w.department}</div>}
+          {w.isSample && (
+            <div className={styles.siteNameSub} style={{ color: 'var(--color-text-muted)' }}>
+              {isAr ? 'مشروع تجريبي' : 'Sample project'}
+            </div>
+          )}
         </div>
       ),
     },
@@ -930,42 +936,74 @@ export function WorkSitesPage({ lang, user, company, workSites, employees, loadi
           </div>
         )}
 
-        <div className={styles.filterRow}>
-          <select
-            className={styles.filterSelect}
-            aria-label="Filter by status"
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value as 'all' | 'active' | 'inactive')}
+        {!loading && workSites.length === 0 ? (
+          <div
+            style={{
+              padding: '32px 20px',
+              textAlign: 'center',
+              border: '1px dashed var(--color-border-strong)',
+              borderRadius: 'var(--radius-md)',
+              backgroundColor: 'var(--color-surface-subtle)',
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              gap: 10,
+            }}
           >
-            <option value="all">All statuses</option>
-            <option value="active">Active</option>
-            <option value="inactive">Inactive</option>
-          </select>
-          <select
-            className={styles.filterSelect}
-            aria-label="Filter by department"
-            value={deptFilter}
-            onChange={(e) => setDeptFilter(e.target.value)}
-          >
-            <option value="all">All departments</option>
-            {departmentOptions.map((dept) => (
-              <option key={dept} value={dept}>
-                {dept}
-              </option>
-            ))}
-          </select>
-        </div>
+            <div style={{ fontSize: 16, fontWeight: 700, color: 'var(--color-text)' }}>
+              {isAr ? 'لا توجد مشاريع بعد. أضف مشروعك الأول' : 'No projects yet. Add your first project'}
+            </div>
+            <p style={{ margin: 0, fontSize: 13, color: 'var(--color-text-secondary)', maxWidth: 460 }}>
+              {isAr
+                ? 'تبدأ شركتك بدون مشاريع افتراضية. أضف مشروعاً أو موقع عمل لتحديد السياج الجغرافي والمناوبات، أو استمر في استخدام النظام بدونه.'
+                : 'Your company starts with no pre-created projects. Add a project when you are ready to configure geofences, shifts, or site QR check-in.'}
+            </p>
+            {canWrite && (
+              <Button onClick={openAddDrawer} style={{ marginTop: 4 }}>
+                {isAr ? 'إضافة مشروع' : 'Add project'}
+              </Button>
+            )}
+          </div>
+        ) : (
+          <>
+            <div className={styles.filterRow}>
+              <select
+                className={styles.filterSelect}
+                aria-label="Filter by status"
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value as 'all' | 'active' | 'inactive')}
+              >
+                <option value="all">{isAr ? 'جميع الحالات' : 'All statuses'}</option>
+                <option value="active">{isAr ? 'نشط' : 'Active'}</option>
+                <option value="inactive">{isAr ? 'غير نشط' : 'Inactive'}</option>
+              </select>
+              <select
+                className={styles.filterSelect}
+                aria-label="Filter by department"
+                value={deptFilter}
+                onChange={(e) => setDeptFilter(e.target.value)}
+              >
+                <option value="all">{isAr ? 'جميع الأقسام' : 'All departments'}</option>
+                {departmentOptions.map((dept) => (
+                  <option key={dept} value={dept}>
+                    {dept}
+                  </option>
+                ))}
+              </select>
+            </div>
 
-        <Table
-          tableId="work-sites"
-          userId={user.userId}
-          columns={columns}
-          rows={filteredSites}
-          rowKey={(w) => w.id}
-          emptyText={t.emptyState}
-          loading={loading}
-          loadingText={t.loading}
-        />
+            <Table
+              tableId="work-sites"
+              userId={user.userId}
+              columns={columns}
+              rows={filteredSites}
+              rowKey={(w) => w.id}
+              emptyText={t.emptyState}
+              loading={loading}
+              loadingText={t.loading}
+            />
+          </>
+        )}
       </Card>
 
       {drawerOpen && (

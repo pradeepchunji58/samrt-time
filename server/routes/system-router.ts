@@ -15,11 +15,26 @@ import { MysqlStore } from '../mysql-store.ts';
 import { parsePostgresConfig, PostgresStore, testPostgresConnection } from '../postgres-store.ts';
 import { MemoryStore, type DataStore } from '../store.ts';
 import { runDatabaseMigration } from '../modules/data-migration.ts';
+import {
+  executeUnifiedMigrationLifecycle,
+  inspectNonSqlStoreSchema,
+  seedSafeBaseData,
+  type SchemaDiffReport,
+} from '../modules/db-lifecycle.ts';
+import { WebPackageBuilder } from '../modules/web-packager.ts';
 import type { ConnectionItemKey, DbAdapterKind, PublicServerConfigStatus } from '../server-config.ts';
 
 export interface SafeSwitchVerification {
   steps: ConnectionTestStep[];
   copiedCounts: Record<string, number>;
+  caseKind?: 'empty' | 'baselined' | 'unbaselined';
+  requiresAdopt?: boolean;
+  schemaDiff?: SchemaDiffReport;
+  baseline?: {
+    version: string;
+    checksum: string;
+    recordedAtUtc: string;
+  };
   smokeTest: {
     demo: { ok: boolean; companyCode: string; identifier: string; durationMs: number; detail: string };
     tdc: { ok: boolean; companyCode: string; identifier: string; durationMs: number; detail: string };
@@ -31,6 +46,7 @@ export interface SystemRouterDeps {
   asyncHandler: (
     fn: (req: RequestWithAuth, res: express.Response, next: express.NextFunction) => Promise<void> | void,
   ) => express.RequestHandler;
+  onSchemaUpdated?: () => void;
   testDatabase?: (params: Record<string, unknown>) => Promise<{
     ok: boolean;
     message: string;
@@ -46,6 +62,9 @@ export interface SystemRouterDeps {
     adapter: DbAdapterKind;
     databaseName: string;
     activeCompanyId?: string;
+    requiresAdopt?: boolean;
+    schemaDiff?: SchemaDiffReport;
+    message?: string;
     verification?: SafeSwitchVerification;
   }>;
   verifyAndSwitchDatabase?: (
@@ -55,6 +74,9 @@ export interface SystemRouterDeps {
     adapter: DbAdapterKind;
     databaseName: string;
     activeCompanyId?: string;
+    requiresAdopt?: boolean;
+    schemaDiff?: SchemaDiffReport;
+    message?: string;
     verification: SafeSwitchVerification;
   }>;
   switchBackDatabase?: (actor: {
@@ -69,6 +91,7 @@ export interface SystemRouterDeps {
     activeCompanyId?: string;
     switchedBackFrom?: DbAdapterKind;
   }>;
+  webPackager?: WebPackageBuilder;
 }
 
 function requireSuperAdmin(req: RequestWithAuth, res: express.Response, next: express.NextFunction): void {
@@ -150,6 +173,7 @@ export function createSystemRouter(ctx: AppContext, deps: SystemRouterDeps): exp
   const router = express.Router();
   const guardSuperAdmin = [deps.authMiddleware, requireSuperAdmin];
   const guardReauth = requireFreshPasswordReauth(ctx);
+  const webPackager = deps.webPackager ?? new WebPackageBuilder(process.cwd());
 
   // Fresh SuperAdmin password verification (U3 security requirement)
   router.post(
@@ -370,7 +394,37 @@ export function createSystemRouter(ctx: AppContext, deps: SystemRouterDeps): exp
           cacheStats,
           steps: redisSteps,
         },
-        loginTimings: ctx.getLoginDiagnostics(),
+        loginTimings: ctx.getLoginDiagnostics().map((entry) => ({
+          recordedAtUtc: entry.timestampUtc,
+          route: entry.note && entry.note.toLowerCase().includes('mobile') ? 'mobile' : 'web',
+          outcome:
+            entry.outcome === 'success'
+              ? 'success'
+              : entry.outcome === 'failed'
+                ? 'invalid_credentials'
+                : 'error',
+          totalMs: entry.totalMs ?? 0,
+          steps: {
+            rateLimitMs: entry.rateLimitMs ?? 0,
+            companyLookupMs: entry.companyLookupMs ?? 0,
+            userQueryMs: entry.userQueryMs ?? 0,
+            passwordCheckMs: entry.passwordCheckMs ?? 0,
+            onboardingCheckMs: entry.onboardingCheckMs ?? 0,
+            sessionCreateMs: entry.sessionCreateMs ?? 0,
+            auditWriteMs: entry.auditWriteMs ?? 0,
+          },
+          sessionBackend:
+            entry.sessionBackend === 'redis'
+              ? 'redis+db'
+              : entry.sessionBackend === 'database_fallback'
+                ? 'db_fallback'
+                : 'none',
+          redisCalls: Array.isArray(entry.redisCalls) ? entry.redisCalls.length : 0,
+          redisSkippedCircuitOpen: Array.isArray(entry.redisCalls)
+            ? entry.redisCalls.some((c) => c.outcome === 'skipped_circuit_open')
+            : false,
+          ...(entry.note && entry.note !== 'mobile' ? { error: entry.note } : {}),
+        })),
         config: syncPublicConfigWithLiveRuntime(ctx),
       });
     }),
@@ -400,6 +454,22 @@ export function createSystemRouter(ctx: AppContext, deps: SystemRouterDeps): exp
               role: p.role,
               activeCompanyId: p.activeCompanyId,
             });
+            if (applied.requiresAdopt) {
+              res.status(409).json({
+                ok: false,
+                requiresAdopt: true,
+                code: 'ADOPT_REQUIRED',
+                error:
+                  applied.message ||
+                  'Target database contains compatible tables without a recorded schema baseline. Review the schema inspection and click "Adopt existing schema" to proceed.',
+                schemaDiff: applied.schemaDiff,
+                verification: applied.verification,
+                activeAdapter: ctx.getStore().adapterName,
+                config: syncPublicConfigWithLiveRuntime(ctx),
+              });
+              return;
+            }
+            deps.onSchemaUpdated?.();
             const liveStatus = await ctx.healthMonitor.checkNow('switch');
             res.json({
               ok: true,
@@ -413,15 +483,22 @@ export function createSystemRouter(ctx: AppContext, deps: SystemRouterDeps): exp
             return;
           } catch (err) {
             const c = classifyConnectionError(err);
+            const errCode = (err as { code?: string })?.code || 'DB_SWITCH_FAILED';
+            const isConflict =
+              errCode === 'MIGRATION_LOCKED' ||
+              errCode === 'SCHEMA_DIFF_CONFLICT' ||
+              errCode === 'ADOPT_REQUIRED';
             const isConn =
-              c.errorType !== 'unknown' ||
-              (err as { isDependencyError?: boolean })?.isDependencyError === true;
-            res.status(isConn ? 503 : 400).json({
+              !isConflict &&
+              (c.errorType !== 'unknown' ||
+                (err as { isDependencyError?: boolean })?.isDependencyError === true);
+            res.status(isConflict ? 409 : isConn ? 503 : 400).json({
               error: c.message || (err instanceof Error ? err.message : 'Database verify & switch failed'),
-              code: (err as { code?: string })?.code || 'DB_SWITCH_FAILED',
+              code: errCode,
               dependency: adapter,
               errorType: c.errorType,
               advice: c.advice,
+              schemaDiff: (err as { schemaDiff?: SchemaDiffReport })?.schemaDiff,
               verification: (err as { verification?: SafeSwitchVerification })?.verification,
             });
             return;
@@ -582,6 +659,22 @@ export function createSystemRouter(ctx: AppContext, deps: SystemRouterDeps): exp
           role: p.role,
           activeCompanyId: p.activeCompanyId,
         });
+        if (applied.requiresAdopt) {
+          res.status(409).json({
+            ok: false,
+            requiresAdopt: true,
+            code: 'ADOPT_REQUIRED',
+            error:
+              applied.message ||
+              'Target database contains compatible tables without a recorded schema baseline. Review the schema inspection and click "Adopt existing schema" to proceed.',
+            schemaDiff: applied.schemaDiff,
+            verification: applied.verification,
+            activeAdapter: ctx.getStore().adapterName,
+            config: syncPublicConfigWithLiveRuntime(ctx),
+          });
+          return;
+        }
+        deps.onSchemaUpdated?.();
         const liveStatus = await ctx.healthMonitor.checkNow('switch');
         res.json({
           ok: true,
@@ -596,15 +689,22 @@ export function createSystemRouter(ctx: AppContext, deps: SystemRouterDeps): exp
         });
       } catch (err) {
         const c = classifyConnectionError(err);
+        const errCode = (err as { code?: string })?.code || 'DB_VERIFY_SWITCH_FAILED';
+        const isConflict =
+          errCode === 'MIGRATION_LOCKED' ||
+          errCode === 'SCHEMA_DIFF_CONFLICT' ||
+          errCode === 'ADOPT_REQUIRED';
         const isConn =
-          c.errorType !== 'unknown' ||
-          (err as { isDependencyError?: boolean })?.isDependencyError === true;
-        res.status(isConn ? 503 : 400).json({
+          !isConflict &&
+          (c.errorType !== 'unknown' ||
+            (err as { isDependencyError?: boolean })?.isDependencyError === true);
+        res.status(isConflict ? 409 : isConn ? 503 : 400).json({
           error: c.message || (err instanceof Error ? err.message : 'Database verify & switch failed'),
-          code: (err as { code?: string })?.code || 'DB_VERIFY_SWITCH_FAILED',
+          code: errCode,
           dependency: normalizeAdapter(b.adapter || ctx.serverConfig?.status().dbAdapter),
           errorType: c.errorType,
           advice: c.advice,
+          schemaDiff: (err as { schemaDiff?: SchemaDiffReport })?.schemaDiff,
           verification: (err as { verification?: SafeSwitchVerification })?.verification,
           activeAdapter: ctx.getStore().adapterName,
           config: syncPublicConfigWithLiveRuntime(ctx),
@@ -1129,6 +1229,9 @@ export function createSystemRouter(ctx: AppContext, deps: SystemRouterDeps): exp
       res.json({
         codeVersion,
         schemaVersion: migStatus.dbSchemaVersion || 'not_initialized',
+        baselineVersion: migStatus.state?.baselineVersion ?? null,
+        baselineChecksum: migStatus.state?.baselineChecksum ?? null,
+        baselineRecordedAtUtc: migStatus.state?.baselineRecordedAtUtc ?? null,
         targetSchemaVersion: migStatus.targetSchemaVersion,
         maintenanceMode: Boolean(migStatus.state?.maintenanceMode),
         environment: process.env.APP_ENV || process.env.NODE_ENV || 'development',
@@ -1190,7 +1293,7 @@ export function createSystemRouter(ctx: AppContext, deps: SystemRouterDeps): exp
     }),
   );
 
-  // Migrations dry-run & execution
+  // Migrations dry-run, unified execution, and baseline recording
   router.get(
     '/migrations',
     ...guardSuperAdmin,
@@ -1215,14 +1318,108 @@ export function createSystemRouter(ctx: AppContext, deps: SystemRouterDeps): exp
     guardReauth,
     deps.asyncHandler(async (req, res) => {
       const p = req.principal!;
-      const resUp = await ctx.migrations.runUp({
-        executedBy: p.email,
-        batchSize: Number(req.body?.batchSize || 100) || 100,
-        beforeMutate: async () => {
-          await ctx.backups.createBackup({ createdBy: p.email, reason: 'pre_migration' });
-        },
-      });
-      res.json(resUp);
+      const store = ctx.getStore();
+      const batchSize = Number(req.body?.batchSize || 100) || 100;
+      const codeVersion = ctx.updates.getActiveCodeVersion();
+
+      try {
+        const runWork = () =>
+          executeUnifiedMigrationLifecycle({
+            store,
+            runner: ctx.migrations,
+            mode: 'migrate',
+            executedBy: p.email,
+            codeVersion,
+            batchSize,
+            ensureBaseSchema: store.ensureSchema ? () => store.ensureSchema!() : undefined,
+            seedBaseData: () => seedSafeBaseData(store, { strictSafeSeed: true }).then(() => undefined),
+            beforeMutate: async () => {
+              await ctx.backups.createBackup({ createdBy: p.email, reason: 'pre_migration' }).catch(() => undefined);
+            },
+          });
+
+        const lifecycle = store.withTransaction ? await store.withTransaction(runWork) : await runWork();
+        deps.onSchemaUpdated?.();
+        void ctx.healthMonitor.checkNow('manual').catch(() => undefined);
+        res.json({
+          dryRun: false,
+          appliedCount: lifecycle.appliedCount,
+          schemaVersion: lifecycle.schemaVersion,
+          baselineVersion: lifecycle.baselineVersion,
+          baselineChecksum: lifecycle.baselineChecksum,
+          baselineRecordedAtUtc: lifecycle.baselineRecordedAtUtc,
+          maintenanceMode: lifecycle.maintenanceMode,
+          records: lifecycle.records,
+          logs: lifecycle.logs,
+          dryRunReports: [],
+        });
+      } catch (err) {
+        const errCode = (err as { code?: string })?.code;
+        res.status(errCode === 'MIGRATION_LOCKED' ? 409 : 400).json({
+          error: err instanceof Error ? err.message : 'Migration run failed',
+          code: errCode || 'MIGRATION_RUN_FAILED',
+        });
+      }
+    }),
+  );
+
+  router.post(
+    '/migrations/baseline',
+    ...guardSuperAdmin,
+    guardReauth,
+    deps.asyncHandler(async (req, res) => {
+      const p = req.principal!;
+      const store = ctx.getStore();
+      const batchSize = Number(req.body?.batchSize || 100) || 100;
+      const adopt = Boolean(req.body?.adopt);
+      const codeVersion = ctx.updates.getActiveCodeVersion();
+
+      try {
+        const inspection = store.inspectRawSchema
+          ? await store.inspectRawSchema()
+          : await inspectNonSqlStoreSchema(store);
+
+        if (inspection.kind === 'unbaselined' && inspection.diff && !inspection.diff.compatible) {
+          res.status(409).json({
+            error: inspection.diff.summary,
+            code: 'SCHEMA_DIFF_CONFLICT',
+            schemaDiff: inspection.diff,
+          });
+          return;
+        }
+
+        const mode: 'baseline' | 'adopt' =
+          adopt || (inspection.kind === 'unbaselined' && inspection.hasAppTables) ? 'adopt' : 'baseline';
+
+        const runWork = () =>
+          executeUnifiedMigrationLifecycle({
+            store,
+            runner: ctx.migrations,
+            mode,
+            executedBy: p.email,
+            codeVersion,
+            batchSize,
+            ensureBaseSchema: store.ensureSchema ? () => store.ensureSchema!() : undefined,
+            seedBaseData: () => seedSafeBaseData(store, { strictSafeSeed: true }).then(() => undefined),
+            beforeMutate: async () => {
+              await ctx.backups.createBackup({ createdBy: p.email, reason: 'pre_migration' }).catch(() => undefined);
+            },
+          });
+
+        const lifecycle = store.withTransaction ? await store.withTransaction(runWork) : await runWork();
+        deps.onSchemaUpdated?.();
+        void ctx.healthMonitor.checkNow('manual').catch(() => undefined);
+        res.json({
+          ok: true,
+          ...lifecycle,
+        });
+      } catch (err) {
+        const errCode = (err as { code?: string })?.code;
+        res.status(errCode === 'MIGRATION_LOCKED' ? 409 : 400).json({
+          error: err instanceof Error ? err.message : 'Baseline recording failed',
+          code: errCode || 'BASELINE_FAILED',
+        });
+      }
     }),
   );
 
@@ -1432,6 +1629,127 @@ export function createSystemRouter(ctx: AppContext, deps: SystemRouterDeps): exp
     ...guardSuperAdmin,
     deps.asyncHandler(async (_req, res) => {
       res.json(ctx.updates.getDeploymentStatus());
+    }),
+  );
+
+  router.get(
+    '/deploy/web-package/status',
+    ...guardSuperAdmin,
+    deps.asyncHandler(async (_req, res) => {
+      res.json({
+        environment: webPackager.getEnvironment(),
+        currentJob: webPackager.getJobState(),
+        packages: webPackager.listPackages(),
+      });
+    }),
+  );
+
+  router.post(
+    '/deploy/web-package/build',
+    ...guardSuperAdmin,
+    deps.asyncHandler(async (req, res) => {
+      const waitForCompletion = req.body?.async !== true;
+      const basePath = typeof req.body?.basePath === 'string' ? req.body.basePath : undefined;
+      const apiBaseUrl = typeof req.body?.apiBaseUrl === 'string' ? req.body.apiBaseUrl : undefined;
+      const defaultCompanyCode =
+        typeof req.body?.defaultCompanyCode === 'string' ? req.body.defaultCompanyCode : undefined;
+      const publicAppUrl =
+        typeof req.body?.publicAppUrl === 'string'
+          ? req.body.publicAppUrl
+          : ctx.serverConfig?.getPublicAppUrl() || process.env.PUBLIC_APP_URL || undefined;
+
+      const job = await webPackager.startBuild(waitForCompletion, {
+        basePath,
+        apiBaseUrl,
+        defaultCompanyCode,
+        publicAppUrl,
+      });
+      const environment = webPackager.getEnvironment();
+      const packages = webPackager.listPackages();
+
+      if (job.status === 'failed' && job.errorCode === 'BUILD_TOOLS_MISSING') {
+        res.status(422).json({
+          error: job.error,
+          code: job.errorCode,
+          missingTools: job.missingTools || environment.missingTools,
+          fallbackCommand: job.fallbackCommand || environment.fallbackCommand,
+          fallbackFiles: job.fallbackFiles || environment.fallbackFiles,
+          job,
+          environment,
+          packages,
+        });
+        return;
+      }
+
+      if (job.status === 'failed') {
+        res.status(500).json({
+          error: job.error || 'Web package build failed',
+          code: job.errorCode || 'BUILD_FAILED',
+          job,
+          environment,
+          packages,
+        });
+        return;
+      }
+
+      await ctx
+        .getStore()
+        .appendAudit({
+          companyId: req.principal?.activeCompanyId || 'global',
+          actorUserId: req.principal?.userId || 'system',
+          actorRole: req.principal?.role || 'SuperAdmin',
+          action: waitForCompletion ? 'SYSTEM_WEB_PACKAGE_BUILT' : 'SYSTEM_WEB_PACKAGE_BUILD_STARTED',
+          targetType: 'web_app',
+          targetId: job.result?.fileName || job.jobId,
+          summary: job.result
+            ? `Built ${job.result.fullPackage?.relativePath || job.result.relativePath} & ${job.result.staticPackage?.relativePath || 'hrms-static'}`
+            : `Started dual web package build job ${job.jobId}`,
+        })
+        .catch(() => {});
+
+      res.status(waitForCompletion ? 200 : 202).json({
+        job,
+        package: job.result ?? null,
+        fullPackage: job.result?.fullPackage ?? job.result ?? null,
+        staticPackage: job.result?.staticPackage ?? null,
+        environment,
+        packages,
+      });
+    }),
+  );
+
+  router.get(
+    '/deploy/web-package/download',
+    ...guardSuperAdmin,
+    deps.asyncHandler(async (req, res) => {
+      const requested = typeof req.query.file === 'string' ? req.query.file : undefined;
+      let resolved: { filePath: string; fileName: string; sizeBytes: number };
+      try {
+        resolved = webPackager.getDownloadFile(requested);
+      } catch (err) {
+        const e = err as Error & { status?: number; code?: string };
+        res.status(e.status || 400).json({ error: e.message, code: e.code || 'DOWNLOAD_ERROR' });
+        return;
+      }
+
+      await ctx
+        .getStore()
+        .appendAudit({
+          companyId: req.principal?.activeCompanyId || 'global',
+          actorUserId: req.principal?.userId || 'system',
+          actorRole: req.principal?.role || 'SuperAdmin',
+          action: 'SYSTEM_WEB_PACKAGE_DOWNLOADED',
+          targetType: 'web_app',
+          targetId: resolved.fileName,
+          summary: `Downloaded web-app/${resolved.fileName} (${resolved.sizeBytes} bytes)`,
+        })
+        .catch(() => {});
+
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', `attachment; filename="${resolved.fileName}"`);
+      res.setHeader('Content-Length', String(resolved.sizeBytes));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.sendFile(resolved.filePath);
     }),
   );
 

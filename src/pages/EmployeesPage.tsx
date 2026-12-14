@@ -84,7 +84,7 @@ export function EmployeesPage({
   const [employeeType, setEmployeeType] = useState<'TDC' | 'Contractor'>('TDC');
   const [contractorId, setContractorId] = useState('');
   const [department, setDepartment] = useState('Field Operations');
-  const [workSiteId, setWorkSiteId] = useState(workSites[0]?.id || '');
+  const [workSiteId, setWorkSiteId] = useState('');
   const [assignedProjectsDraft, setAssignedProjectsDraft] = useState<string[]>([]);
   const [nationalId, setNationalId] = useState('');
   const [mobile, setMobile] = useState('');
@@ -337,7 +337,7 @@ export function EmployeesPage({
         employeeCode: employeeCode.trim() || undefined,
         role,
         department,
-        workSiteId: workSiteId || workSites[0]?.id || '',
+        workSiteId: workSiteId || '',
         assignedProjectIds:
           role === 'ProjectAdmin' || role === 'ProjectManager' || activeRoleOptions.find((r) => r.key === role)?.projectScope === 'assigned'
             ? assignedProjectsDraft
@@ -477,11 +477,14 @@ export function EmployeesPage({
       header: COLUMN_LABELS.workSiteName,
       sortType: 'text',
       filterType: 'select',
-      sortValue: (e) => e.workSiteName || siteNameMap.get(e.workSiteId) || e.workSiteId,
-      filterValue: (e) => e.workSiteName || siteNameMap.get(e.workSiteId) || e.workSiteId,
+      sortValue: (e) => e.workSiteName || siteNameMap.get(e.workSiteId) || e.workSiteId || 'No project',
+      filterValue: (e) => e.workSiteName || siteNameMap.get(e.workSiteId) || e.workSiteId || 'No project',
       render: (e) => {
-        const name = e.workSiteName || siteNameMap.get(e.workSiteId) || e.workSiteId;
-        const count = e.assignedProjectIds?.length || 1;
+        const name =
+          e.workSiteName ||
+          siteNameMap.get(e.workSiteId) ||
+          (e.workSiteId ? e.workSiteId : lang === 'ar' ? 'بدون مشروع' : 'No project');
+        const count = e.assignedProjectIds?.length || (e.workSiteId ? 1 : 0);
         return (
           <div>
             <div>{name}</div>
@@ -999,7 +1002,7 @@ export function EmployeesPage({
                         <div style={{ minWidth: 0, flex: 1 }}>
                           <div style={{ fontWeight: 700, fontSize: 14 }}>{e.fullName}</div>
                           <div className={styles.moduleMeta}>
-                            {e.employeeCode || e.userId} · {e.workSiteName || siteNameMap.get(e.workSiteId) || e.workSiteId}
+                            {e.employeeCode || e.userId} · {e.workSiteName || siteNameMap.get(e.workSiteId) || e.workSiteId || (lang === 'ar' ? 'بدون مشروع' : 'No project')}
                           </div>
                         </div>
                       </div>
@@ -1183,7 +1186,8 @@ export function EmployeesPage({
           </div>
           <div className={styles.twoCol}>
             <TextField id="emp-dept" label={t.department} value={department} onChange={(e) => setDepartment(e.target.value)} required />
-            <SelectField id="emp-site" label={t.selectWorkSite} value={workSiteId || workSites[0]?.id || ''} onChange={(e) => setWorkSiteId(e.target.value)}>
+            <SelectField id="emp-site" label={t.selectWorkSite} value={workSiteId} onChange={(e) => setWorkSiteId(e.target.value)}>
+              <option value="">{lang === 'ar' ? 'بدون مشروع (اختياري)' : 'No project (optional)'}</option>
               {workSites.map((ws) => (
                 <option key={ws.id} value={ws.id}>
                   {ws.name}

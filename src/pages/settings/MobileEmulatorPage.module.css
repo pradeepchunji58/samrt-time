@@ -164,8 +164,6 @@
 .inspectorList {
   display: flex;
   flex-direction: column;
-  max-height: 220px;
-  overflow-y: auto;
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
 }
@@ -213,8 +211,7 @@
   background-color: var(--color-bg);
   font-family: var(--font-mono);
   font-size: 11px;
-  max-height: 160px;
-  overflow: auto;
+  overflow-x: auto;
   white-space: pre-wrap;
   word-break: break-all;
 }

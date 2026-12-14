@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
@@ -11,6 +12,12 @@ import {
   type ConnectionFailureType,
   type ConnectionTestStep,
 } from './modules/cache.ts';
+import {
+  getSqlDialect,
+  inspectRawSqlSchema,
+  lockIdToPgKeys,
+  type RawSchemaInspection,
+} from './modules/db-lifecycle.ts';
 import type {
   AssetActivityRecord,
   AssetAuditCycle,
@@ -74,6 +81,8 @@ export interface PostgresConnectionConfig {
   tls?: boolean;
   allowSelfSigned?: boolean;
   maxConnections?: number;
+  poolOverride?: Pool;
+  migrationPoolOverride?: Pool;
 }
 
 export interface ParsedPostgresOptions {
@@ -758,27 +767,43 @@ export class PostgresStore implements DataStore {
   readonly databaseName: string;
   schemaName = 'public';
   serverVersion?: string;
-  private readonly pool: Pool;
+  private readonly basePool: Pool;
   private readonly migrationPool: Pool;
   private readonly hasSeparateDirectPool: boolean;
+  private readonly txClientStorage = new AsyncLocalStorage<PoolClient>();
+  private readonly advisoryLockClients = new Map<string, PoolClient>();
+
+  private get pool(): Pool {
+    return (this.txClientStorage.getStore() as unknown as Pool) ?? this.basePool;
+  }
 
   constructor(cfg: PostgresConnectionConfig) {
     const parsed = parsePostgresConfig(cfg, false);
     this.databaseName = parsed.database;
-    this.pool = createPgPool(cfg, false);
-    if (cfg.directUri && cfg.directUri.trim()) {
+    this.basePool = cfg.poolOverride ?? createPgPool(cfg, false);
+    if (cfg.migrationPoolOverride) {
+      this.migrationPool = cfg.migrationPoolOverride;
+      this.hasSeparateDirectPool = cfg.migrationPoolOverride !== this.basePool;
+    } else if (cfg.directUri && cfg.directUri.trim()) {
       this.migrationPool = createPgPool(cfg, true);
       this.hasSeparateDirectPool = true;
     } else {
-      this.migrationPool = this.pool;
+      this.migrationPool = this.basePool;
       this.hasSeparateDirectPool = false;
     }
   }
 
-  static async connect(cfg: PostgresConnectionConfig): Promise<PostgresStore> {
+  static async connect(
+    cfg: PostgresConnectionConfig,
+    options?: { skipAutoSchema?: boolean },
+  ): Promise<PostgresStore> {
     const store = new PostgresStore(cfg);
     try {
-      await store.init();
+      if (options?.skipAutoSchema) {
+        await store.verifyConnectivity();
+      } else {
+        await store.init();
+      }
       return store;
     } catch (err) {
       await store.close().catch(() => {});
@@ -786,15 +811,80 @@ export class PostgresStore implements DataStore {
     }
   }
 
-  async init(): Promise<void> {
+  async verifyConnectivity(): Promise<void> {
+    const client = await this.basePool.connect();
+    try {
+      const meta = await client.query<{ ver?: string; sch?: string }>('SELECT version() AS ver, current_schema() AS sch');
+      if (meta.rows[0]?.ver) {
+        this.serverVersion = String(meta.rows[0].ver).split(' ').slice(0, 2).join(' ');
+      }
+      if (meta.rows[0]?.sch) {
+        this.schemaName = String(meta.rows[0].sch);
+      }
+    } finally {
+      client.release();
+    }
+  }
+
+  async ensureSchema(): Promise<void> {
+    await this.init();
+  }
+
+  async inspectRawSchema(): Promise<RawSchemaInspection> {
+    const activeTx = this.txClientStorage.getStore();
+    if (activeTx) {
+      return inspectRawSqlSchema({
+        engine: 'postgres',
+        query: async <T extends Record<string, unknown>>(sql: string, values?: unknown[]) => {
+          const res = await activeTx.query<T>(sql, values);
+          return res.rows;
+        },
+      });
+    }
     const client = await this.migrationPool.connect();
+    try {
+      return await inspectRawSqlSchema({
+        engine: 'postgres',
+        query: async <T extends Record<string, unknown>>(sql: string, values?: unknown[]) => {
+          const res = await client.query<T>(sql, values);
+          return res.rows;
+        },
+      });
+    } finally {
+      client.release();
+    }
+  }
+
+  async withTransaction<T>(fn: () => Promise<T>): Promise<T> {
+    const existing = this.txClientStorage.getStore();
+    if (existing) {
+      return fn();
+    }
+    const client = await this.basePool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await this.txClientStorage.run(client, fn);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async init(): Promise<void> {
+    const activeTx = this.txClientStorage.getStore();
+    const client = activeTx ?? (await this.migrationPool.connect());
+    const manageTx = !activeTx;
     try {
       const meta = await client.query<{ ver: string; sch: string }>('SELECT version() AS ver, current_schema() AS sch');
       if (meta.rows[0]?.ver) {
-        this.serverVersion = meta.rows[0].ver.split(' ').slice(0, 2).join(' ');
+        this.serverVersion = String(meta.rows[0].ver).split(' ').slice(0, 2).join(' ');
       }
       if (meta.rows[0]?.sch) {
-        this.schemaName = meta.rows[0].sch;
+        this.schemaName = String(meta.rows[0].sch);
       }
       await client.query(`CREATE TABLE IF NOT EXISTS _pg_schema_migrations (
         version VARCHAR(64) PRIMARY KEY,
@@ -805,7 +895,7 @@ export class PostgresStore implements DataStore {
       const appliedSet = new Set(applied.rows.map((r) => r.version));
       for (const mig of PG_SCHEMA_MIGRATIONS) {
         if (appliedSet.has(mig.version)) continue;
-        await client.query('BEGIN');
+        if (manageTx) await client.query('BEGIN');
         try {
           for (const stmt of mig.statements) {
             await client.query(stmt);
@@ -814,29 +904,31 @@ export class PostgresStore implements DataStore {
             'INSERT INTO _pg_schema_migrations (version, description) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING',
             [mig.version, mig.description],
           );
-          await client.query('COMMIT');
+          if (manageTx) await client.query('COMMIT');
         } catch (err) {
-          await client.query('ROLLBACK');
+          if (manageTx) await client.query('ROLLBACK').catch(() => undefined);
           throw err;
         }
       }
     } finally {
-      client.release();
+      if (!activeTx) {
+        client.release();
+      }
     }
   }
 
   async ping(): Promise<boolean> {
     try {
       if (!this.serverVersion) {
-        const res = await this.pool.query<{ ver: string; sch: string }>('SELECT version() AS ver, current_schema() AS sch');
+        const res = await this.basePool.query<{ ver: string; sch: string }>('SELECT version() AS ver, current_schema() AS sch');
         if (res.rows[0]?.ver) {
-          this.serverVersion = res.rows[0].ver.split(' ').slice(0, 2).join(' ');
+          this.serverVersion = String(res.rows[0].ver).split(' ').slice(0, 2).join(' ');
         }
         if (res.rows[0]?.sch) {
-          this.schemaName = res.rows[0].sch;
+          this.schemaName = String(res.rows[0].sch);
         }
       } else {
-        await this.pool.query('SELECT 1');
+        await this.basePool.query('SELECT 1');
       }
       return true;
     } catch {
@@ -845,7 +937,15 @@ export class PostgresStore implements DataStore {
   }
 
   async close(): Promise<void> {
-    await this.pool.end();
+    for (const [key, client] of this.advisoryLockClients.entries()) {
+      const lockId = key.split(':')[0] || 'schema_migrations_lock';
+      const [k1, k2] = lockIdToPgKeys(lockId);
+      const dialect = getSqlDialect('postgres');
+      await client.query(dialect.advisoryUnlockSql, [k1, k2]).catch(() => undefined);
+      client.release();
+      this.advisoryLockClients.delete(key);
+    }
+    await this.basePool.end();
     if (this.hasSeparateDirectPool) {
       await this.migrationPool.end().catch(() => {});
     }
@@ -1378,22 +1478,56 @@ export class PostgresStore implements DataStore {
   }
 
   async acquireMigrationLock(lockId: string, ownerId: string, ttlMs: number): Promise<boolean> {
-    const expiresAt = new Date(Date.now() + Math.max(1000, ttlMs)).toISOString();
-    const res = await this.migrationPool.query(
-      `INSERT INTO migration_locks (lock_id, owner_id, acquired_at_utc, expires_at_utc)
-       VALUES ($1, $2, NOW(), $3)
-       ON CONFLICT (lock_id) DO UPDATE SET
-         owner_id = EXCLUDED.owner_id,
-         acquired_at_utc = NOW(),
-         expires_at_utc = EXCLUDED.expires_at_utc
-       WHERE migration_locks.owner_id = $2 OR migration_locks.expires_at_utc < NOW()`,
-      [lockId, ownerId, expiresAt],
-    );
-    return (res.rowCount ?? 0) > 0;
+    const key = `${lockId}:${ownerId}`;
+    if (this.advisoryLockClients.has(key)) {
+      return true;
+    }
+    const client = await this.migrationPool.connect();
+    try {
+      const dialect = getSqlDialect('postgres');
+      const [k1, k2] = lockIdToPgKeys(lockId);
+      const lockRes = await client.query<{ locked?: boolean }>(dialect.advisoryLockSql, [k1, k2]);
+      const acquired = Boolean(lockRes.rows[0]?.locked);
+      if (!acquired) {
+        client.release();
+        return false;
+      }
+      const expiresAt = new Date(Date.now() + Math.max(1000, ttlMs)).toISOString();
+      await client
+        .query(
+          `INSERT INTO migration_locks (lock_id, owner_id, acquired_at_utc, expires_at_utc)
+           VALUES ($1, $2, NOW(), $3)
+           ON CONFLICT (lock_id) DO UPDATE SET
+             owner_id = EXCLUDED.owner_id,
+             acquired_at_utc = NOW(),
+             expires_at_utc = EXCLUDED.expires_at_utc`,
+          [lockId, ownerId, expiresAt],
+        )
+        .catch(() => undefined);
+      this.advisoryLockClients.set(key, client);
+      return true;
+    } catch (err) {
+      client.release();
+      throw err;
+    }
   }
 
   async releaseMigrationLock(lockId: string, ownerId: string): Promise<void> {
-    await this.migrationPool.query('DELETE FROM migration_locks WHERE lock_id = $1 AND owner_id = $2', [lockId, ownerId]);
+    const key = `${lockId}:${ownerId}`;
+    const client = this.advisoryLockClients.get(key);
+    const dialect = getSqlDialect('postgres');
+    const [k1, k2] = lockIdToPgKeys(lockId);
+    if (client) {
+      try {
+        await client.query('DELETE FROM migration_locks WHERE lock_id = $1 AND owner_id = $2', [lockId, ownerId]).catch(() => undefined);
+        await client.query(dialect.advisoryUnlockSql, [k1, k2]).catch(() => undefined);
+      } finally {
+        this.advisoryLockClients.delete(key);
+        client.release();
+      }
+      return;
+    }
+    await this.migrationPool.query('DELETE FROM migration_locks WHERE lock_id = $1 AND owner_id = $2', [lockId, ownerId]).catch(() => undefined);
   }
 
   async getSystemSchemaState(): Promise<SystemSchemaState | null> {

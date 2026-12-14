@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Download, Lock, RefreshCw, RotateCcw, ShieldCheck, Upload } from 'lucide-react';
-import { api } from '../api/client';
+import { Download, Lock, Package, RefreshCw, RotateCcw, ShieldCheck, Upload } from 'lucide-react';
+import { api, type ApiError } from '../api/client';
+import { appPublicUrl, getRuntimeConfig } from '../config/runtime';
+import { sharesSameMainDomain } from '../../shared/base-path';
 import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
 import { StatusText } from '../components/ui/StatusText';
@@ -11,12 +13,14 @@ import type {
   BackupMetadataDTO,
   Company,
   DeploymentSlotStateDTO,
+  MaintenanceStatusDTO,
   MigrationDryRunResultDTO,
   Principal,
   RestoreValidationReportDTO,
   SystemUpdateHistoryDTO,
   SystemVersionStatusDTO,
   UploadedReleaseResponseDTO,
+  WebPackageStatusResponseDTO,
 } from '../types/api';
 import styles from './SystemUpdatesPage.module.css';
 
@@ -24,6 +28,8 @@ interface SystemUpdatesPageProps {
   lang: Lang;
   user: Principal;
   companies: Company[];
+  maintenance?: MaintenanceStatusDTO | null;
+  onNavigate?: (path: string) => void;
   onRefreshWorkspace: () => Promise<void>;
 }
 
@@ -52,14 +58,22 @@ async function readFileAsBase64(file: File): Promise<string> {
   return btoa(binary);
 }
 
-export function SystemUpdatesPage({ lang, user, companies, onRefreshWorkspace }: SystemUpdatesPageProps) {
+export function SystemUpdatesPage({ lang, user, companies, maintenance, onNavigate, onRefreshWorkspace }: SystemUpdatesPageProps) {
   const t = translations[lang];
+  const isAr = lang === 'ar';
+  const runtimeCfg = getRuntimeConfig();
   const [activeTab, setActiveTab] = useState<SectionTab>('overview');
   const [loading, setLoading] = useState(true);
   const [status, setStatus] = useState<SystemVersionStatusDTO | null>(null);
   const [backups, setBackups] = useState<BackupMetadataDTO[]>([]);
   const [history, setHistory] = useState<SystemUpdateHistoryDTO[]>([]);
   const [deploy, setDeploy] = useState<DeploymentSlotStateDTO | null>(null);
+  const [webPkgStatus, setWebPkgStatus] = useState<WebPackageStatusResponseDTO | null>(null);
+  const [buildingWebPkg, setBuildingWebPkg] = useState(false);
+  const [pkgBasePath, setPkgBasePath] = useState(runtimeCfg.basePath || '/');
+  const [pkgApiBaseUrl, setPkgApiBaseUrl] = useState(runtimeCfg.apiBaseUrl || '');
+  const [pkgDefaultCompanyCode, setPkgDefaultCompanyCode] = useState(runtimeCfg.defaultCompanyCode || '');
+  const [pkgOptionsInitialized, setPkgOptionsInitialized] = useState(false);
 
   const [banner, setBanner] = useState<{ tone: 'success' | 'warning' | 'danger'; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -108,16 +122,24 @@ export function SystemUpdatesPage({ lang, user, companies, onRefreshWorkspace }:
     }
     setLoading(true);
     try {
-      const [verRes, bkRes, histRes, depRes] = await Promise.all([
+      const [verRes, bkRes, histRes, depRes, pkgRes] = await Promise.all([
         api.systemVersion(),
         api.systemBackups(),
         api.systemUpdateHistory(),
         api.systemDeployStatus(),
+        api.systemWebPackageStatus(),
       ]);
       setStatus(verRes);
       setBackups(bkRes.items);
       setHistory(histRes.items);
       setDeploy(depRes);
+      setWebPkgStatus(pkgRes);
+      if (!pkgOptionsInitialized) {
+        setPkgBasePath(depRes.basePath || runtimeCfg.basePath || '/');
+        setPkgApiBaseUrl(depRes.apiBaseUrl || runtimeCfg.apiBaseUrl || '');
+        setPkgDefaultCompanyCode(depRes.defaultCompanyCode || runtimeCfg.defaultCompanyCode || '');
+        setPkgOptionsInitialized(true);
+      }
     } catch (err) {
       setBanner({
         tone: 'danger',
@@ -126,11 +148,43 @@ export function SystemUpdatesPage({ lang, user, companies, onRefreshWorkspace }:
     } finally {
       setLoading(false);
     }
-  }, [user.role]);
+  }, [user.role, pkgOptionsInitialized, runtimeCfg.apiBaseUrl, runtimeCfg.basePath, runtimeCfg.defaultCompanyCode]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    if (webPkgStatus?.currentJob.status !== 'running') {
+      return;
+    }
+    const timer = window.setInterval(async () => {
+      try {
+        const next = await api.systemWebPackageStatus();
+        setWebPkgStatus(next);
+        if (next.currentJob.status === 'completed' && next.currentJob.result) {
+          setBuildingWebPkg(false);
+          const fullName = next.currentJob.result.fullPackage?.relativePath || next.currentJob.result.relativePath;
+          const staticName = next.currentJob.result.staticPackage?.relativePath || '';
+          setBanner({
+            tone: 'success',
+            text: staticName
+              ? `Built ${fullName} and ${staticName} inside web-app/.`
+              : `Built ${fullName} (${formatBytes(next.currentJob.result.sizeBytes)}).`,
+          });
+        } else if (next.currentJob.status === 'failed') {
+          setBuildingWebPkg(false);
+          setBanner({
+            tone: 'danger',
+            text: next.currentJob.error || 'Web package build failed.',
+          });
+        }
+      } catch {
+        // ignore transient poll hiccup
+      }
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [webPkgStatus?.currentJob.status]);
 
   if (user.role !== 'SuperAdmin') {
     return (
@@ -191,11 +245,31 @@ export function SystemUpdatesPage({ lang, user, companies, onRefreshWorkspace }:
       const res = await api.systemRunMigrations(tok, 100);
       setBanner({
         tone: 'success',
-        text: `Applied ${res.appliedCount} migration(s). Schema version is now ${res.schemaVersion}.`,
+        text: `Applied ${res.appliedCount} migration(s). Schema version is now ${res.schemaVersion}${res.baselineVersion ? ` (baseline ${res.baselineVersion})` : ''}.`,
       });
       await loadAll();
+      await onRefreshWorkspace();
     } catch (err) {
       setBanner({ tone: 'danger', text: err instanceof Error ? err.message : 'Migration execution failed' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRecordBaseline() {
+    const tok = await ensureReauth();
+    if (!tok) return;
+    setBusy(true);
+    try {
+      const res = await api.systemMigrationsBaseline(tok);
+      setBanner({
+        tone: 'success',
+        text: `Baseline recorded at v${res.baselineVersion} (checksum ${res.baselineChecksum.slice(0, 12)}..., ${res.appliedCount} migration(s) marked).`,
+      });
+      await loadAll();
+      await onRefreshWorkspace();
+    } catch (err) {
+      setBanner({ tone: 'danger', text: err instanceof Error ? err.message : 'Recording baseline failed' });
     } finally {
       setBusy(false);
     }
@@ -370,6 +444,77 @@ export function SystemUpdatesPage({ lang, user, companies, onRefreshWorkspace }:
     }
   }
 
+  async function handleBuildWebPackage() {
+    setBuildingWebPkg(true);
+    setBanner(null);
+    try {
+      const res = await api.systemWebPackageBuild({
+        async: true,
+        basePath: pkgBasePath.trim() || '/',
+        apiBaseUrl: pkgApiBaseUrl.trim(),
+        defaultCompanyCode: pkgDefaultCompanyCode.trim().toUpperCase(),
+      });
+      setWebPkgStatus({
+        environment: res.environment,
+        currentJob: res.job,
+        packages: res.packages,
+      });
+      if (res.job.status === 'completed' && res.job.result) {
+        setBuildingWebPkg(false);
+        const fullName = res.job.result.fullPackage?.relativePath || res.job.result.relativePath;
+        const staticName = res.job.result.staticPackage?.relativePath || '';
+        setBanner({
+          tone: 'success',
+          text: staticName
+            ? `Built ${fullName} and ${staticName} inside web-app/.`
+            : `Built ${fullName} (${formatBytes(res.job.result.sizeBytes)}).`,
+        });
+      }
+    } catch (err) {
+      setBuildingWebPkg(false);
+      const apiErr = err as ApiError;
+      const fallbackNote = apiErr.fallbackCommand
+        ? ` Use \`${apiErr.fallbackCommand}\` or check ${(apiErr.fallbackFiles || ['deploy/build-package.mjs', 'web-app/README.txt']).join(', ')}.`
+        : '';
+      setBanner({
+        tone: 'danger',
+        text: `${apiErr.message || 'Web package build failed.'}${fallbackNote}`,
+      });
+      try {
+        const refreshed = await api.systemWebPackageStatus();
+        setWebPkgStatus(refreshed);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  async function handleDownloadWebPackage(fileName?: string) {
+    try {
+      const url = api.systemWebPackageDownloadUrl(fileName);
+      const res = await fetch(url, { credentials: 'include' });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error || `Download failed (${res.status})`);
+      }
+      const blob = await res.blob();
+      const targetName = fileName || webPkgStatus?.packages[0]?.fileName || 'hrms-full.zip';
+      const objUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objUrl;
+      link.download = targetName;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(objUrl);
+    } catch (err) {
+      setBanner({
+        tone: 'danger',
+        text: err instanceof Error ? err.message : 'Failed to download web package zip',
+      });
+    }
+  }
+
   return (
     <div className={styles.stack}>
       <Card
@@ -409,6 +554,40 @@ export function SystemUpdatesPage({ lang, user, companies, onRefreshWorkspace }:
               </div>
             </div>
           </div>
+
+          {(maintenance?.active || status?.maintenanceMode) && (
+            <div className={`${styles.notice} ${styles.noticeWarning}`} role="alert" data-testid="updates-maintenance-banner">
+              <div className={styles.headerRow}>
+                <div>
+                  <strong>{isAr ? 'وضع الصيانة نشط' : 'Maintenance Mode Active'}</strong>{' '}
+                  <span>
+                    —{' '}
+                    {maintenance?.message ||
+                      (isAr
+                        ? 'أكّد كلمة مرور SuperAdmin أدناه ثم شغّل الترحيلات أو سجّل خط الأساس لإعادة تفعيل النظام.'
+                        : 'Confirm your SuperAdmin password below, then click Run migrations or Record baseline to bring the workspace back online.')}
+                  </span>
+                </div>
+                <div className={styles.actionsRow}>
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      setActiveTab('overview');
+                      void handleRunMigrations();
+                    }}
+                    disabled={busy}
+                  >
+                    {isAr ? 'تشغيل الترحيلات' : 'Run migrations'}
+                  </Button>
+                  {onNavigate && (
+                    <Button size="sm" variant="secondary" onClick={() => onNavigate('/settings/data-connections')}>
+                      {isAr ? 'اتصالات البيانات' : 'Data Connections'}
+                    </Button>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
 
           {banner && (
             <div
@@ -496,14 +675,44 @@ export function SystemUpdatesPage({ lang, user, companies, onRefreshWorkspace }:
                   <span className={styles.metricLabel}>Pending Migrations</span>
                   <span className={styles.metricValue}>{status.pendingMigrations.length}</span>
                 </div>
+                <div className={styles.metricTile}>
+                  <span className={styles.metricLabel}>Recorded Baseline</span>
+                  <span className={styles.metricValue}>
+                    {status.baselineVersion ? `v${status.baselineVersion}` : 'Not recorded'}
+                  </span>
+                  {status.baselineChecksum && (
+                    <span className={styles.muted}>
+                      {status.baselineChecksum.slice(0, 12)}... · {status.baselineRecordedAtUtc?.slice(0, 19).replace('T', ' ')}Z
+                    </span>
+                  )}
+                </div>
               </div>
 
               <div className={styles.actionsRow}>
                 <Button variant="secondary" size="sm" onClick={() => void handleDryRunMigrations()} disabled={busy}>
                   {t.systemDryRunMigrationsBtn}
                 </Button>
-                <Button size="sm" onClick={() => void handleRunMigrations()} disabled={busy || status.pendingMigrations.length === 0}>
+                <Button
+                  size="sm"
+                  onClick={() => void handleRunMigrations()}
+                  disabled={
+                    busy ||
+                    (status.pendingMigrations.length === 0 &&
+                      !maintenance?.active &&
+                      !status.maintenanceMode &&
+                      Boolean(status.baselineVersion))
+                  }
+                >
                   {t.systemRunMigrationsBtn}
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void handleRecordBaseline()}
+                  disabled={busy}
+                  data-testid="record-baseline-btn"
+                >
+                  {isAr ? 'تسجيل خط الأساس' : 'Record baseline'}
                 </Button>
               </div>
 
@@ -541,6 +750,68 @@ export function SystemUpdatesPage({ lang, user, companies, onRefreshWorkspace }:
                   { key: 'finishedAtUtc', header: 'Finished (UTC)', sortType: 'date', filterType: 'date', sortValue: (m) => m.finishedAtUtc || m.startedAtUtc, render: (m) => <span className={styles.mono}>{m.finishedAtUtc || m.startedAtUtc}</span> },
                 ]}
               />
+            </div>
+          </Card>
+
+          <Card
+            title={isAr ? 'حالة النشر (للقراءة فقط)' : 'Deployment Summary (Read-Only)'}
+            subtitle={
+              isAr
+                ? 'معلومات وقت التشغيل الحالية والرابط العام والمسار الأساسي وإعدادات ملفات الارتباط وعنوان استدعاء OAuth.'
+                : 'Live runtime metadata including mode, BASE_PATH, API_BASE_URL, cookies, and OAuth callback URIs.'
+            }
+            data-testid="system-deployment-card"
+          >
+            <div className={styles.summaryGrid}>
+              <div className={styles.metricTile}>
+                <span className={styles.metricLabel}>{isAr ? 'إصدار التطبيق' : 'App Version'}</span>
+                <span className={styles.metricValue}>
+                  v{deploy?.activeVersion || status.deployment?.activeVersion || status.codeVersion}
+                </span>
+              </div>
+              <div className={styles.metricTile}>
+                <span className={styles.metricLabel}>Build Mode / Base Path</span>
+                <span className={styles.metricValue}>
+                  {runtimeCfg.mode} · {deploy?.basePath || runtimeCfg.basePath || '/'}
+                </span>
+              </div>
+              <div className={styles.metricTile}>
+                <span className={styles.metricLabel}>PUBLIC_APP_URL</span>
+                <span className={styles.mono}>
+                  {deploy?.publicAppUrl || status.deployment?.publicAppUrl || appPublicUrl('/')}
+                </span>
+              </div>
+              <div className={styles.metricTile}>
+                <span className={styles.metricLabel}>Document Vault / Google OAuth Callback</span>
+                <span className={styles.mono}>
+                  {deploy?.googleOAuthCallbackUrl || appPublicUrl('/settings/document-vault')}
+                </span>
+              </div>
+              <div className={styles.metricTile}>
+                <span className={styles.metricLabel}>{isAr ? 'إصدار Node' : 'Node Version'}</span>
+                <span className={styles.metricValue}>
+                  {deploy?.nodeVersion || status.deployment?.nodeVersion || 'Node 22'}
+                </span>
+              </div>
+              <div className={styles.metricTile}>
+                <span className={styles.metricLabel}>{isAr ? 'محرك قاعدة البيانات' : 'Database Engine'}</span>
+                <span className={styles.metricValue}>
+                  {(deploy?.databaseEngine || status.deployment?.databaseEngine || status.adapter)}
+                  {(deploy?.databaseName || status.deployment?.databaseName || status.databaseName)
+                    ? ` (${deploy?.databaseName || status.deployment?.databaseName || status.databaseName})`
+                    : ''}
+                </span>
+              </div>
+              <div className={styles.metricTile}>
+                <span className={styles.metricLabel}>{isAr ? 'تاريخ البناء (UTC)' : 'Build Date (UTC)'}</span>
+                <span className={styles.metricValue}>
+                  {(deploy?.buildDateUtc || status.deployment?.buildDateUtc)
+                    ? String(deploy?.buildDateUtc || status.deployment?.buildDateUtc).slice(0, 19).replace('T', ' ') + 'Z'
+                    : isAr
+                      ? 'بناء التطوير المباشر'
+                      : 'Dev runtime (unbundled)'}
+                </span>
+              </div>
             </div>
           </Card>
 
@@ -1063,45 +1334,433 @@ export function SystemUpdatesPage({ lang, user, companies, onRefreshWorkspace }:
         </Card>
       )}
 
-      {/* TAB 5: Deployment Strategy */}
-      {activeTab === 'deploy' && deploy && (
-        <Card title={t.systemDeploySection}>
+      {/* TAB 5: Dual Deployment Packages (web-app/: hrms-full + hrms-static) & Runtime Summary */}
+      {activeTab === 'deploy' && deploy && (() => {
+        const latestFullFile =
+          webPkgStatus?.currentJob.result?.fullPackage?.fileName ||
+          webPkgStatus?.packages.find((p) => p.kind === 'full')?.fileName;
+        const latestStaticFile =
+          webPkgStatus?.currentJob.result?.staticPackage?.fileName ||
+          webPkgStatus?.packages.find((p) => p.kind === 'static')?.fileName;
+        const domainCheck = sharesSameMainDomain(
+          deploy.publicAppUrl || (typeof window !== 'undefined' ? window.location.origin : ''),
+          pkgApiBaseUrl.trim() || deploy.apiBaseUrl,
+        );
+
+        return (
           <div className={styles.stack}>
-            <div className={styles.summaryGrid}>
-              <div className={styles.metricTile}>
-                <span className={styles.metricLabel}>Deployment Mode</span>
-                <span className={styles.metricValue}>{deploy.mode}</span>
-              </div>
-              <div className={styles.metricTile}>
-                <span className={styles.metricLabel}>Active Code Version</span>
-                <span className={styles.metricValue}>{deploy.activeVersion}</span>
-              </div>
-              <div className={styles.metricTile}>
-                <span className={styles.metricLabel}>Previous Staged Version</span>
-                <span className={styles.metricValue}>{deploy.previousVersion || '—'}</span>
-              </div>
-            </div>
+            <Card
+              title={
+                isAr
+                  ? 'حزم نشر الويب (web-app/: الكاملة + الثابتة)'
+                  : 'Web Deployment Packages (web-app/: hrms-full + hrms-static)'
+              }
+              subtitle={
+                isAr
+                  ? 'أنشئ الحزمة الكاملة لـ GoDaddy Node.js 22 وحزمة cPanel الثابتة معاً داخل web-app/ مع دعم BASE_PATH و config.json.'
+                  : 'Builds BOTH hrms-full-v{version}.zip (Node.js 22 server + UI) and hrms-static-v{version}.zip (cPanel static UI + config.json + .htaccess) directly into web-app/.'
+              }
+              data-testid="web-package-card"
+            >
+              <div className={styles.stack}>
+                {webPkgStatus && !webPkgStatus.environment.canBuild && (
+                  <div className={`${styles.notice} ${styles.noticeWarning}`} role="alert" data-testid="web-package-missing-tools">
+                    <strong>Missing build tool(s) in this runtime:</strong>{' '}
+                    {webPkgStatus.environment.missingTools.join(', ')}.{' '}
+                    <span>{webPkgStatus.environment.message}</span>
+                  </div>
+                )}
 
-            <div className={styles.logBox}>{deploy.containerInstructions.join('\n')}</div>
+                <div className={styles.fieldGrid}>
+                  <label className={styles.field}>
+                    <span className={styles.fieldLabel}>BASE_PATH (default "/")</span>
+                    <input
+                      type="text"
+                      className={styles.input}
+                      placeholder="/ or /hrms/"
+                      value={pkgBasePath}
+                      onChange={(e) => setPkgBasePath(e.target.value)}
+                      data-testid="web-pkg-base-path-input"
+                    />
+                    <span className={styles.muted}>
+                      Used for Vite base, router, assets, API links, manifest, sw.js, and cookies.
+                    </span>
+                  </label>
 
-            {deploy.stagedVersions.length > 0 && (
-              <Table
-                tableId="system-staged-versions"
-                userId={user.userId}
-                rows={deploy.stagedVersions}
-                rowKey={(s) => s.releaseId}
-                emptyText="No staged versions."
-                columns={[
-                  { key: 'version', header: 'Version', sortType: 'text', filterType: 'text', sortValue: (s) => s.version, filterValue: (s) => s.version, render: (s) => <span className={styles.mono}>{s.version}</span> },
-                  { key: 'releaseId', header: 'Release ID', sortType: 'text', filterType: 'text', sortValue: (s) => s.releaseId, filterValue: (s) => s.releaseId, render: (s) => <span className={styles.mono}>{s.releaseId}</span> },
-                  { key: 'stagedAtUtc', header: 'Staged At (UTC)', sortType: 'date', filterType: 'date', sortValue: (s) => s.stagedAtUtc, render: (s) => <span className={styles.mono}>{s.stagedAtUtc}</span> },
-                  { key: 'bundleSha256', header: 'Bundle SHA-256', sortType: 'text', filterType: 'text', sortValue: (s) => s.bundleSha256, filterValue: (s) => s.bundleSha256, render: (s) => <span className={styles.mono}>{s.bundleSha256.slice(0, 16)}...</span> },
-                ]}
-              />
-            )}
+                  <label className={styles.field}>
+                    <span className={styles.fieldLabel}>API_BASE_URL (for hrms-static config.json)</span>
+                    <input
+                      type="url"
+                      className={styles.input}
+                      placeholder="https://hrms-api.your-domain.com"
+                      value={pkgApiBaseUrl}
+                      onChange={(e) => setPkgApiBaseUrl(e.target.value)}
+                      data-testid="web-pkg-api-base-url-input"
+                    />
+                    <span className={styles.muted}>
+                      Written into config.json; editable on cPanel without rebuilding.
+                    </span>
+                  </label>
+
+                  <label className={styles.field}>
+                    <span className={styles.fieldLabel}>Default Company Code (optional)</span>
+                    <input
+                      type="text"
+                      className={styles.input}
+                      placeholder="e.g. TDC"
+                      value={pkgDefaultCompanyCode}
+                      onChange={(e) => setPkgDefaultCompanyCode(e.target.value)}
+                      data-testid="web-pkg-company-code-input"
+                    />
+                    <span className={styles.muted}>
+                      Pre-fills login company code in static & single-tenant deployments.
+                    </span>
+                  </label>
+                </div>
+
+                {pkgApiBaseUrl.trim() && domainCheck.comparable && !domainCheck.sameMainDomain && (
+                  <div
+                    className={`${styles.notice} ${styles.noticeWarning}`}
+                    role="alert"
+                    data-testid="deploy-domain-mismatch-warning"
+                  >
+                    <strong>Different main domain detected:</strong> Frontend host ({domainCheck.domainA}) and API server (
+                    {domainCheck.domainB}) do not share the same main domain. For reliable session cookies in{' '}
+                    <span className={styles.mono}>hrms-static</span>, host them as subdomains under one domain (for example{' '}
+                    <span className={styles.mono}>app.{domainCheck.domainA}</span> +{' '}
+                    <span className={styles.mono}>hrms-api.{domainCheck.domainA}</span>) and set{' '}
+                    <span className={styles.mono}>COOKIE_DOMAIN=.{domainCheck.domainA}</span>.
+                  </div>
+                )}
+
+                <div className={styles.actionsRow}>
+                  <Button
+                    size="sm"
+                    onClick={() => void handleBuildWebPackage()}
+                    disabled={buildingWebPkg || webPkgStatus?.currentJob.status === 'running'}
+                    data-testid="build-web-package-btn"
+                  >
+                    <Package size={14} aria-hidden="true" />{' '}
+                    {buildingWebPkg || webPkgStatus?.currentJob.status === 'running'
+                      ? isAr
+                        ? 'جارٍ بناء الحزمتين...'
+                        : 'Building full + static packages...'
+                      : isAr
+                        ? 'بناء حزمة الويب'
+                        : 'Build web package'}
+                  </Button>
+
+                  {latestFullFile && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => void handleDownloadWebPackage(latestFullFile)}
+                      data-testid="download-full-package-btn"
+                    >
+                      <Download size={14} aria-hidden="true" /> Download {latestFullFile}
+                    </Button>
+                  )}
+
+                  {latestStaticFile && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => void handleDownloadWebPackage(latestStaticFile)}
+                      data-testid="download-static-package-btn"
+                    >
+                      <Download size={14} aria-hidden="true" /> Download {latestStaticFile}
+                    </Button>
+                  )}
+                </div>
+
+                {webPkgStatus?.currentJob && webPkgStatus.currentJob.status !== 'idle' && (
+                  <div className={styles.stack} data-testid="web-package-progress">
+                    <div className={styles.stepTop}>
+                      <strong>Build Progress</strong>
+                      <StatusText
+                        tone={
+                          webPkgStatus.currentJob.status === 'completed'
+                            ? 'success'
+                            : webPkgStatus.currentJob.status === 'failed'
+                              ? 'danger'
+                              : 'warning'
+                        }
+                        label={`${webPkgStatus.currentJob.status} (${webPkgStatus.currentJob.percent}%)`}
+                      />
+                    </div>
+                    <progress
+                      className={styles.progressNative}
+                      value={webPkgStatus.currentJob.percent}
+                      max={100}
+                    />
+
+                    <div className={styles.stepList}>
+                      {webPkgStatus.currentJob.steps.map((s) => (
+                        <div key={s.key} className={styles.stepCard}>
+                          <div className={styles.stepTop}>
+                            <strong>
+                              Step {s.stepNumber}/{s.totalSteps}: {s.label}
+                            </strong>
+                            <StatusText
+                              tone={
+                                s.status === 'completed'
+                                  ? 'success'
+                                  : s.status === 'failed'
+                                    ? 'danger'
+                                    : s.status === 'running'
+                                      ? 'warning'
+                                      : 'neutral'
+                              }
+                              label={s.status}
+                            />
+                          </div>
+                          <span className={styles.muted}>{s.message}</span>
+                        </div>
+                      ))}
+                    </div>
+
+                    {webPkgStatus.currentJob.status === 'failed' && webPkgStatus.currentJob.error && (
+                      <div className={`${styles.notice} ${styles.noticeDanger}`} role="alert">
+                        <div>
+                          <strong>Build failed:</strong> {webPkgStatus.currentJob.error}
+                        </div>
+                        {webPkgStatus.currentJob.fallbackCommand && (
+                          <div>
+                            Use command <span className={styles.mono}>{webPkgStatus.currentJob.fallbackCommand}</span>{' '}
+                            with{' '}
+                            <span className={styles.mono}>
+                              {(webPkgStatus.currentJob.fallbackFiles || ['deploy/build-package.mjs']).join(', ')}
+                            </span>
+                            .
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {webPkgStatus.currentJob.result && (() => {
+                      const res = webPkgStatus.currentJob.result;
+                      const fullArt = res.fullPackage || res;
+                      const staticArt = res.staticPackage;
+                      return (
+                        <div className={styles.stack} data-testid="web-package-result">
+                          <div className={styles.twoCol}>
+                            <div className={styles.stepCard}>
+                              <div className={styles.stepTop}>
+                                <strong>Full Node.js 22 Package (hrms-full)</strong>
+                                <StatusText tone="success" label={fullArt.fileName} />
+                              </div>
+                              <div className={styles.mono}>{fullArt.relativePath}</div>
+                              <div className={styles.muted}>
+                                {formatBytes(fullArt.sizeBytes)} ({fullArt.sizeBytes.toLocaleString()} bytes) ·{' '}
+                                {fullArt.fileCount} files · BASE_PATH={fullArt.basePath}
+                              </div>
+                              <div className={styles.mono}>SHA-256: {fullArt.sha256}</div>
+                              <div className={styles.muted}>
+                                Root: {fullArt.includedTopLevelItems.join(', ')}
+                              </div>
+                            </div>
+
+                            {staticArt && (
+                              <div className={styles.stepCard}>
+                                <div className={styles.stepTop}>
+                                  <strong>Static cPanel Package (hrms-static)</strong>
+                                  <StatusText tone="success" label={staticArt.fileName} />
+                                </div>
+                                <div className={styles.mono}>{staticArt.relativePath}</div>
+                                <div className={styles.muted}>
+                                  {formatBytes(staticArt.sizeBytes)} ({staticArt.sizeBytes.toLocaleString()} bytes) ·{' '}
+                                  {staticArt.fileCount} files · BASE_PATH={staticArt.basePath}
+                                </div>
+                                <div className={styles.mono}>SHA-256: {staticArt.sha256}</div>
+                                <div className={styles.muted}>
+                                  Root: {staticArt.includedTopLevelItems.join(', ')}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className={styles.notice}>
+                            <strong>Excluded cleanly (never packed into either zip):</strong>
+                            <ul className={styles.bulletList}>
+                              {res.excludedItems.map((item) => (
+                                <li key={item}>{item}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                )}
+
+                {webPkgStatus && webPkgStatus.packages.length > 0 && (
+                  <Table
+                    tableId="system-web-packages"
+                    userId={user.userId}
+                    rows={webPkgStatus.packages}
+                    rowKey={(p) => p.fileName}
+                    emptyText="No deployment zips built in web-app/ yet."
+                    columns={
+                      [
+                        {
+                          key: 'kind',
+                          header: 'Type',
+                          sortType: 'text',
+                          filterType: 'select',
+                          sortValue: (p) => p.kind,
+                          filterValue: (p) => (p.kind === 'static' ? 'Static (cPanel)' : 'Full (Node 22)'),
+                          render: (p) => (
+                            <StatusText
+                              tone={p.kind === 'static' ? 'warning' : 'success'}
+                              label={p.kind === 'static' ? 'Static (cPanel)' : 'Full (Node 22)'}
+                            />
+                          ),
+                        },
+                        {
+                          key: 'fileName',
+                          header: 'Zip File (web-app/)',
+                          sortType: 'text',
+                          filterType: 'text',
+                          sortValue: (p) => p.fileName,
+                          filterValue: (p) => p.relativePath,
+                          render: (p) => <span className={styles.mono}>{p.relativePath}</span>,
+                        },
+                        {
+                          key: 'sizeBytes',
+                          header: 'Size',
+                          numeric: true,
+                          sortType: 'number',
+                          filterType: 'text',
+                          sortValue: (p) => p.sizeBytes,
+                          filterValue: (p) => formatBytes(p.sizeBytes),
+                          render: (p) => formatBytes(p.sizeBytes),
+                        },
+                        {
+                          key: 'sha256',
+                          header: 'SHA-256',
+                          sortType: 'text',
+                          filterType: 'text',
+                          sortValue: (p) => p.sha256,
+                          filterValue: (p) => p.sha256,
+                          render: (p) => <span className={styles.mono}>{p.sha256.slice(0, 16)}...</span>,
+                        },
+                        {
+                          key: 'createdAtUtc',
+                          header: 'Built (UTC)',
+                          sortType: 'date',
+                          filterType: 'date',
+                          sortValue: (p) => p.createdAtUtc,
+                          render: (p) => <span className={styles.mono}>{p.createdAtUtc}</span>,
+                        },
+                        {
+                          key: 'actions',
+                          header: 'Download',
+                          sortable: false,
+                          filterType: 'none',
+                          render: (p) => (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => void handleDownloadWebPackage(p.fileName)}
+                            >
+                              <Download size={12} aria-hidden="true" /> Download
+                            </Button>
+                          ),
+                        },
+                      ] satisfies Column<WebPackageStatusResponseDTO['packages'][number]>[]
+                    }
+                  />
+                )}
+              </div>
+            </Card>
+
+            <Card title={t.systemDeploySection}>
+              <div className={styles.stack}>
+                <div className={styles.summaryGrid}>
+                  <div className={styles.metricTile}>
+                    <span className={styles.metricLabel}>App Version</span>
+                    <span className={styles.metricValue}>v{deploy.activeVersion}</span>
+                  </div>
+                  <div className={styles.metricTile}>
+                    <span className={styles.metricLabel}>Build Mode</span>
+                    <span className={styles.metricValue}>{runtimeCfg.mode || deploy.buildMode}</span>
+                  </div>
+                  <div className={styles.metricTile}>
+                    <span className={styles.metricLabel}>BASE_PATH</span>
+                    <span className={styles.metricValue}>{deploy.basePath || runtimeCfg.basePath || '/'}</span>
+                  </div>
+                  <div className={styles.metricTile}>
+                    <span className={styles.metricLabel}>API_BASE_URL</span>
+                    <span className={styles.mono}>{deploy.apiBaseUrl || runtimeCfg.apiBaseUrl || 'Same origin'}</span>
+                  </div>
+                  <div className={styles.metricTile}>
+                    <span className={styles.metricLabel}>PUBLIC_APP_URL</span>
+                    <span className={styles.mono}>{deploy.publicAppUrl || appPublicUrl('/')}</span>
+                  </div>
+                  <div className={styles.metricTile}>
+                    <span className={styles.metricLabel}>ALLOWED_ORIGINS</span>
+                    <span className={styles.mono}>
+                      {deploy.allowedOrigins?.length ? deploy.allowedOrigins.join(', ') : 'Same origin only'}
+                    </span>
+                  </div>
+                  <div className={styles.metricTile}>
+                    <span className={styles.metricLabel}>Session Cookie Scope</span>
+                    <span className={styles.mono}>
+                      Path={deploy.cookiePath || '/'} · SameSite={deploy.cookieSameSite || 'auto'}
+                      {deploy.cookieDomain ? ` · Domain=${deploy.cookieDomain}` : ''}
+                    </span>
+                  </div>
+                  <div className={styles.metricTile}>
+                    <span className={styles.metricLabel}>Document Vault / Google OAuth Callback</span>
+                    <span className={styles.mono}>
+                      {deploy.googleOAuthCallbackUrl || appPublicUrl('/settings/document-vault')}
+                    </span>
+                  </div>
+                  <div className={styles.metricTile}>
+                    <span className={styles.metricLabel}>Node Version</span>
+                    <span className={styles.metricValue}>{deploy.nodeVersion || 'Node 22'}</span>
+                  </div>
+                  <div className={styles.metricTile}>
+                    <span className={styles.metricLabel}>Database Engine</span>
+                    <span className={styles.metricValue}>
+                      {deploy.databaseEngine || status?.adapter || 'memory'}
+                      {deploy.databaseName ? ` (${deploy.databaseName})` : ''}
+                    </span>
+                  </div>
+                  <div className={styles.metricTile}>
+                    <span className={styles.metricLabel}>Build Date (UTC)</span>
+                    <span className={styles.metricValue}>
+                      {deploy.buildDateUtc ? deploy.buildDateUtc.slice(0, 19).replace('T', ' ') + 'Z' : 'Dev runtime'}
+                    </span>
+                  </div>
+                  <div className={styles.metricTile}>
+                    <span className={styles.metricLabel}>Output Directory</span>
+                    <span className={styles.metricValue}>{deploy.packageOutputDir || 'web-app/'}</span>
+                  </div>
+                </div>
+
+                <div className={styles.logBox}>{deploy.containerInstructions.join('\n')}</div>
+
+                {deploy.stagedVersions.length > 0 && (
+                  <Table
+                    tableId="system-staged-versions"
+                    userId={user.userId}
+                    rows={deploy.stagedVersions}
+                    rowKey={(s) => s.releaseId}
+                    emptyText="No staged versions."
+                    columns={[
+                      { key: 'version', header: 'Version', sortType: 'text', filterType: 'text', sortValue: (s) => s.version, filterValue: (s) => s.version, render: (s) => <span className={styles.mono}>{s.version}</span> },
+                      { key: 'releaseId', header: 'Release ID', sortType: 'text', filterType: 'text', sortValue: (s) => s.releaseId, filterValue: (s) => s.releaseId, render: (s) => <span className={styles.mono}>{s.releaseId}</span> },
+                      { key: 'stagedAtUtc', header: 'Staged At (UTC)', sortType: 'date', filterType: 'date', sortValue: (s) => s.stagedAtUtc, render: (s) => <span className={styles.mono}>{s.stagedAtUtc}</span> },
+                      { key: 'bundleSha256', header: 'Bundle SHA-256', sortType: 'text', filterType: 'text', sortValue: (s) => s.bundleSha256, filterValue: (s) => s.bundleSha256, render: (s) => <span className={styles.mono}>{s.bundleSha256.slice(0, 16)}...</span> },
+                    ]}
+                  />
+                )}
+              </div>
+            </Card>
           </div>
-        </Card>
-      )}
+        );
+      })()}
     </div>
   );
 }

@@ -109,8 +109,8 @@
 
 .wrapper {
   width: 100%;
-  overflow: auto;
-  max-height: min(68vh, 720px);
+  overflow-x: auto;
+  overflow-y: visible;
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
   background-color: var(--color-surface);
@@ -470,10 +470,6 @@
 }
 
 @media (max-width: 720px) {
-  .wrapper {
-    max-height: 70vh;
-  }
-
   .paginationBar {
     flex-direction: column;
     align-items: stretch;

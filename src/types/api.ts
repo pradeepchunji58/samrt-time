@@ -92,6 +92,15 @@ export interface Principal {
   themePreference?: ThemeMode;
   assignedProjectIds?: string[];
   projectScope?: 'all' | 'assigned';
+  departmentScope?: 'all' | 'assigned' | 'specific';
+  allowedDepartments?: string[];
+  sensitiveData?: {
+    salaryPayroll: boolean;
+    nationalId: boolean;
+    contactInfo: boolean;
+    gpsLocation: boolean;
+    confidentialDocs: boolean;
+  };
   pageMatrix?: Record<string, string[]>;
   processedPhotoUrl?: string | null;
   photoStatus?: PhotoStatus;
@@ -349,6 +358,7 @@ export interface WorkSite {
   managerName?: string;
   contactPhone?: string;
   notes?: string;
+  isSample?: boolean;
   active: boolean;
   createdAtUtc?: string;
   updatedAtUtc?: string;
@@ -396,10 +406,18 @@ export interface ConnectionTestStepDTO {
     | 'write_read_del'
     | 'select_1'
     | 'tx_write_rollback'
+    | 'connect'
+    | 'lock'
+    | 'inspect'
     | 'migrate'
+    | 'baseline'
+    | 'adopt'
     | 'seed_copy'
     | 'smoke_demo'
-    | 'smoke_tdc';
+    | 'smoke_tdc'
+    | 'switch'
+    | (string & {});
+  label?: string;
   ok: boolean;
   durationMs: number;
   detail: string;
@@ -529,6 +547,15 @@ export interface ServerDatabaseStatus {
   postgresMaxConnections?: number;
 }
 
+export interface PersistenceDiagnosticsDTO {
+  persistent: boolean;
+  configFilePath: string;
+  configFileExists: boolean;
+  ephemeralWarning: boolean;
+  envDbOverride: boolean;
+  advice: string;
+}
+
 export interface PublicServerConfigStatus extends ServerDatabaseStatus {
   mysqlTls?: boolean;
   redisEnabled: boolean;
@@ -551,6 +578,7 @@ export interface PublicServerConfigStatus extends ServerDatabaseStatus {
     redis?: boolean;
     googleSheets?: boolean;
   };
+  persistence?: PersistenceDiagnosticsDTO;
   lastTests?: {
     database?: ConnectionTestTelemetry;
     redis?: ConnectionTestTelemetry;
@@ -676,9 +704,37 @@ export interface RedisCircuitBreakerStateDTO {
   lastError: string | null;
 }
 
+export interface SchemaDiffReportDTO {
+  compatible: boolean;
+  status: 'match' | 'safe_additive_only' | 'incompatible';
+  missingTables: string[];
+  missingColumns: Array<{ table: string; column: string }>;
+  typeMismatches: Array<{ table: string; column: string; expected: string; actual: string }>;
+  extraTables: string[];
+  summary: string;
+}
+
+export interface MaintenanceStatusDTO {
+  active: boolean;
+  reason?: string | null;
+  message: string;
+  schemaVersion?: string | null;
+  dbSchemaVersion?: string | null;
+  targetSchemaVersion?: string;
+  codeVersion?: string;
+}
+
 export interface SafeSwitchVerificationDTO {
   steps: ConnectionTestStepDTO[];
   copiedCounts: Record<string, number>;
+  caseKind?: 'empty' | 'baselined' | 'unbaselined';
+  requiresAdopt?: boolean;
+  schemaDiff?: SchemaDiffReportDTO;
+  baseline?: {
+    version: string;
+    checksum: string;
+    recordedAtUtc: string;
+  };
   smokeTest: {
     demo: { ok: boolean; companyCode: string; identifier: string; durationMs: number; detail: string };
     tdc: { ok: boolean; companyCode: string; identifier: string; durationMs: number; detail: string };
@@ -884,6 +940,7 @@ export interface SetupStatus {
   wizardEnabled?: boolean;
   tokenRequired: boolean;
   config: ServerDatabaseStatus;
+  maintenance?: MaintenanceStatusDTO;
 }
 
 export interface TestResult {
@@ -1571,10 +1628,108 @@ export interface RestoreValidationReportDTO {
 
 export interface DeploymentSlotStateDTO {
   mode: 'persistent_disk' | 'stateless_container';
+  buildMode: 'full' | 'static';
   activeVersion: string;
   previousVersion?: string;
+  publicAppUrl?: string;
+  basePath: string;
+  apiBaseUrl?: string;
+  allowedOrigins: string[];
+  cookieDomain?: string;
+  cookiePath: string;
+  cookieSameSite?: string;
+  defaultCompanyCode?: string;
+  documentVaultCallbackUrl?: string;
+  googleOAuthCallbackUrl?: string;
+  packageOutputDir: string;
+  nodeVersion?: string;
+  databaseEngine?: string;
+  databaseName?: string;
+  buildDateUtc?: string | null;
+  environment?: string;
   stagedVersions: Array<{ version: string; releaseId: string; stagedAtUtc: string; bundleSha256: string }>;
   containerInstructions: string[];
+}
+
+export interface WebPackageStepDTO {
+  stepNumber: number;
+  totalSteps: number;
+  key: string;
+  label: string;
+  status: 'pending' | 'running' | 'completed' | 'failed';
+  percent: number;
+  message: string;
+}
+
+export interface WebPackageArtifactDTO {
+  kind: 'full' | 'static';
+  fileName: string;
+  relativePath: string;
+  version: string;
+  sizeBytes: number;
+  sha256: string;
+  fileCount: number;
+  buildDateUtc: string;
+  basePath: string;
+  apiBaseUrl: string;
+  defaultCompanyCode: string;
+  publicAppUrl: string;
+  includedTopLevelItems: string[];
+  excludedItems: string[];
+  prunedOldZips: string[];
+}
+
+export interface WebPackageBuildResultDTO extends WebPackageArtifactDTO {
+  fullPackage?: WebPackageArtifactDTO;
+  staticPackage?: WebPackageArtifactDTO;
+}
+
+export interface WebPackageFileEntryDTO {
+  kind: 'full' | 'static';
+  fileName: string;
+  relativePath: string;
+  sizeBytes: number;
+  sha256: string;
+  createdAtUtc: string;
+}
+
+export interface WebPackageEnvironmentStatusDTO {
+  canBuild: boolean;
+  hasVite: boolean;
+  hasEsbuild: boolean;
+  hasBuildScript: boolean;
+  missingTools: string[];
+  fallbackCommand: string;
+  fallbackFiles: string[];
+  message: string;
+}
+
+export interface WebPackageBuildJobDTO {
+  jobId: string;
+  status: 'idle' | 'running' | 'completed' | 'failed';
+  startedAtUtc?: string;
+  finishedAtUtc?: string;
+  percent: number;
+  options?: {
+    basePath: string;
+    apiBaseUrl: string;
+    defaultCompanyCode: string;
+    publicAppUrl: string;
+  };
+  steps: WebPackageStepDTO[];
+  logs: string[];
+  result?: WebPackageBuildResultDTO;
+  error?: string;
+  errorCode?: string;
+  missingTools?: string[];
+  fallbackCommand?: string;
+  fallbackFiles?: string[];
+}
+
+export interface WebPackageStatusResponseDTO {
+  environment: WebPackageEnvironmentStatusDTO;
+  currentJob: WebPackageBuildJobDTO;
+  packages: WebPackageFileEntryDTO[];
 }
 
 export interface SystemUpdateHistoryDTO {
@@ -1596,6 +1751,9 @@ export interface SystemUpdateHistoryDTO {
 export interface SystemVersionStatusDTO {
   codeVersion: string;
   schemaVersion: string;
+  baselineVersion?: string | null;
+  baselineChecksum?: string | null;
+  baselineRecordedAtUtc?: string | null;
   targetSchemaVersion: string;
   maintenanceMode: boolean;
   environment: string;

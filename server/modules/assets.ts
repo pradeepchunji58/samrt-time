@@ -772,7 +772,6 @@ export function computeAssetFlags(
   if (!String(asset.serialNumber || '').trim()) missingFields.push('serialNumber');
   if (!String(asset.purchaseDate || '').trim()) missingFields.push('purchaseDate');
   if (!(Number(asset.purchaseValue) > 0)) missingFields.push('purchaseValue');
-  if (!String(asset.projectId || '').trim()) missingFields.push('projectId');
   if (missingBill) missingFields.push('invoiceNumber');
   if (missingOracle) missingFields.push('oracleRef');
 

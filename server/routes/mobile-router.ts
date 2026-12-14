@@ -3,9 +3,12 @@ import express from 'express';
 import type { AppContext } from '../app-context.ts';
 import { hashPassword, sha256Hex, uuidv7, verifyPassword } from '../crypto.ts';
 import {
+  composeRoutePublicUrl,
   DEFAULT_PUBLIC_APP_URL,
+  getConfiguredBasePath,
   normalizePublicAppUrlInput,
 } from '../server-config.ts';
+import { composePublicAppUrl, joinBasePath } from '../../shared/base-path.ts';
 import {
   fetchAndCountCurrentReleaseZip,
   makeMobileReleaseCurrent,
@@ -923,12 +926,14 @@ export function createMobileRouter(ctx: AppContext, deps: MobileRouterDeps): exp
         });
       }
 
+      const basePath = getConfiguredBasePath();
+      const effectiveUrl = composePublicAppUrl(nextUrl, basePath) || nextUrl;
       const state = await resolvePublicMobileState(ctx, deriveRequestOrigin(req), p?.activeCompanyId);
       res.json({
         ok: true,
-        publicAppUrl: nextUrl,
-        downloadUrl: `${nextUrl}/api/v1/mobile/download`,
-        relativeDownloadUrl: '/api/v1/mobile/download',
+        publicAppUrl: effectiveUrl,
+        downloadUrl: composeRoutePublicUrl(nextUrl, '/api/v1/mobile/download', basePath),
+        relativeDownloadUrl: joinBasePath(basePath, '/api/v1/mobile/download'),
         packageReady: state.packageReady,
         packageInfo: state.packageInfo,
       });

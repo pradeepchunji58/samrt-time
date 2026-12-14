@@ -1,4 +1,4 @@
-import sharp from 'sharp';
+import { getOptionalSharp, inspectImageDimensionsFromBytes } from './sharp-loader.ts';
 import type { FileStorage, StoredFileMeta } from './onboarding.ts';
 
 export const MAX_COMPANY_LOGO_BYTES = 2 * 1024 * 1024; // 2 MB
@@ -135,20 +135,30 @@ export async function processAndStoreCompanyLogo(params: {
   let storedBuffer: Buffer;
   let width = COMPANY_LOGO_MAX_DIMENSION;
   let height = COMPANY_LOGO_MAX_DIMENSION;
+  let warning: string | undefined;
+  const sharpFn = await getOptionalSharp();
 
   if (detectedMime === 'image/svg+xml') {
     const cleanSvg = sanitizeSvgLogoBuffer(buffer);
-    try {
-      const meta = await sharp(cleanSvg, { density: 180 }).metadata();
-      width = Math.min(COMPANY_LOGO_MAX_DIMENSION, meta.width || COMPANY_LOGO_MAX_DIMENSION);
-      height = Math.min(COMPANY_LOGO_MAX_DIMENSION, meta.height || COMPANY_LOGO_MAX_DIMENSION);
-    } catch {
-      throw new LogoValidationError('SVG logo could not be rendered safely.', 400, 'CORRUPT_IMAGE');
+    if (sharpFn) {
+      try {
+        const meta = await sharpFn(cleanSvg, { density: 180 }).metadata();
+        width = Math.min(COMPANY_LOGO_MAX_DIMENSION, meta.width || COMPANY_LOGO_MAX_DIMENSION);
+        height = Math.min(COMPANY_LOGO_MAX_DIMENSION, meta.height || COMPANY_LOGO_MAX_DIMENSION);
+      } catch {
+        throw new LogoValidationError('SVG logo could not be rendered safely.', 400, 'CORRUPT_IMAGE');
+      }
+    } else {
+      const dims = inspectImageDimensionsFromBytes(cleanSvg, 'image/svg+xml');
+      if (dims) {
+        width = Math.min(COMPANY_LOGO_MAX_DIMENSION, dims.width);
+        height = Math.min(COMPANY_LOGO_MAX_DIMENSION, dims.height);
+      }
     }
     storedBuffer = cleanSvg;
-  } else {
+  } else if (sharpFn) {
     try {
-      const pipeline = sharp(buffer, { limitInputPixels: 16_000_000 })
+      const pipeline = sharpFn(buffer, { limitInputPixels: 16_000_000 })
         .rotate()
         .resize({
           width: COMPANY_LOGO_MAX_DIMENSION,
@@ -174,6 +184,19 @@ export async function processAndStoreCompanyLogo(params: {
         'CORRUPT_IMAGE',
       );
     }
+  } else {
+    const dims = inspectImageDimensionsFromBytes(buffer, detectedMime);
+    if (!dims) {
+      throw new LogoValidationError(
+        'Image could not be decoded as a valid PNG, JPG, or WebP.',
+        400,
+        'CORRUPT_IMAGE',
+      );
+    }
+    storedBuffer = buffer;
+    width = dims.width;
+    height = dims.height;
+    warning = 'Optional native image resizer (sharp) is unavailable on this host; stored original logo without server-side resizing.';
   }
 
   const meta = await params.fileStorage.put({
@@ -185,7 +208,12 @@ export async function processAndStoreCompanyLogo(params: {
     buffer: storedBuffer,
   });
 
-  return { meta, width, height };
+  return { meta, width, height, ...(warning ? { warning } : {}) } as {
+    meta: StoredFileMeta;
+    width: number;
+    height: number;
+    warning?: string;
+  };
 }
 
 /**
@@ -227,10 +255,20 @@ export async function loadCompanyLogoGrayscalePng(params: {
 
   if (!rawBytes || rawBytes.length === 0) return null;
 
+  const sharpFn = await getOptionalSharp();
+  if (!sharpFn) {
+    const mime = detectLogoMimeFromBytes(rawBytes);
+    // PDFKit natively embeds PNG and JPEG without requiring sharp
+    if (mime === 'image/png' || mime === 'image/jpeg') {
+      return rawBytes;
+    }
+    return null;
+  }
+
   try {
     const maxW = params.maxWidth ?? 180;
     const maxH = params.maxHeight ?? 72;
-    return await sharp(rawBytes, { density: 180, limitInputPixels: 16_000_000 })
+    return await sharpFn(rawBytes, { density: 180, limitInputPixels: 16_000_000 })
       .resize({ width: maxW, height: maxH, fit: 'inside', withoutEnlargement: true })
       .grayscale()
       .flatten({ background: '#ffffff' })

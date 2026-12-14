@@ -241,4 +241,53 @@ export function resetCachedCodeVersion(): void {
   cachedCodeVersion = null;
 }
 
+export interface BuildMetadata {
+  version: string;
+  buildDateUtc: string | null;
+  nodeVersion: string;
+  target?: string;
+}
+
+let cachedBuildMeta: BuildMetadata | null = null;
+
+export function getBuildMetadata(
+  metaFilePath = path.resolve(process.cwd(), 'dist-server', 'build-meta.json'),
+): BuildMetadata {
+  if (cachedBuildMeta && metaFilePath === path.resolve(process.cwd(), 'dist-server', 'build-meta.json')) {
+    return cachedBuildMeta;
+  }
+  let version = '1.5.0';
+  try {
+    version = getCodeVersion();
+  } catch {
+    // ignore missing VERSION in partial environments
+  }
+  let buildDateUtc: string | null = null;
+  let target: string | undefined;
+  try {
+    if (fs.existsSync(metaFilePath)) {
+      const parsed = JSON.parse(fs.readFileSync(metaFilePath, 'utf8')) as Partial<BuildMetadata>;
+      if (parsed.version && isValidSemver(parsed.version)) version = parsed.version;
+      if (typeof parsed.buildDateUtc === 'string' && parsed.buildDateUtc.trim()) {
+        buildDateUtc = parsed.buildDateUtc.trim();
+      }
+      if (typeof parsed.target === 'string' && parsed.target.trim()) {
+        target = parsed.target.trim();
+      }
+    }
+  } catch {
+    // ignore malformed build meta
+  }
+  const result: BuildMetadata = {
+    version,
+    buildDateUtc,
+    nodeVersion: process.version,
+    ...(target ? { target } : {}),
+  };
+  if (metaFilePath === path.resolve(process.cwd(), 'dist-server', 'build-meta.json')) {
+    cachedBuildMeta = result;
+  }
+  return result;
+}
+
 export const BASELINE_SCHEMA_VERSION = '1.0.0';

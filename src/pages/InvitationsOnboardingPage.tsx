@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
 import { api } from '../api/client';
+import { apiUrl, appPublicUrl } from '../config/runtime';
 import { DocumentSplitPreviewPane, type PreviewableDocumentItem } from '../components/DocumentSplitPreviewPane';
 import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
@@ -232,7 +233,7 @@ export function InvitationsOnboardingPage({
         nationalId,
         fullName,
         department,
-        workSiteId: workSiteId || workSites[0]?.id,
+        workSiteId: workSiteId || undefined,
         managerId: managerId || undefined,
         joiningDate,
       });
@@ -297,7 +298,7 @@ export function InvitationsOnboardingPage({
       const res = await api.decideOnboardingReview(activeReview.submission.invitationId, {
         decision,
         comment: reviewComment,
-        workSiteId: reviewSiteId || activeReview.submission.workSiteId || workSites[0]?.id,
+        workSiteId: reviewSiteId || activeReview.submission.workSiteId || undefined,
         shiftId: reviewShiftId || shifts[0]?.id,
         geofenceZoneId: reviewZoneId || undefined,
         managerId: reviewManagerId || undefined,
@@ -330,7 +331,7 @@ export function InvitationsOnboardingPage({
         title: `${sub.fullNameEn || inv?.email || 'Candidate'} — ID Document`,
         docType: 'National ID / Iqama / Passport',
         mimeType: 'application/pdf',
-        url: `/api/v1/onboarding/files/${encodeURIComponent(sub.idDocumentFileId)}`,
+        url: apiUrl(`/onboarding/files/${encodeURIComponent(sub.idDocumentFileId)}`),
       });
     } else if (sub.photoFileId) {
       setPreviewDoc({
@@ -338,7 +339,7 @@ export function InvitationsOnboardingPage({
         title: `${sub.fullNameEn || inv?.email || 'Candidate'} — Portrait Photo`,
         docType: 'Portrait Photo',
         mimeType: 'image/jpeg',
-        url: `/api/v1/onboarding/files/${encodeURIComponent(sub.photoFileId)}`,
+        url: apiUrl(`/onboarding/files/${encodeURIComponent(sub.photoFileId)}`),
       });
     } else {
       setPreviewDoc(null);
@@ -534,7 +535,7 @@ export function InvitationsOnboardingPage({
                 {isAr ? 'مواقع العمل المعينة' : 'Assigned Work Sites'}
               </div>
               <div className={pagesStyles.moduleMeta}>
-                {workSites.map((w) => w.name).join(' · ') || 'No assigned sites'}
+                {workSites.map((w) => w.name).join(' · ') || (isAr ? 'لا توجد مشاريع بعد' : 'No projects yet')}
               </div>
             </div>
             <StatusText tone={workSites.length > 0 ? 'success' : 'neutral'} label={`${workSites.length} site(s)`} />
@@ -997,7 +998,8 @@ export function InvitationsOnboardingPage({
             <TextField id="inv-dept" label="Department (optional)" value={department} onChange={(e) => setDepartment(e.target.value)} />
           </div>
           <div className={pagesStyles.twoCol}>
-            <SelectField id="inv-site" label="Project / Site" value={workSiteId} onChange={(e) => setWorkSiteId(e.target.value)}>
+            <SelectField id="inv-site" label={isAr ? 'المشروع / الموقع (اختياري)' : 'Project / Site (optional)'} value={workSiteId} onChange={(e) => setWorkSiteId(e.target.value)}>
+              <option value="">{isAr ? 'بدون مشروع' : 'No project'}</option>
               {workSites.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name}
@@ -1044,7 +1046,7 @@ export function InvitationsOnboardingPage({
             <div className={pagesStyles.dbStatusRow}>
               <span>Activation URL</span>
               <code className={pagesStyles.monoCell} style={{ wordBreak: 'break-all' }}>
-                {`${window.location.origin}${issuedActivation.activationPath}`}
+                {appPublicUrl(issuedActivation.activationPath)}
               </code>
             </div>
             <Button onClick={() => setIssuedActivation(null)}>Done</Button>
@@ -1111,7 +1113,7 @@ export function InvitationsOnboardingPage({
                               title: `${activeReview.submission.fullNameEn || 'Candidate'} — ID Document`,
                               docType: 'National ID / Iqama / Passport',
                               mimeType: 'application/pdf',
-                              url: `/api/v1/onboarding/files/${encodeURIComponent(activeReview.submission.idDocumentFileId!)}`,
+                              url: apiUrl(`/onboarding/files/${encodeURIComponent(activeReview.submission.idDocumentFileId!)}`),
                             })
                           }
                         >
@@ -1128,7 +1130,7 @@ export function InvitationsOnboardingPage({
                               title: `${activeReview.submission.fullNameEn || 'Candidate'} — Portrait Photo`,
                               docType: 'Portrait Photo',
                               mimeType: 'image/jpeg',
-                              url: `/api/v1/onboarding/files/${encodeURIComponent(activeReview.submission.photoFileId!)}`,
+                              url: apiUrl(`/onboarding/files/${encodeURIComponent(activeReview.submission.photoFileId!)}`),
                             })
                           }
                         >
@@ -1141,7 +1143,8 @@ export function InvitationsOnboardingPage({
                 )}
 
                 <div className={pagesStyles.twoCol}>
-                  <SelectField id="rev-site" label="Assign Site" value={reviewSiteId} onChange={(e) => setReviewSiteId(e.target.value)}>
+                  <SelectField id="rev-site" label={isAr ? 'تعيين مشروع (اختياري)' : 'Assign Site (optional)'} value={reviewSiteId} onChange={(e) => setReviewSiteId(e.target.value)}>
+                    <option value="">{isAr ? 'بدون مشروع' : 'No project'}</option>
                     {workSites.map((s) => (
                       <option key={s.id} value={s.id}>
                         {s.name}

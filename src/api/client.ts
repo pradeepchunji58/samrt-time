@@ -64,6 +64,11 @@ import type {
   SystemUpdateHistoryDTO,
   SystemVersionStatusDTO,
   UploadedReleaseResponseDTO,
+  WebPackageBuildJobDTO,
+  WebPackageBuildResultDTO,
+  WebPackageEnvironmentStatusDTO,
+  WebPackageFileEntryDTO,
+  WebPackageStatusResponseDTO,
   BulkCalendarDayMetaDTO,
   BulkAttendanceGridResponse,
   BulkAttendanceSaveEntryInput,
@@ -98,6 +103,7 @@ import type {
   ProjectLocationDTO,
   PublicAssetQrDTO,
 } from '../types/api';
+import { apiUrl } from '../config/runtime';
 
 let csrfToken: string | null = null;
 let activeCompanyHeader: string | null = null;
@@ -121,7 +127,7 @@ export function clearAuthMemory() {
 
 async function ensureCsrf(): Promise<string> {
   if (csrfToken) return csrfToken;
-  const res = await fetch('/api/v1/auth/csrf', { credentials: 'include' });
+  const res = await fetch(apiUrl('/auth/csrf'), { credentials: 'include' });
   const data = (await res.json()) as { csrfToken?: string };
   csrfToken = data.csrfToken || '';
   return csrfToken;
@@ -132,9 +138,13 @@ export interface ApiError extends Error {
   appLink?: string;
   policy?: string;
   status?: number;
+  isNetworkError?: boolean;
+  attemptedUrl?: string;
   dependency?: string;
   errorType?: import('../types/api').ConnectionFailureType;
   advice?: string;
+  requiresAdopt?: boolean;
+  schemaDiff?: import('../types/api').SchemaDiffReportDTO;
   verification?: import('../types/api').SafeSwitchVerificationDTO;
   outstandingAssets?: Array<{
     id: string;
@@ -144,6 +154,24 @@ export interface ApiError extends Error {
     role: string;
   }>;
   incompleteAssets?: Array<{ id: string; tag: string; missingFields: string[] }>;
+  missingTools?: string[];
+  fallbackCommand?: string;
+  fallbackFiles?: string[];
+}
+
+async function fetchWithTarget(targetUrl: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(targetUrl, init);
+  } catch (cause) {
+    const baseMsg = cause instanceof Error ? cause.message : 'Network error';
+    const err = new Error(
+      `Cannot reach backend server at ${targetUrl} (${baseMsg})`,
+    ) as ApiError;
+    err.code = 'SERVER_UNREACHABLE';
+    err.isNetworkError = true;
+    err.attemptedUrl = targetUrl;
+    throw err;
+  }
 }
 
 async function request<T>(path: string, init: RequestInit = {}, allowCompanyRetry = true): Promise<T> {
@@ -175,7 +203,8 @@ async function request<T>(path: string, init: RequestInit = {}, allowCompanyRetr
     }
   }
 
-  const res = await fetch(`/api/v1${path}`, {
+  const targetUrl = apiUrl(path);
+  const res = await fetchWithTarget(targetUrl, {
     ...init,
     headers,
     credentials: 'include',
@@ -195,9 +224,14 @@ async function request<T>(path: string, init: RequestInit = {}, allowCompanyRetr
       dependency?: string;
       errorType?: ApiError['errorType'];
       advice?: string;
+      requiresAdopt?: boolean;
+      schemaDiff?: ApiError['schemaDiff'];
       verification?: ApiError['verification'];
       outstandingAssets?: ApiError['outstandingAssets'];
       incompleteAssets?: ApiError['incompleteAssets'];
+      missingTools?: string[];
+      fallbackCommand?: string;
+      fallbackFiles?: string[];
     };
     const code = pObj.code;
     if (allowCompanyRetry && res.status === 404 && code === 'COMPANY_NOT_FOUND' && sentCompanyHeader) {
@@ -214,9 +248,14 @@ async function request<T>(path: string, init: RequestInit = {}, allowCompanyRetr
     err.dependency = pObj.dependency;
     err.errorType = pObj.errorType;
     err.advice = pObj.advice;
+    err.requiresAdopt = pObj.requiresAdopt;
+    err.schemaDiff = pObj.schemaDiff;
     err.verification = pObj.verification;
     err.outstandingAssets = pObj.outstandingAssets;
     err.incompleteAssets = pObj.incompleteAssets;
+    err.missingTools = pObj.missingTools;
+    err.fallbackCommand = pObj.fallbackCommand;
+    err.fallbackFiles = pObj.fallbackFiles;
     throw err;
   }
   return payload as T;
@@ -235,7 +274,7 @@ export async function fileToBase64(file: File): Promise<string> {
 
 export async function tryRestoreSession(): Promise<boolean> {
   try {
-    const res = await fetch('/api/v1/auth/me', { credentials: 'include' });
+    const res = await fetch(apiUrl('/auth/me'), { credentials: 'include' });
     if (!res.ok) return false;
     await ensureCsrf();
     return true;
@@ -342,6 +381,7 @@ export const api = {
       menu: MenuEntry[];
       menuGroups?: MenuGroupDTO[];
       legacyRedirects?: Record<string, string>;
+      maintenance?: import('../types/api').MaintenanceStatusDTO;
     }>('/auth/me'),
   authorizeMenuPath: (path: string) =>
     request<{
@@ -628,7 +668,7 @@ export const api = {
       if (params.sortDir) qs.set('sortDir', params.sortDir);
       if (params.columns?.length) qs.set('columns', params.columns.join(','));
     }
-    const res = await fetch(`/api/v1/employees/export${qs.toString() ? `?${qs.toString()}` : ''}`, {
+    const res = await fetchWithTarget(apiUrl(`/employees/export${qs.toString() ? `?${qs.toString()}` : ''}`), {
       credentials: 'include',
       headers: activeCompanyHeader ? { 'X-Company-ID': activeCompanyHeader } : undefined,
     });
@@ -726,8 +766,8 @@ export const api = {
       body: JSON.stringify(body),
     }),
   fetchProtectedBlob: async (urlPath: string): Promise<Blob> => {
-    const url = urlPath.startsWith('/api/') ? urlPath : `/api/v1${urlPath.startsWith('/') ? urlPath : `/${urlPath}`}`;
-    const res = await fetch(url, {
+    const url = apiUrl(urlPath);
+    const res = await fetchWithTarget(url, {
       credentials: 'include',
       headers: activeCompanyHeader ? { 'X-Company-ID': activeCompanyHeader } : undefined,
     });
@@ -1071,7 +1111,7 @@ export const api = {
     if (params?.period) qs.set('period', params.period);
     if (params?.state) qs.set('state', params.state);
     qs.set('format', 'csv');
-    const res = await fetch(`/api/v1/attendance/daily/approvals?${qs.toString()}`, {
+    const res = await fetchWithTarget(apiUrl(`/attendance/daily/approvals?${qs.toString()}`), {
       credentials: 'include',
       headers: activeCompanyHeader ? { 'X-Company-ID': activeCompanyHeader } : undefined,
     });
@@ -1354,10 +1394,33 @@ export const api = {
       dryRunReports: Array<{ id: string; version: string; name: string; checksum: string; result: MigrationDryRunResultDTO }>;
     }>('/system/migrations/dry-run', { method: 'POST', body: '{}' }),
   systemRunMigrations: (reauthToken: string, batchSize = 100) =>
-    request<{ dryRun: boolean; appliedCount: number; schemaVersion: string }>('/system/migrations/run', {
+    request<{
+      dryRun: boolean;
+      appliedCount: number;
+      schemaVersion: string;
+      baselineVersion?: string;
+      baselineChecksum?: string;
+      baselineRecordedAtUtc?: string;
+      maintenanceMode?: boolean;
+    }>('/system/migrations/run', {
       method: 'POST',
       headers: { 'X-Reauth-Token': reauthToken },
       body: JSON.stringify({ batchSize }),
+    }),
+  systemMigrationsBaseline: (reauthToken: string, body: { adopt?: boolean; batchSize?: number } = {}) =>
+    request<{
+      ok: boolean;
+      appliedCount: number;
+      schemaVersion: string;
+      baselineVersion: string;
+      baselineChecksum: string;
+      baselineRecordedAtUtc: string;
+      maintenanceMode: boolean;
+      logs: string[];
+    }>('/system/migrations/baseline', {
+      method: 'POST',
+      headers: { 'X-Reauth-Token': reauthToken },
+      body: JSON.stringify(body),
     }),
   systemBackups: () => request<{ items: BackupMetadataDTO[] }>('/system/backups'),
   systemCreateBackup: (companyId?: string) =>
@@ -1366,7 +1429,7 @@ export const api = {
       body: JSON.stringify({ companyId: companyId || undefined }),
     }),
   systemDownloadBackupUrl: (backupId: string) =>
-    `/api/v1/system/backups/${encodeURIComponent(backupId)}/download`,
+    apiUrl(`/system/backups/${encodeURIComponent(backupId)}/download`),
   systemVerifyBackup: (backupId: string) =>
     request<RestoreValidationReportDTO>(`/system/backups/${encodeURIComponent(backupId)}/verify`, {
       method: 'POST',
@@ -1421,12 +1484,45 @@ export const api = {
     }),
   systemUpdateHistory: () => request<{ items: SystemUpdateHistoryDTO[] }>('/system/updates/history'),
   systemHistoryExportUrl: (format: 'csv' | 'pdf') =>
-    `/api/v1/system/updates/history/export?format=${format}`,
+    apiUrl(`/system/updates/history/export?format=${format}`),
   systemDeployStatus: () => request<DeploymentSlotStateDTO>('/system/deploy/status'),
+  systemWebPackageStatus: () => request<WebPackageStatusResponseDTO>('/system/deploy/web-package/status'),
+  systemWebPackageBuild: (
+    optionsOrAsync:
+      | boolean
+      | {
+          async?: boolean;
+          basePath?: string;
+          apiBaseUrl?: string;
+          defaultCompanyCode?: string;
+        } = true,
+  ) => {
+    const body =
+      typeof optionsOrAsync === 'boolean'
+        ? { async: optionsOrAsync }
+        : { async: true, ...optionsOrAsync };
+    return request<{
+      job: WebPackageBuildJobDTO;
+      package: WebPackageBuildResultDTO | null;
+      fullPackage?: WebPackageBuildResultDTO | null;
+      staticPackage?: WebPackageBuildResultDTO | null;
+      environment: WebPackageEnvironmentStatusDTO;
+      packages: WebPackageFileEntryDTO[];
+    }>('/system/deploy/web-package/build', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+  systemWebPackageDownloadUrl: (fileName?: string) =>
+    apiUrl(
+      fileName
+        ? `/system/deploy/web-package/download?file=${encodeURIComponent(fileName)}`
+        : '/system/deploy/web-package/download',
+    ),
 
   // Roles & Permissions (N3)
   getRolesAndPermissions: () =>
-    request<{ roles: any[]; pages: any[]; cells: Record<string, Record<string, any>> }>('/company/roles-permissions'),
+    request<{ roles: any[]; pages: any[]; cells: Record<string, Record<string, any>>; departments?: string[]; permissionVersion?: number }>('/company/roles-permissions'),
   createCompanyRole: (body: any) => request<any>('/company/roles', { method: 'POST', body: JSON.stringify(body) }),
   updateCompanyRole: (id: string, body: any) => request<any>(`/company/roles/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
   toggleCompanyRole: (id: string, active: boolean) => request<any>(`/company/roles/${id}/toggle`, { method: 'PATCH', body: JSON.stringify({ active }) }),
@@ -1535,7 +1631,7 @@ export const api = {
 
   // Assets & Custody Module (Tasks A1–A8)
   publicAssetQr: async (token: string): Promise<PublicAssetQrDTO> => {
-    const res = await fetch(`/api/v1/public/assets/qr/${encodeURIComponent(token)}`, { credentials: 'include' });
+    const res = await fetchWithTarget(apiUrl(`/public/assets/qr/${encodeURIComponent(token)}`), { credentials: 'include' });
     const data = (await res.json().catch(() => ({}))) as PublicAssetQrDTO & { error?: string };
     if (!res.ok) {
       const err = new Error(data.error || 'Asset QR code unavailable') as ApiError;
@@ -1625,14 +1721,14 @@ export const api = {
         if (v !== undefined && v !== '' && v !== false) qs.set(k, String(v));
       }
     }
-    const res = await fetch(`/api/v1/assets/export/csv${qs.toString() ? `?${qs.toString()}` : ''}`, {
+    const res = await fetchWithTarget(apiUrl(`/assets/export/csv${qs.toString() ? `?${qs.toString()}` : ''}`), {
       credentials: 'include',
       headers: activeCompanyHeader ? { 'X-Company-ID': activeCompanyHeader } : undefined,
     });
     if (!res.ok) throw new Error(`Export failed (${res.status})`);
     return res.text();
   },
-  assetImportTemplateUrl: () => '/api/v1/assets/import/template',
+  assetImportTemplateUrl: () => apiUrl('/assets/import/template'),
   previewAssetImport: (csvText: string) =>
     request<{
       headers: string[];
@@ -1811,7 +1907,7 @@ export const api = {
       body: JSON.stringify(body),
     }),
   downloadAuditCsv: async (cycleId?: string) => {
-    const res = await fetch(`/api/v1/assets/audit/export${cycleId ? `?cycleId=${encodeURIComponent(cycleId)}` : ''}`, {
+    const res = await fetchWithTarget(apiUrl(`/assets/audit/export${cycleId ? `?cycleId=${encodeURIComponent(cycleId)}` : ''}`), {
       credentials: 'include',
       headers: activeCompanyHeader ? { 'X-Company-ID': activeCompanyHeader } : undefined,
     });
@@ -1830,7 +1926,7 @@ export const api = {
     if (params.projectId) qs.set('projectId', params.projectId);
     if (params.locationId) qs.set('locationId', params.locationId);
     if (params.warrantyDays) qs.set('warrantyDays', String(params.warrantyDays));
-    const res = await fetch(`/api/v1/assets/reports/valuation/export?${qs.toString()}`, {
+    const res = await fetchWithTarget(apiUrl(`/assets/reports/valuation/export?${qs.toString()}`), {
       credentials: 'include',
       headers: activeCompanyHeader ? { 'X-Company-ID': activeCompanyHeader } : undefined,
     });
@@ -1869,7 +1965,7 @@ export const api = {
     );
   },
   downloadSystemLogCsv: async () => {
-    const res = await fetch('/api/v1/assets/system-log/export', {
+    const res = await fetchWithTarget(apiUrl('/assets/system-log/export'), {
       credentials: 'include',
       headers: activeCompanyHeader ? { 'X-Company-ID': activeCompanyHeader } : undefined,
     });
@@ -1884,14 +1980,14 @@ export const api = {
 
   // Shared PDF fetch helper (Task C1)
   fetchPdfBlob: async (path: string): Promise<Blob> => {
-    const url = path.startsWith('/api/') ? path : `/api/v1${path.startsWith('/') ? path : `/${path}`}`;
+    const url = apiUrl(path);
     const headers: Record<string, string> = {};
     if (activeCompanyHeader) headers['X-Company-ID'] = activeCompanyHeader;
     if (directWorkspaceMode) {
       headers['X-Direct-Workspace'] = '1';
       headers['X-Direct-Role'] = directWorkspaceRole;
     }
-    const res = await fetch(url, {
+    const res = await fetchWithTarget(url, {
       credentials: 'include',
       headers,
     });
@@ -2037,7 +2133,7 @@ export const api = {
     if (params.reportType) qs.set('reportType', params.reportType);
     if (params.hourFormat) qs.set('hourFormat', params.hourFormat);
     if (params.columns?.length) qs.set('columns', params.columns.join(','));
-    const res = await fetch(`/api/v1/attendance/report/excel?${qs.toString()}`, {
+    const res = await fetchWithTarget(apiUrl(`/attendance/report/excel?${qs.toString()}`), {
       credentials: 'include',
       headers: activeCompanyHeader ? { 'X-Company-ID': activeCompanyHeader } : undefined,
     });
@@ -2223,7 +2319,7 @@ export const api = {
     const csrfTok = await ensureCsrf().catch(() => '');
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
-      xhr.open('POST', '/api/v1/mobile/releases/upload', true);
+      xhr.open('POST', apiUrl('/mobile/releases/upload'), true);
       xhr.withCredentials = true;
       xhr.setRequestHeader('Content-Type', 'application/zip');
       xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
@@ -2308,7 +2404,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(publicAppUrl?.trim() ? { publicAppUrl: publicAppUrl.trim() } : {}),
     }),
-  mobileDownloadUrl: () => '/api/v1/mobile/download',
+  mobileDownloadUrl: () => apiUrl('/mobile/download'),
 
   // Management Presentation PDF export (with embedded Figtree & Newsreader fonts)
   downloadPresentationPdf: async (): Promise<Blob> => {
@@ -2318,7 +2414,7 @@ export const api = {
       headers['X-Direct-Workspace'] = '1';
       headers['X-Direct-Role'] = directWorkspaceRole;
     }
-    const res = await fetch('/api/v1/presentation/pdf', {
+    const res = await fetchWithTarget(apiUrl('/presentation/pdf'), {
       credentials: 'include',
       headers,
     });

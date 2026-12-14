@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Printer } from 'lucide-react';
+import { ChevronDown, Download, Printer } from 'lucide-react';
 import { Modal } from '../ui/Modal';
 import { Button } from '../ui/Button';
 import { SelectField } from '../ui/Input';
@@ -81,6 +81,7 @@ export function HandoverPrintableDocument({
       {pages.map((pageRows, pageIdx) => (
         <div
           key={pageIdx}
+          data-print-page={pageIdx + 1}
           className={styles.printSheetWrap}
           style={{
             pageBreakAfter: pageIdx < totalPages - 1 ? 'always' : 'auto',
@@ -276,9 +277,7 @@ export function HandoverPrintableDocument({
   );
 }
 
-export function HandoverFormPrintModal({
-  open,
-  onClose,
+export function HandoverFormPreviewWithBar({
   custodies,
   template,
   companyName,
@@ -286,9 +285,8 @@ export function HandoverFormPrintModal({
   canViewValue,
   printedByName,
   lang,
+  onDownloadPdf,
 }: {
-  open: boolean;
-  onClose: () => void;
   custodies: AssetCustodyDTO[];
   template: AssetConfigDTO['handoverTemplate'];
   companyName: string;
@@ -296,9 +294,15 @@ export function HandoverFormPrintModal({
   canViewValue: boolean;
   printedByName?: string;
   lang: 'en' | 'ar';
+  onDownloadPdf?: () => void;
 }) {
   const [orientation, setOrientation] = useState<'portrait' | 'landscape'>(template.orientation);
   const [printing, setPrinting] = useState(false);
+  const [currentPage, setCurrentPage] = useState(1);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  const rowsPerPage = template.assetsPerPage === 6 ? 6 : 8;
+  const totalPages = Math.max(1, Math.ceil(custodies.length / rowsPerPage));
 
   useEffect(() => {
     setOrientation(template.orientation);
@@ -320,6 +324,15 @@ export function HandoverFormPrintModal({
     };
   }, [printing]);
 
+  function handleNextPage() {
+    const next = currentPage >= totalPages ? 1 : currentPage + 1;
+    setCurrentPage(next);
+    const target = containerRef.current?.querySelector(`[data-print-page="${next}"]`);
+    if (target instanceof HTMLElement) {
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }
+
   const doc = (
     <HandoverPrintableDocument
       custodies={custodies}
@@ -334,32 +347,87 @@ export function HandoverFormPrintModal({
   );
 
   return (
-    <>
-      <Modal
-        open={open}
-        onClose={onClose}
-        size="xl"
-        title={lang === 'ar' ? 'نموذج تسليم العهدة القابل للطباعة (A4)' : 'Printable Handover Form (A4)'}
-      >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', gap: 'var(--space-3)' }}>
-            <SelectField
-              id="handover-print-orientation"
-              label={lang === 'ar' ? 'اتجاه الصفحة' : 'Page Orientation'}
-              value={orientation}
-              onChange={(e) => setOrientation(e.target.value as 'portrait' | 'landscape')}
-            >
-              <option value="portrait">{lang === 'ar' ? 'عمودي (Portrait)' : 'A4 Portrait'}</option>
-              <option value="landscape">{lang === 'ar' ? 'أفقي (Landscape)' : 'A4 Landscape'}</option>
-            </SelectField>
-            <Button onClick={() => setPrinting(true)} disabled={custodies.length === 0}>
-              <Printer size={15} /> {lang === 'ar' ? 'طباعة النموذج' : 'Print Handover Form'}
-            </Button>
-          </div>
-          <div style={{ maxHeight: '64vh', overflowY: 'auto' }}>{doc}</div>
+    <div ref={containerRef} style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-4)' }}>
+      <div className={styles.stickyPrintBar}>
+        <div style={{ display: 'flex', alignItems: 'flex-end', gap: 'var(--space-3)', flexWrap: 'wrap' }}>
+          <SelectField
+            id="handover-print-orientation"
+            label={lang === 'ar' ? 'اتجاه الصفحة' : 'Page Orientation'}
+            value={orientation}
+            onChange={(e) => setOrientation(e.target.value as 'portrait' | 'landscape')}
+          >
+            <option value="portrait">{lang === 'ar' ? 'عمودي (Portrait)' : 'A4 Portrait'}</option>
+            <option value="landscape">{lang === 'ar' ? 'أفقي (Landscape)' : 'A4 Landscape'}</option>
+          </SelectField>
+          <span className={styles.mutedText} style={{ paddingBottom: 8 }}>
+            {lang === 'ar' ? `صفحة ${currentPage} من ${totalPages}` : `Page ${currentPage} of ${totalPages}`}
+          </span>
         </div>
-      </Modal>
+        <div className={styles.actionsRow}>
+          {totalPages > 1 && (
+            <Button type="button" variant="secondary" size="sm" onClick={handleNextPage}>
+              <ChevronDown size={14} /> {lang === 'ar' ? 'الصفحة التالية' : 'Next page'}
+            </Button>
+          )}
+          {onDownloadPdf && (
+            <Button type="button" variant="secondary" size="sm" onClick={onDownloadPdf} disabled={custodies.length === 0}>
+              <Download size={14} /> {lang === 'ar' ? 'تنزيل PDF' : 'Download PDF'}
+            </Button>
+          )}
+          <Button type="button" size="sm" onClick={() => setPrinting(true)} disabled={custodies.length === 0}>
+            <Printer size={14} /> {lang === 'ar' ? 'طباعة' : 'Print'}
+          </Button>
+        </div>
+      </div>
+
+      {/* Natural browser scroll — zero nested scroll wrapper */}
+      <div>{doc}</div>
+
       {printing && createPortal(<div className={styles.printPortal}>{doc}</div>, document.body)}
-    </>
+    </div>
+  );
+}
+
+export function HandoverFormPrintModal({
+  open,
+  onClose,
+  custodies,
+  template,
+  companyName,
+  companyLogoUrl,
+  canViewValue,
+  printedByName,
+  lang,
+  onDownloadPdf,
+}: {
+  open: boolean;
+  onClose: () => void;
+  custodies: AssetCustodyDTO[];
+  template: AssetConfigDTO['handoverTemplate'];
+  companyName: string;
+  companyLogoUrl?: string;
+  canViewValue: boolean;
+  printedByName?: string;
+  lang: 'en' | 'ar';
+  onDownloadPdf?: () => void;
+}) {
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      size="xl"
+      title={lang === 'ar' ? 'نموذج تسليم العهدة القابل للطباعة (A4)' : 'Printable Handover Form (A4)'}
+    >
+      <HandoverFormPreviewWithBar
+        custodies={custodies}
+        template={template}
+        companyName={companyName}
+        companyLogoUrl={companyLogoUrl}
+        canViewValue={canViewValue}
+        printedByName={printedByName}
+        lang={lang}
+        onDownloadPdf={onDownloadPdf}
+      />
+    </Modal>
   );
 }

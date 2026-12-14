@@ -52,6 +52,7 @@ import type {
   AuditEntry,
   Company,
   EmployeeDTO,
+  MaintenanceStatusDTO,
   MenuEntry,
   ModuleDescriptor,
   Principal,
@@ -97,6 +98,7 @@ export interface PageRegistryContext {
   auditHasMore: boolean;
   loadingData: boolean;
   initialWorkSitesTab?: 'sites' | 'geofences';
+  maintenance?: MaintenanceStatusDTO | null;
   onNavigate: (path: string) => void;
   onRefresh: (switchCompanyId?: string) => void;
   onSearchEmployees: (q: string) => void;
@@ -395,7 +397,10 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
           user={ctx.user}
           company={ctx.company}
           modules={ctx.modules}
+          workSites={ctx.workSites}
           section="profile"
+          initialSectionId={null}
+          onNavigate={ctx.onNavigate}
           onUpdated={(switchCompanyId) => ctx.onRefresh(switchCompanyId || ctx.activeCompanyId)}
         />
       </RouteGuard>
@@ -422,7 +427,10 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
           user={ctx.user}
           company={ctx.company}
           modules={ctx.modules}
+          workSites={ctx.workSites}
           section="email"
+          initialSectionId="email"
+          onNavigate={ctx.onNavigate}
           onUpdated={(switchCompanyId) => ctx.onRefresh(switchCompanyId || ctx.activeCompanyId)}
         />
       </RouteGuard>
@@ -454,6 +462,8 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
         lang={ctx.lang}
         user={ctx.user}
         company={ctx.company}
+        initialTab="roles"
+        onNavigate={ctx.onNavigate}
         onRefresh={() => ctx.onRefresh(ctx.activeCompanyId)}
       />
     </RouteGuard>
@@ -475,6 +485,8 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
         lang={ctx.lang}
         user={ctx.user}
         companies={ctx.companies}
+        maintenance={ctx.maintenance}
+        onNavigate={ctx.onNavigate}
         onRefreshWorkspace={async () => {
           ctx.onRefresh(ctx.activeCompanyId);
         }}
@@ -550,6 +562,7 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
         company={ctx.company}
         workSites={ctx.workSites}
         employees={ctx.employees}
+        onNavigate={ctx.onNavigate}
       />
     </RouteGuard>
   ),
@@ -691,6 +704,76 @@ export function renderRegisteredPage(
         </RouteGuard>
       );
     }
+  }
+  if (path.startsWith('/settings/company-profile/')) {
+    const sectionId = decodeURIComponent(path.slice('/settings/company-profile/'.length).split('/')[0] || '');
+    return ctx.company ? (
+      <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="companies" permission="companies:read">
+        <CompanySettingsPage
+          lang={ctx.lang}
+          user={ctx.user}
+          company={ctx.company}
+          modules={ctx.modules}
+          workSites={ctx.workSites}
+          section="profile"
+          initialSectionId={sectionId || null}
+          onNavigate={ctx.onNavigate}
+          onUpdated={(switchCompanyId) => ctx.onRefresh(switchCompanyId || ctx.activeCompanyId)}
+        />
+      </RouteGuard>
+    ) : null;
+  }
+  if (path.startsWith('/settings/email/')) {
+    return ctx.company ? (
+      <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="companies" permission="companies:read">
+        <CompanySettingsPage
+          lang={ctx.lang}
+          user={ctx.user}
+          company={ctx.company}
+          modules={ctx.modules}
+          workSites={ctx.workSites}
+          section="email"
+          initialSectionId="email"
+          onNavigate={ctx.onNavigate}
+          onUpdated={(switchCompanyId) => ctx.onRefresh(switchCompanyId || ctx.activeCompanyId)}
+        />
+      </RouteGuard>
+    ) : null;
+  }
+  if (path.startsWith('/settings/roles-access/')) {
+    const rawTab = decodeURIComponent(path.slice('/settings/roles-access/'.length).split('/')[0] || '');
+    const validTab =
+      rawTab === 'matrix' || rawTab === 'scope' || rawTab === 'sensitive' || rawTab === 'roles'
+        ? rawTab
+        : 'roles';
+    return (
+      <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="companies" permission="companies:read">
+        <RolesPermissionsPage
+          lang={ctx.lang}
+          user={ctx.user}
+          company={ctx.company}
+          initialTab={validTab}
+          onNavigate={ctx.onNavigate}
+          onRefresh={() => ctx.onRefresh(ctx.activeCompanyId)}
+        />
+      </RouteGuard>
+    );
+  }
+  if (path.startsWith('/assets/handover/')) {
+    const modeParam = decodeURIComponent(path.slice('/assets/handover/'.length).split('/')[0] || '');
+    return (
+      <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="assets" permission="assets:read">
+        <AssetsHandoverPage
+          lang={ctx.lang}
+          user={ctx.user}
+          company={ctx.company}
+          workSites={ctx.workSites}
+          employees={ctx.employees}
+          initialLayer={modeParam || null}
+          onNavigate={ctx.onNavigate}
+        />
+      </RouteGuard>
+    );
   }
   const entry = matchedEntry || ctx.menu.find((m) => m.path === path);
   const handler = BUILT_PAGE_HANDLERS[path];

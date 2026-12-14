@@ -16,6 +16,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { api, type ApiError } from '../api/client';
+import { appPath } from '../config/runtime';
 import { EmployeeAvatar } from '../components/EmployeeAvatar';
 import { PhotoPipelineModal } from '../components/PhotoPipelineModal';
 import { SharedDocumentViewer } from '../components/SharedDocumentViewer';
@@ -409,10 +410,11 @@ export function EmployeeInformationPage({
             value={section}
             onChange={(val) => {
               setSection(val);
+              const baseEmpPath = `/teams/employees/${encodeURIComponent(detail.id)}`;
               if (val === 'transfer' && !window.location.pathname.endsWith('/transfer')) {
-                window.history.replaceState(null, '', `/teams/employees/${encodeURIComponent(detail.id)}/transfer`);
+                window.history.replaceState(null, '', appPath(`${baseEmpPath}/transfer`));
               } else if (val !== 'transfer' && window.location.pathname.endsWith('/transfer')) {
-                window.history.replaceState(null, '', `/teams/employees/${encodeURIComponent(detail.id)}`);
+                window.history.replaceState(null, '', appPath(baseEmpPath));
               }
             }}
             options={[
@@ -448,7 +450,7 @@ export function EmployeeInformationPage({
               )}
             </div>
             <div className={styles.moduleMeta} style={{ marginTop: 4 }}>
-              {detail.employeeCode || detail.userId} · {detail.workSiteName || detail.workSiteId} · {detail.department} · {detail.role}
+              {detail.employeeCode || detail.userId} · {detail.workSiteName || (detail.workSiteId ? detail.workSiteId : isAr ? 'بدون مشروع' : 'No project')} · {detail.department} · {detail.role}
             </div>
           </div>
         </div>

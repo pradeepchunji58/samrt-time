@@ -279,7 +279,7 @@ export function createAttendanceReportRouter(params: {
         fullName: emp.fullName,
         department: emp.department || 'General',
         workSiteId: emp.workSiteId,
-        workSiteName: site?.name || emp.workSiteId || '—',
+        workSiteName: site?.name || (emp.workSiteId ? emp.workSiteId : 'No project'),
         days,
         totals,
       };

@@ -113,11 +113,11 @@ test('R1 Seed & Tenant Isolation: DEMO (4 demo roles) and TDC remain strictly is
   assert.equal(demo.isDemo, true);
   assert.equal(demo.appName, DEFAULT_APP_NAME);
   assert.equal(demo.workSiteLabel, DEFAULT_WORK_SITE_LABEL);
-  assert.equal(tdc.name, 'TDC');
+  assert.equal(tdc.name, 'TDC Head Office');
   assert.equal(tdc.isDemo, false);
 
   const tdcSites = await store.listWorkSites(tdc.id);
-  assert.ok(tdcSites.some((s) => s.name === 'TDC Yanbu Project'));
+  assert.equal(tdcSites.length, 0);
 
   // All 4 demo accounts authenticate in DEMO (case-insensitive company code)
   const demoAccounts: Array<[string, string, string, Role]> = [

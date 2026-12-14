@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../../api/client';
+import { getApiServerDisplayOrigin } from '../../config/runtime';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { SelectField, TextField } from '../../components/ui/Input';
@@ -36,9 +37,7 @@ export function MobileEmulatorPage({ lang, user, company }: Props) {
   const [androidNavMode, setAndroidNavMode] = useState<'three-button' | 'gesture'>('three-button');
 
   // Server & Auth Panel
-  const [baseUrl, setBaseUrl] = useState(() =>
-    typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000',
-  );
+  const [baseUrl, setBaseUrl] = useState(() => getApiServerDisplayOrigin() || 'http://localhost:3000');
   const [companyCode, setCompanyCode] = useState(() => company?.code || company?.slug || 'DEMO');
   const [context, setContext] = useState<MobileEmulatorContextDTO | null>(null);
   const [contextError, setContextError] = useState<string | null>(null);

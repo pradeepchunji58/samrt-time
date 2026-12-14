@@ -118,7 +118,7 @@ export function WorkSitesAndGeofencePage({
       key: 'project',
       header: isAr ? 'المشروع' : 'Project',
       filterType: 'select',
-      render: (l) => workSites.find((w) => w.id === l.projectId)?.name || l.projectId,
+      render: (l) => workSites.find((w) => w.id === l.projectId)?.name || (l.projectId ? l.projectId : isAr ? 'بدون مشروع' : 'No project'),
     },
     {
       key: 'type',
@@ -210,7 +210,7 @@ export function WorkSitesAndGeofencePage({
         <Card
           title={isAr ? `مواقع ومخيمات المشاريع (${locations.length})` : `Project Locations (${locations.length})`}
           action={
-            canWrite && (
+            canWrite && workSites.length > 0 && (
               <Button
                 size="sm"
                 onClick={() => {
@@ -228,6 +228,11 @@ export function WorkSitesAndGeofencePage({
             )
           }
         >
+          {workSites.length === 0 && (
+            <div style={{ marginBottom: 12, fontSize: 13, color: 'var(--color-text-secondary)' }}>
+              {isAr ? 'أضف مشروعاً في تبويب مواقع العمل أولاً لإنشاء المواقع والمخيمات الفرعية.' : 'No projects yet. Add your first project in the Work Sites tab before adding sub-locations.'}
+            </div>
+          )}
           {locError && <div className={pagesStyles.errorBox} style={{ marginBottom: 12 }}>{locError}</div>}
           <Table
             tableId="project-locations"

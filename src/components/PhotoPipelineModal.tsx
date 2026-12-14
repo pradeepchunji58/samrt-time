@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { api } from '../api/client';
+import { resolveServerUrl } from '../config/runtime';
 import type { PhotoAdjustments, PhotoPipelineResponse } from '../types/api';
 import { Button } from './ui/Button';
 import { Modal } from './ui/Modal';
@@ -316,7 +317,7 @@ export function PhotoPipelineModal({
                 {previewResult?.afterPreviewDataUrl ? (
                   <img src={previewResult.afterPreviewDataUrl} alt="Standardized portrait" className={styles.portraitImg} />
                 ) : currentPhotoUrl ? (
-                  <img src={currentPhotoUrl} alt="Current portrait" className={styles.portraitImg} />
+                  <img src={resolveServerUrl(currentPhotoUrl)} alt="Current portrait" className={styles.portraitImg} />
                 ) : (
                   <span className={styles.mutedNote}>Run preview</span>
                 )}

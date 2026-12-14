@@ -6,7 +6,17 @@ import path from 'node:path';
 import express from 'express';
 import { MongoClient } from 'mongodb';
 import mysql, { type RowDataPacket } from 'mysql2/promise';
-import { createServer as createViteServer } from 'vite';
+import {
+  composePublicAppUrl,
+  getBasePrefix,
+  normalizeBasePath,
+  normalizeOriginOrUrl,
+} from './shared/base-path.ts';
+import {
+  applyBasePathToIndexHtml,
+  buildServiceWorkerScript,
+  buildWebManifest,
+} from './shared/pwa-assets.ts';
 import {
   FieldCipher,
   hashPassword,
@@ -42,8 +52,18 @@ import { createSystemRouter, type SafeSwitchVerification } from './server/routes
 import { createAssetsRouter } from './server/routes/assets-router.ts';
 import { createPresentationRouter } from './server/routes/presentation-router.ts';
 import { resolveEffectiveRbac, syncRolesAndMatrixWithCatalog } from './server/modules/rbac.ts';
+import {
+  classifyLoginMaintenanceCode,
+  createUnreachableDataStore,
+  executeUnifiedMigrationLifecycle,
+  inspectNonSqlStoreSchema,
+  isMissingSchemaOrTableError,
+  performVerifyAndSwitchDatabase,
+  seedSafeBaseData,
+  type SchemaDiffReport,
+} from './server/modules/db-lifecycle.ts';
 import { evaluateStartupGate } from './server/modules/migrations.ts';
-import { getCodeVersion } from './server/version.ts';
+import { getBuildMetadata, getCodeVersion } from './server/version.ts';
 import { MongoStore } from './server/mongo-store.ts';
 import { MysqlStore } from './server/mysql-store.ts';
 import { PostgresStore, testPostgresConnection } from './server/postgres-store.ts';
@@ -105,14 +125,34 @@ const PORT =
         : DEFAULT_DEV_PORT;
 const HOST = readCliArg('--host') || process.env.HOST || '0.0.0.0';
 
-const DATA_ENC_KEY = loadOrCreateServerKey(process.env.DATA_ENCRYPTION_KEY, '.smart-attendance.key');
-const SEARCH_HASH_KEY = loadOrCreateServerKey(process.env.SEARCH_HASH_KEY, '.smart-attendance.hash.key');
+const RAW_ENC_KEY = process.env.ENCRYPTION_KEY || process.env.DATA_ENCRYPTION_KEY;
+const DATA_ENC_KEY = loadOrCreateServerKey(RAW_ENC_KEY, '.smart-attendance.key');
+const SEARCH_HASH_KEY = loadOrCreateServerKey(process.env.SEARCH_HASH_KEY || process.env.SESSION_SECRET, '.smart-attendance.hash.key');
+const SESSION_SECRET_KEY =
+  process.env.SESSION_SECRET?.trim() ||
+  process.env.JWT_SECRET?.trim() ||
+  DATA_ENC_KEY.toString('hex');
+if (SESSION_SECRET_KEY && !process.env.SESSION_SECRET) {
+  process.env.SESSION_SECRET = SESSION_SECRET_KEY;
+}
 
 const SESSION_COOKIE = 'sa_session_id';
 const CSRF_COOKIE = 'sa_csrf_token';
 const SESSION_COOKIE_MAX_AGE = 12 * 3600;
 const SETUP_WIZARD_ENABLED = process.env.ENABLE_SETUP_WIZARD === 'true';
 const DIRECT_WORKSPACE_ENABLED = process.env.REQUIRE_AUTH !== 'true';
+const BASE_PATH = normalizeBasePath(process.env.BASE_PATH);
+const BASE_PREFIX = getBasePrefix(BASE_PATH);
+const COOKIE_PATH = normalizeBasePath(process.env.COOKIE_PATH || BASE_PATH);
+const COOKIE_DOMAIN = (process.env.COOKIE_DOMAIN || '').trim();
+const COOKIE_SAMESITE = (process.env.COOKIE_SAMESITE || '').trim().toLowerCase();
+const ALLOWED_ORIGINS = new Set(
+  String(process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => normalizeOriginOrUrl(s))
+    .filter(Boolean),
+);
+const DEFAULT_COMPANY_CODE = (process.env.DEFAULT_COMPANY_CODE || '').trim().toUpperCase();
 
 const cipher = new FieldCipher(DATA_ENC_KEY, SEARCH_HASH_KEY);
 const serverCfg = new ServerConfigStore(process.env.SERVER_CONFIG_FILE || '.smart-attendance.config.enc.json', cipher);
@@ -219,24 +259,43 @@ function isHttpsRequest(req: express.Request): boolean {
   return false;
 }
 
-function setSessionCookie(req: express.Request, res: express.Response, value: string, maxAgeSeconds: number): void {
+function buildCookieAttributes(
+  req: express.Request,
+  name: string,
+  value: string,
+  maxAgeSeconds: number,
+  httpOnly: boolean,
+): string[] {
   const secure = isHttpsRequest(req);
   const clearing = maxAgeSeconds <= 0;
   const attrs = [
-    `${SESSION_COOKIE}=${encodeURIComponent(value)}`,
-    'Path=/',
-    'HttpOnly',
-    `Max-Age=${clearing ? 0 : maxAgeSeconds}`,
+    `${name}=${encodeURIComponent(value)}`,
+    `Path=${COOKIE_PATH}`,
   ];
+  if (COOKIE_DOMAIN) {
+    attrs.push(`Domain=${COOKIE_DOMAIN}`);
+  }
+  if (httpOnly) {
+    attrs.push('HttpOnly');
+  }
+  attrs.push(`Max-Age=${clearing ? 0 : maxAgeSeconds}`);
   if (clearing) {
     attrs.push('Expires=Thu, 01 Jan 1970 00:00:00 GMT');
   }
+  const useLax = COOKIE_SAMESITE === 'lax' || (Boolean(COOKIE_DOMAIN) && COOKIE_SAMESITE !== 'none') || !secure;
   if (secure) {
-    attrs.push('Secure', 'SameSite=None', 'Partitioned');
-  } else {
-    attrs.push('SameSite=Lax');
+    attrs.push('Secure');
   }
-  res.append('Set-Cookie', attrs.join('; '));
+  if (useLax) {
+    attrs.push('SameSite=Lax');
+  } else {
+    attrs.push('SameSite=None', 'Partitioned');
+  }
+  return attrs;
+}
+
+function setSessionCookie(req: express.Request, res: express.Response, value: string, maxAgeSeconds: number): void {
+  res.append('Set-Cookie', buildCookieAttributes(req, SESSION_COOKIE, value, maxAgeSeconds, true).join('; '));
 }
 
 function setCsrfCookie(
@@ -245,22 +304,7 @@ function setCsrfCookie(
   value: string,
   maxAgeSeconds = 43200,
 ): void {
-  const secure = isHttpsRequest(req);
-  const clearing = maxAgeSeconds <= 0;
-  const attrs = [
-    `${CSRF_COOKIE}=${encodeURIComponent(value)}`,
-    'Path=/',
-    `Max-Age=${clearing ? 0 : maxAgeSeconds}`,
-  ];
-  if (clearing) {
-    attrs.push('Expires=Thu, 01 Jan 1970 00:00:00 GMT');
-  }
-  if (secure) {
-    attrs.push('Secure', 'SameSite=None', 'Partitioned');
-  } else {
-    attrs.push('SameSite=Lax');
-  }
-  res.append('Set-Cookie', attrs.join('; '));
+  res.append('Set-Cookie', buildCookieAttributes(req, CSRF_COOKIE, value, maxAgeSeconds, false).join('; '));
 }
 
 function verifyCsrf(req: express.Request, res: express.Response, next: express.NextFunction): void {
@@ -506,6 +550,15 @@ async function hydratePrincipalRbac(
   if (principal.role === 'SuperAdmin') {
     principal.permissions = ['*'];
     principal.projectScope = 'all';
+    principal.departmentScope = 'all';
+    principal.allowedDepartments = [];
+    principal.sensitiveData = {
+      salaryPayroll: true,
+      nationalId: true,
+      contactInfo: true,
+      gpsLocation: true,
+      confidentialDocs: true,
+    };
     return;
   }
   const [roles, existingMatrix, company] = await Promise.all([
@@ -516,7 +569,12 @@ async function hydratePrincipalRbac(
   if (!roles || roles.length === 0 || !existingMatrix) {
     if (roles && roles.length > 0) {
       const matched = roles.find((r) => r.key === principal.role);
-      if (matched) principal.projectScope = matched.projectScope;
+      if (matched) {
+        principal.projectScope = matched.dataScope?.projectScope ?? matched.projectScope;
+        principal.departmentScope = matched.dataScope?.departmentScope ?? 'all';
+        principal.allowedDepartments = matched.dataScope?.allowedDepartments ?? [];
+        principal.sensitiveData = matched.sensitiveData;
+      }
     }
     return;
   }
@@ -536,6 +594,9 @@ async function hydratePrincipalRbac(
   });
   principal.permissions = effective.permissions;
   principal.projectScope = effective.projectScope;
+  principal.departmentScope = effective.departmentScope;
+  principal.allowedDepartments = effective.allowedDepartments;
+  principal.sensitiveData = effective.sensitiveData;
   principal.pageMatrix = effective.pageMatrix;
 }
 
@@ -1172,25 +1233,28 @@ async function createDataStore(): Promise<DataStore> {
   );
   const dbName = mongoCfg.mongoDb || 'smart_attendance';
 
+  const skipAutoSchemaOnBoot = IS_PROD || process.env.STRICT_SCHEMA_GATE === 'true';
   if (requestedAdapter === 'postgres' && (pgCfg.uri || (pgCfg.host && pgCfg.user))) {
     try {
-      const store = await PostgresStore.connect(pgCfg);
+      const store = await PostgresStore.connect(pgCfg, { skipAutoSchema: skipAutoSchemaOnBoot });
       console.log(`Connected to PostgreSQL database "${store.databaseName}"`);
       return store;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      console.error(`PostgreSQL connection failed (${message}); falling back to in-memory store`);
+      console.error(`PostgreSQL connection failed (${message}); preserving postgres adapter in unreachable maintenance mode`);
+      return createUnreachableDataStore('postgres', pgCfg.database || 'postgres', err);
     }
   }
 
   if (requestedAdapter === 'mysql' && mysqlCfg.host && mysqlCfg.user) {
     try {
-      const store = await MysqlStore.connect(mysqlCfg);
+      const store = await MysqlStore.connect(mysqlCfg, { skipAutoSchema: skipAutoSchemaOnBoot });
       console.log(`Connected to MySQL database "${mysqlCfg.database}" on ${mysqlCfg.host}:${mysqlCfg.port}`);
       return store;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      console.error(`MySQL connection failed (${message}); falling back to in-memory store`);
+      console.error(`MySQL connection failed (${message}); preserving mysql adapter in unreachable maintenance mode`);
+      return createUnreachableDataStore('mysql', mysqlCfg.database || 'time_db', err);
     }
   }
 
@@ -1201,7 +1265,8 @@ async function createDataStore(): Promise<DataStore> {
       return store;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      console.error(`MongoDB connection failed (${message}); falling back to in-memory store`);
+      console.error(`MongoDB connection failed (${message}); preserving mongo adapter in unreachable maintenance mode`);
+      return createUnreachableDataStore('mongo', dbName, err);
     }
   }
   return new MemoryStore('./data/companies.json');
@@ -1236,6 +1301,40 @@ async function startServer() {
   const invalidateGateCache = () => {
     cachedGate = null;
   };
+  async function evaluateLiveMaintenanceGate(forceFresh = false): Promise<GateResult> {
+    const now = Date.now();
+    if (!forceFresh && cachedGate && now < cachedGate.expiresAt) {
+      return cachedGate.result;
+    }
+    const codeVersion = ctx.updates.getActiveCodeVersion();
+    try {
+      const gate = await evaluateStartupGate({
+        store: storeRef.current,
+        runner: ctx.migrations,
+        codeVersion,
+        isProduction: IS_PROD,
+        strictGate: strictSchemaGate,
+        autoBaselineInNonProd: false,
+      });
+      cachedGate = { expiresAt: now + 5_000, result: gate };
+      return gate;
+    } catch (err) {
+      const msg = sanitizeConnectionMessage(err instanceof Error ? err.message : String(err));
+      const fallback: GateResult = {
+        status: 'maintenance',
+        codeVersion,
+        dbSchemaVersion: null,
+        targetSchemaVersion: ctx.migrations.getTargetSchemaVersion(),
+        pendingCount: 0,
+        reason: isMissingSchemaOrTableError(err) ? 'SCHEMA_NOT_INITIALIZED' : 'DB_UNREACHABLE',
+        message: isMissingSchemaOrTableError(err)
+          ? 'Database schema is not initialized or baselined yet.'
+          : `Unable to reach configured database: ${msg}`,
+      };
+      cachedGate = { expiresAt: now + 2_000, result: fallback };
+      return fallback;
+    }
+  }
   let initDone = false;
   let initError: Error | null = null;
 
@@ -1247,28 +1346,66 @@ async function startServer() {
     }
     const realStore = await createDataStore();
     storeRef.current = realStore;
-    await seedBootstrapFromEnv(storeRef.current, cipher);
-    if (!SETUP_WIZARD_ENABLED) {
-      await ensureDefaultAdminSeed(storeRef.current, cipher);
+    const isReachable = (realStore as unknown as { unreachable?: boolean }).unreachable !== true;
+    if (isReachable) {
+      await seedBootstrapFromEnv(storeRef.current, cipher).catch(() => undefined);
+      if (!SETUP_WIZARD_ENABLED && (storeRef.current.adapterName === 'memory' || process.env.ALLOW_DEFAULT_SEED === 'true')) {
+        await ensureDefaultAdminSeed(storeRef.current, cipher).catch(() => undefined);
+      }
+      await seedModuleSampleData(ctx).catch(() => undefined);
     }
-    await seedModuleSampleData(ctx);
 
-    // U1 Startup Gate: verify code version vs DB schema version (never silently run non-baseline schema migrations in prod)
+    // U1 Startup Gate + G1 empty-DB auto-migration/baseline:
+    // - On an empty configured cloud DB (MySQL/Postgres/MongoDB) in non-strict mode, initialize DDL, run migrations,
+    //   record schema baseline, and seed safe base data (never default passwords) so first-run setup opens cleanly.
+    // - Non-empty unbaselined or outdated DBs continue into Task D5d maintenance mode cleanly.
     const codeVersion = getCodeVersion();
-    if (storeRef.current.adapterName === 'memory' && !strictSchemaGate) {
+    if (isReachable && storeRef.current.adapterName !== 'memory' && !strictSchemaGate) {
+      try {
+        const rawInspect = storeRef.current.inspectRawSchema
+          ? await storeRef.current.inspectRawSchema()
+          : await inspectNonSqlStoreSchema(storeRef.current);
+        if (rawInspect.kind === 'empty') {
+          const bootRunner = ctx.migrations;
+          await executeUnifiedMigrationLifecycle({
+            store: storeRef.current,
+            runner: bootRunner,
+            mode: 'migrate',
+            executedBy: 'system:first-boot-init',
+            codeVersion,
+            ensureBaseSchema: async () => {
+              if (storeRef.current.ensureSchema) {
+                await storeRef.current.ensureSchema();
+              }
+            },
+            seedBaseData: async () => {
+              await seedSafeBaseData(storeRef.current, { strictSafeSeed: true });
+            },
+          });
+          console.log(
+            `[STARTUP INIT] Empty ${storeRef.current.adapterName} database initialized, migrated, and baselined at v${codeVersion}.`,
+          );
+        }
+      } catch (autoInitErr) {
+        console.warn('[STARTUP INIT] Empty-database auto-baseline deferred to maintenance mode:', autoInitErr);
+      }
+    }
+    if (isReachable && storeRef.current.adapterName === 'memory' && !strictSchemaGate) {
       await ctx.migrations.runUp({
         executedBy: 'system:ephemeral-init',
         targetVersion: codeVersion,
       });
     }
-    const startupGate = await evaluateStartupGate({
-      store: storeRef.current,
-      runner: ctx.migrations,
-      codeVersion,
-      isProduction: IS_PROD,
-      strictGate: strictSchemaGate,
-      autoBaselineInNonProd: !IS_PROD && !strictSchemaGate,
-    });
+    const startupGate = isReachable
+      ? await evaluateStartupGate({
+          store: storeRef.current,
+          runner: ctx.migrations,
+          codeVersion,
+          isProduction: IS_PROD,
+          strictGate: strictSchemaGate,
+          autoBaselineInNonProd: !IS_PROD && !strictSchemaGate,
+        }).catch(() => evaluateLiveMaintenanceGate(true))
+      : await evaluateLiveMaintenanceGate(true);
     if (startupGate.status === 'refuse_start') {
       console.error(`[STARTUP GATE REFUSED] ${startupGate.message}`);
       process.exit(1);
@@ -1278,8 +1415,15 @@ async function startServer() {
     }
     cachedGate = { expiresAt: Date.now() + 5_000, result: startupGate };
 
-    const initialUserCount = await storeRef.current.countUsers();
-    if (SETUP_WIZARD_ENABLED && initialUserCount === 0 && !serverCfg.isLocked()) {
+    const initialUserCount = isReachable ? await storeRef.current.countUsers().catch(() => 0) : 0;
+    const autoWizardOnEmptyProd =
+      IS_PROD &&
+      !strictSchemaGate &&
+      process.env.ENABLE_SETUP_WIZARD !== 'false' &&
+      storeRef.current.adapterName !== 'memory' &&
+      initialUserCount === 0 &&
+      !serverCfg.isLocked();
+    if ((SETUP_WIZARD_ENABLED || autoWizardOnEmptyProd) && initialUserCount === 0 && !serverCfg.isLocked()) {
       console.log('');
       console.log('=== SMART ATTENDANCE ONE-TIME SETUP TOKEN ===');
       console.log(setupTokenMgr.getToken());
@@ -1309,24 +1453,110 @@ async function startServer() {
   const authMiddleware = createSessionMiddleware(storeRef, ctx, 'workspace');
   const onboardingMiddleware = createSessionMiddleware(storeRef, ctx, 'onboarding');
   const optionalSessionMiddleware = createSessionMiddleware(storeRef, ctx, 'any');
-  const app = express();
-  app.set('trust proxy', true);
-  app.use(express.json({ limit: '25mb' }));
-  app.use((req, res, next) => {
+  const hostApp = express();
+  hostApp.set('trust proxy', true);
+  hostApp.use(express.json({ limit: '25mb' }));
+  hostApp.use((req, res, next) => {
     const reqId = String(req.headers['x-request-id'] || '') || uuidv7();
     res.setHeader('X-Request-ID', reqId);
+    const rawOrigin = typeof req.headers.origin === 'string' ? normalizeOriginOrUrl(req.headers.origin) : '';
+    if (rawOrigin) {
+      res.append('Vary', 'Origin');
+      if (ALLOWED_ORIGINS.has(rawOrigin)) {
+        res.setHeader('Access-Control-Allow-Origin', rawOrigin);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type,X-CSRF-Token,X-Direct-Workspace,Authorization,X-Request-ID');
+        if (req.method === 'OPTIONS') {
+          res.status(204).end();
+          return;
+        }
+      }
+    }
     next();
   });
 
-  app.get('/api/v1/health', (_req, res) => {
+  const handleApiHealth: express.RequestHandler = (_req, res) => {
     res.json({
       status: 'ok',
       initializing: !initDone,
       version: ctx.updates.getActiveCodeVersion(),
       adapter: storeRef.current.adapterName,
+      basePath: BASE_PATH,
       requestId: res.getHeader('X-Request-ID'),
     });
+  };
+
+  const handleHealthz = asyncHandler(async (_req, res) => {
+    const buildMeta = getBuildMetadata();
+    const t0 = Date.now();
+    let dbConnected = false;
+    try {
+      dbConnected = await storeRef.current.ping();
+    } catch {
+      dbConnected = false;
+    }
+    const latencyMs = Date.now() - t0;
+    const gate = initDone ? await evaluateLiveMaintenanceGate().catch(() => null) : null;
+    const unreachableStore = (storeRef.current as unknown as { unreachable?: boolean }).unreachable === true;
+    const degraded = Boolean(initError) || unreachableStore || !dbConnected;
+    res.status(degraded ? 503 : 200).json({
+      status: degraded ? 'degraded' : initDone ? 'ok' : 'initializing',
+      version: ctx.updates.getActiveCodeVersion(),
+      buildDateUtc: buildMeta.buildDateUtc,
+      nodeVersion: process.version,
+      basePath: BASE_PATH,
+      environment: process.env.APP_ENV || process.env.NODE_ENV || 'development',
+      uptimeSeconds: Math.round(process.uptime()),
+      database: {
+        adapter: storeRef.current.adapterName,
+        databaseName: storeRef.current.databaseName,
+        connected: dbConnected && !unreachableStore,
+        latencyMs,
+        schemaVersion: gate?.dbSchemaVersion ?? null,
+        maintenanceMode: gate?.status === 'maintenance',
+      },
+      timestampUtc: new Date().toISOString(),
+    });
   });
+
+  if (BASE_PREFIX) {
+    hostApp.get('/healthz', handleHealthz);
+    hostApp.get('/api/v1/health', handleApiHealth);
+    hostApp.get('/', (_req, res) => {
+      res.redirect(302, BASE_PATH);
+    });
+  }
+
+  const app: express.Router = BASE_PREFIX ? express.Router() : hostApp;
+
+  app.get('/config.json', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.json({
+      mode: 'full',
+      basePath: BASE_PATH,
+      apiBaseUrl: '',
+      defaultCompanyCode: DEFAULT_COMPANY_CODE,
+      publicAppUrl: composePublicAppUrl(serverCfg.getPublicAppUrl(), BASE_PATH),
+    });
+  });
+
+  app.get('/manifest.webmanifest', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.send(buildWebManifest(BASE_PATH));
+  });
+
+  app.get('/sw.js', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Service-Worker-Allowed', BASE_PATH);
+    res.send(buildServiceWorkerScript(BASE_PATH));
+  });
+
+  app.get('/api/v1/health', handleApiHealth);
+  app.get('/healthz', handleHealthz);
 
   // Keep every server request timeout shorter than the hosting platform's proxy timeout so users receive JSON 503 instead of a bare 408
   const defaultReqTimeoutMs = Math.min(20_000, Math.max(4_000, Number(process.env.REQUEST_TIMEOUT_MS || 12_000) || 12_000));
@@ -1382,7 +1612,7 @@ async function startServer() {
     }),
   );
 
-  // Dynamic maintenance mode middleware (when schema older than code or update active)
+  // Dynamic maintenance mode middleware: SPA login & static assets always stay reachable so SuperAdmin can sign in
   app.use(
     asyncHandler(async (req, res, next) => {
       if (!initDone) {
@@ -1394,59 +1624,38 @@ async function startServer() {
       if (isControlRoute && req.method !== 'GET' && req.method !== 'HEAD') {
         res.on('finish', invalidateGateCache);
       }
-      const now = Date.now();
-      let gate: GateResult;
-      if (cachedGate && now < cachedGate.expiresAt && !isControlRoute) {
-        gate = cachedGate.result;
-      } else {
-        gate = await evaluateStartupGate({
-          store: storeRef.current,
-          runner: ctx.migrations,
-          codeVersion: ctx.updates.getActiveCodeVersion(),
-          isProduction: IS_PROD,
-          strictGate: strictSchemaGate,
-          autoBaselineInNonProd: false,
-        });
-        cachedGate = { expiresAt: now + 5_000, result: gate };
-      }
+      const gate = await evaluateLiveMaintenanceGate(isControlRoute);
       if (gate.status !== 'maintenance') {
         next();
         return;
       }
-      const alwaysAllowed =
+      // Allow all non-API GET routes (SPA login page, /system/updates, /settings/data-connections, static assets)
+      if (!p.startsWith('/api/')) {
+        next();
+        return;
+      }
+      const alwaysAllowedApi =
         p === '/api/v1/health' ||
+        p === '/api/v1/ready' ||
         p.startsWith('/api/v1/system') ||
         p.startsWith('/api/v1/auth/') ||
         p.startsWith('/api/v1/setup/') ||
         p === '/api/v1/companies/public' ||
         p === '/api/v1/modules' ||
+        p === '/api/v1/menu/authorize' ||
         p === '/api/v1/mobile/app-info' ||
-        p === '/api/v1/mobile/download' ||
-        p === '/download' ||
-        p.startsWith('/assets/') ||
-        p.startsWith('/@vite') ||
-        p.startsWith('/src/') ||
-        p === '/favicon.ico' ||
-        p === '/system/updates';
-      if (alwaysAllowed) {
+        p === '/api/v1/mobile/download';
+      if (alwaysAllowedApi) {
         next();
         return;
       }
-      if (p.startsWith('/api/')) {
-        res.status(503).json({
-          error: gate.message,
-          code: 'MAINTENANCE_MODE',
-          schemaVersion: gate.dbSchemaVersion,
-          codeVersion: gate.codeVersion,
-        });
-        return;
-      }
-      res
-        .status(503)
-        .type('html')
-        .send(
-          `<!doctype html><html><head><meta charset="utf-8"><title>System Maintenance</title></head><body style="font-family:system-ui,sans-serif;max-width:600px;margin:64px auto;padding:24px;"><h1>Scheduled Database Update in Progress</h1><p>${gate.message}</p><p><a href="/system/updates">SuperAdmin System Updates Console</a></p></body></html>`,
-        );
+      res.status(503).json({
+        error: gate.message,
+        code: 'MAINTENANCE_MODE',
+        reason: gate.reason,
+        schemaVersion: gate.dbSchemaVersion,
+        codeVersion: gate.codeVersion,
+      });
     }),
   );
 
@@ -1476,30 +1685,53 @@ async function startServer() {
   );
 
   // --- First-Run Setup Wizard Endpoints (token-gated, lock after completion) ---
+  function isSetupWizardActiveForCount(userCount: number): boolean {
+    if (SETUP_WIZARD_ENABLED) return true;
+    return (
+      IS_PROD &&
+      !strictSchemaGate &&
+      process.env.ENABLE_SETUP_WIZARD !== 'false' &&
+      storeRef.current.adapterName !== 'memory' &&
+      !serverCfg.isLocked() &&
+      userCount === 0
+    );
+  }
+
   app.get(
     '/api/v1/setup/status',
     asyncHandler(async (_req, res) => {
-      const userCount = await storeRef.current.countUsers();
-      const locked = !SETUP_WIZARD_ENABLED || serverCfg.isLocked() || userCount > 0;
+      const userCount = await storeRef.current.countUsers().catch(() => 0);
+      const wizardEnabled = isSetupWizardActiveForCount(userCount);
+      const locked = !wizardEnabled || serverCfg.isLocked() || userCount > 0;
+      const gate = await evaluateLiveMaintenanceGate();
       res.json({
-        needsSetup: SETUP_WIZARD_ENABLED && !locked,
+        needsSetup: wizardEnabled && !locked,
         locked,
-        wizardEnabled: SETUP_WIZARD_ENABLED,
-        tokenRequired: SETUP_WIZARD_ENABLED && !locked,
+        wizardEnabled,
+        tokenRequired: wizardEnabled && !locked,
         config: serverCfg.status(),
+        maintenance: {
+          active: gate.status === 'maintenance',
+          reason: gate.reason ?? null,
+          message: gate.status === 'maintenance' ? gate.message : '',
+          schemaVersion: gate.dbSchemaVersion,
+          targetSchemaVersion: gate.targetSchemaVersion,
+          codeVersion: gate.codeVersion,
+        },
       });
     }),
   );
 
   async function requireSetupGate(req: express.Request, res: express.Response): Promise<boolean> {
-    if (!SETUP_WIZARD_ENABLED) {
+    const userCount = await storeRef.current.countUsers().catch(() => 0);
+    const wizardEnabled = isSetupWizardActiveForCount(userCount);
+    if (!wizardEnabled) {
       res.status(409).json({
         error: 'Initialization wizard is temporarily disabled; sign in with admin credentials or set ENABLE_SETUP_WIZARD=true',
         code: 'SETUP_DISABLED',
       });
       return false;
     }
-    const userCount = await storeRef.current.countUsers();
     if (serverCfg.isLocked() || userCount > 0) {
       res.status(409).json({ error: 'Initial setup is already completed and locked', code: 'SETUP_LOCKED' });
       return false;
@@ -1708,6 +1940,15 @@ async function startServer() {
       }
 
       await storeRef.current.saveWizardDraft('first-run', draft);
+      await executeUnifiedMigrationLifecycle({
+        store: storeRef.current,
+        runner: ctx.migrations,
+        mode: 'migrate',
+        executedBy: user.email,
+        codeVersion: ctx.updates.getActiveCodeVersion(),
+        ensureBaseSchema: storeRef.current.ensureSchema ? () => storeRef.current.ensureSchema!() : undefined,
+      }).catch(() => undefined);
+      invalidateGateCache();
       await storeRef.current.appendAudit({
         companyId: company.id,
         actorUserId: user.id,
@@ -1987,6 +2228,17 @@ async function startServer() {
       }
 
       const activeDep = storeRef.current.adapterName || 'database';
+      const gate = await evaluateLiveMaintenanceGate(true);
+      if (gate.reason === 'DB_UNREACHABLE') {
+        res.status(503).json({
+          error: 'Unable to reach the configured database. Please check database connectivity or credentials.',
+          code: 'DB_UNREACHABLE',
+          dependency: activeDep,
+          requestId: res.getHeader('X-Request-ID'),
+        });
+        return;
+      }
+
       const tCompany0 = performance.now();
       let resolvedCompany: Company | null = null;
       try {
@@ -1999,6 +2251,7 @@ async function startServer() {
           : null;
       } catch (err) {
         const companyLookupMs = Math.round(performance.now() - tCompany0);
+        const missingSchema = isMissingSchemaOrTableError(err);
         const c = classifyConnectionError(err);
         const entry = {
           timestampUtc: new Date().toISOString(),
@@ -2014,16 +2267,20 @@ async function startServer() {
           auditWriteMs: 0,
           sessionBackend: 'none' as const,
           redisCalls,
-          note: `companyLookup ${c.errorType}`,
+          note: missingSchema ? 'SCHEMA_NOT_BASELINED' : `companyLookup ${c.errorType}`,
         };
         ctx.recordLoginDiagnostic(entry);
         console.error(`[AUTH_LOGIN_TIMING] ${JSON.stringify(entry)}`);
         res.status(503).json({
-          error: c.message || `Database (${activeDep}) error during sign-in`,
-          code: 'DEPENDENCY_UNAVAILABLE',
+          error: missingSchema
+            ? 'Database schema is not initialized or baselined yet. Run migrations or restore the previous connection.'
+            : c.message || `Database (${activeDep}) is unreachable during sign-in`,
+          code: missingSchema ? 'SCHEMA_NOT_BASELINED' : 'DB_UNREACHABLE',
           dependency: activeDep,
-          errorType: c.errorType,
-          advice: c.advice,
+          errorType: missingSchema ? undefined : c.errorType,
+          advice: missingSchema
+            ? 'Open System Updates or run `npm run migrate -- --baseline` to initialize the schema baseline.'
+            : c.advice,
           requestId: res.getHeader('X-Request-ID'),
         });
         return;
@@ -2043,6 +2300,7 @@ async function startServer() {
           `Database (${activeDep}) user authentication query timed out`,
         );
       } catch (err) {
+        const missingSchema = isMissingSchemaOrTableError(err);
         const c = classifyConnectionError(err);
         const entry = {
           timestampUtc: new Date().toISOString(),
@@ -2058,16 +2316,20 @@ async function startServer() {
           auditWriteMs: 0,
           sessionBackend: 'none' as const,
           redisCalls,
-          note: `userQuery ${c.errorType}`,
+          note: missingSchema ? 'SCHEMA_NOT_BASELINED' : `userQuery ${c.errorType}`,
         };
         ctx.recordLoginDiagnostic(entry);
         console.error(`[AUTH_LOGIN_TIMING] ${JSON.stringify(entry)}`);
         res.status(503).json({
-          error: c.message || `Database (${activeDep}) error during sign-in`,
-          code: 'DEPENDENCY_UNAVAILABLE',
+          error: missingSchema
+            ? 'Database schema is not initialized or baselined yet. Run migrations or restore the previous connection.'
+            : c.message || `Database (${activeDep}) is unreachable during sign-in`,
+          code: missingSchema ? 'SCHEMA_NOT_BASELINED' : 'DB_UNREACHABLE',
           dependency: activeDep,
-          errorType: c.errorType,
-          advice: c.advice,
+          errorType: missingSchema ? undefined : c.errorType,
+          advice: missingSchema
+            ? 'Open System Updates or run `npm run migrate -- --baseline` to initialize the schema baseline.'
+            : c.advice,
           requestId: res.getHeader('X-Request-ID'),
         });
         return;
@@ -2077,6 +2339,25 @@ async function startServer() {
       const passwordCheckMs = result.timings?.passwordCheckMs ?? 0;
 
       if (!result.ok || !result.user) {
+        if (gate.status === 'maintenance') {
+          const totalUsers = await storeRef.current.countUsers().catch(() => -1);
+          if (totalUsers === 0) {
+            const maintCode = classifyLoginMaintenanceCode(gate);
+            res.status(503).json({
+              error:
+                maintCode === 'SCHEMA_NOT_BASELINED'
+                  ? 'Database schema is not baselined and no administrator account exists yet. Run migrations with --baseline or complete first-run setup.'
+                  : gate.message,
+              code: maintCode,
+              reason: gate.reason,
+              schemaVersion: gate.dbSchemaVersion,
+              codeVersion: gate.codeVersion,
+              dependency: activeDep,
+              requestId: res.getHeader('X-Request-ID'),
+            });
+            return;
+          }
+        }
         const tOnb0 = performance.now();
         if (resolvedCompany && (!result.code || result.code === 'INVALID_CREDENTIALS')) {
           const pendingCheck = await isPendingOnboardingLogin({
@@ -2175,6 +2456,41 @@ async function startServer() {
               : result.error || GENERIC_LOGIN_ERROR,
           code: status === 401 ? 'INVALID_CREDENTIALS' : result.code || 'INVALID_CREDENTIALS',
           retryAfterSeconds: result.retryAfterSeconds,
+        });
+        return;
+      }
+
+      // Maintenance mode: SuperAdmin is always allowed to sign in to fix migrations/connections; non-SuperAdmin sees maintenance code
+      if (gate.status === 'maintenance' && result.user.role !== 'SuperAdmin') {
+        const maintCode = classifyLoginMaintenanceCode(gate);
+        const entry = {
+          timestampUtc: new Date().toISOString(),
+          companyCode: normalizeCompanyCode(rawCompanyCode) || rawCompanyCode || '_',
+          outcome: 'blocked' as const,
+          totalMs: Math.round(performance.now() - tStart),
+          rateLimitMs,
+          companyLookupMs,
+          userQueryMs,
+          passwordCheckMs,
+          onboardingCheckMs: 0,
+          sessionCreateMs: 0,
+          auditWriteMs: 0,
+          sessionBackend: 'none' as const,
+          redisCalls,
+          note: `maintenance:${maintCode}`,
+        };
+        ctx.recordLoginDiagnostic(entry);
+        res.status(503).json({
+          error:
+            maintCode === 'SCHEMA_NOT_BASELINED'
+              ? 'System is in maintenance mode because the database schema has not been baselined yet. Please contact your SuperAdmin.'
+              : 'System is temporarily in maintenance mode while database updates run. Please check back shortly.',
+          code: maintCode,
+          reason: gate.reason,
+          schemaVersion: gate.dbSchemaVersion,
+          codeVersion: gate.codeVersion,
+          dependency: activeDep,
+          requestId: res.getHeader('X-Request-ID'),
         });
         return;
       }
@@ -2285,6 +2601,17 @@ async function startServer() {
           themePreference: createdSession.themePreference,
         },
         csrfToken: csrfTok,
+        maintenance:
+          gate.status === 'maintenance'
+            ? {
+                active: true,
+                reason: gate.reason ?? null,
+                message: gate.message,
+                dbSchemaVersion: gate.dbSchemaVersion,
+                targetSchemaVersion: gate.targetSchemaVersion,
+                codeVersion: gate.codeVersion,
+              }
+            : { active: false },
       });
     }),
   );
@@ -2304,17 +2631,23 @@ async function startServer() {
     }),
   );
 
+  const MAINTENANCE_ALLOWED_MENU_PATHS = new Set(['/system/updates', '/settings/data-connections']);
+
   app.get(
     '/api/v1/auth/me',
     authMiddleware,
     asyncHandler(async (req, res) => {
       const p = req.principal!;
-      const [company, userRecord, emp] = await Promise.all([
-        storeRef.current.getCompanyById(p.activeCompanyId),
-        storeRef.current.getUserById(p.userId),
+      const [company, userRecord, emp, gate] = await Promise.all([
+        storeRef.current.getCompanyById(p.activeCompanyId).catch(() => null),
+        storeRef.current.getUserById(p.userId).catch(() => null),
         storeRef.current.findEmployeeByUserId
-          ? storeRef.current.findEmployeeByUserId(p.activeCompanyId, p.userId)
-          : storeRef.current.listEmployees(p.activeCompanyId, '', '').then((rows) => rows.find((e) => e.userId === p.userId) ?? null),
+          ? storeRef.current.findEmployeeByUserId(p.activeCompanyId, p.userId).catch(() => null)
+          : storeRef.current
+              .listEmployees(p.activeCompanyId, '', '')
+              .then((rows) => rows.find((e) => e.userId === p.userId) ?? null)
+              .catch(() => null),
+        evaluateLiveMaintenanceGate(),
       ]);
       const photoStatus = emp?.photoStatus ?? 'none';
       const processedPhotoUrl =
@@ -2333,12 +2666,28 @@ async function startServer() {
       } = await import('./server/store.ts');
       const { defaultFeatureFlagsMap } = await import('./server/version.ts');
       const flags = defaultFeatureFlagsMap(company?.featureFlags);
-      const { menu, menuGroups } = filterMenuForPrincipal({
+      let { menu, menuGroups } = filterMenuForPrincipal({
         role: p.role,
         permissions: p.permissions,
         company,
         pageMatrix: p.pageMatrix,
       });
+
+      const maintenanceActive = gate.status === 'maintenance';
+      if (maintenanceActive) {
+        if (p.role === 'SuperAdmin') {
+          menu = menu.filter((item) => MAINTENANCE_ALLOWED_MENU_PATHS.has(item.path));
+          menuGroups = menuGroups
+            .map((grp) => ({
+              ...grp,
+              items: grp.items.filter((item) => MAINTENANCE_ALLOWED_MENU_PATHS.has(item.path)),
+            }))
+            .filter((grp) => grp.items.length > 0);
+        } else {
+          menu = [];
+          menuGroups = [];
+        }
+      }
 
       res.json({
         user: {
@@ -2348,6 +2697,9 @@ async function startServer() {
           fullName: p.fullName,
           role: p.role,
           projectScope: p.projectScope,
+          departmentScope: p.departmentScope,
+          allowedDepartments: p.allowedDepartments,
+          sensitiveData: p.sensitiveData,
           assignedProjectIds: p.assignedProjectIds ?? emp?.assignedProjectIds ?? userRecord?.assignedProjectIds,
           permissions: p.permissions,
           pageMatrix: p.pageMatrix,
@@ -2364,6 +2716,14 @@ async function startServer() {
         menuGroups,
         legacyRedirects: LEGACY_ROUTE_REDIRECTS,
         authorizeRouteSupported: typeof authorizeMenuRoute === 'function',
+        maintenance: {
+          active: maintenanceActive,
+          reason: gate.reason ?? null,
+          message: maintenanceActive ? gate.message : '',
+          dbSchemaVersion: gate.dbSchemaVersion,
+          targetSchemaVersion: gate.targetSchemaVersion,
+          codeVersion: gate.codeVersion,
+        },
       });
     }),
   );
@@ -2374,7 +2734,10 @@ async function startServer() {
     asyncHandler(async (req, res) => {
       const p = req.principal!;
       const rawPath = String(req.query.path || '/');
-      const company = await storeRef.current.getCompanyById(p.activeCompanyId);
+      const [company, gate] = await Promise.all([
+        storeRef.current.getCompanyById(p.activeCompanyId).catch(() => null),
+        evaluateLiveMaintenanceGate(),
+      ]);
       const { authorizeMenuRoute } = await import('./server/store.ts');
       const result = authorizeMenuRoute({
         rawPath,
@@ -2392,6 +2755,27 @@ async function startServer() {
           redirectedFrom: result.redirectedFrom,
         });
         return;
+      }
+      if (gate.status === 'maintenance') {
+        if (p.role !== 'SuperAdmin') {
+          res.status(503).json({
+            allowed: false,
+            code: 'MAINTENANCE_MODE',
+            error: gate.message,
+            canonicalPath: '/',
+          });
+          return;
+        }
+        const canonical = result.canonicalPath || rawPath;
+        if (!MAINTENANCE_ALLOWED_MENU_PATHS.has(canonical)) {
+          res.status(403).json({
+            allowed: false,
+            code: 'MAINTENANCE_MODE',
+            error: 'Maintenance mode active: only System Updates and Data Connections are accessible.',
+            canonicalPath: '/system/updates',
+          });
+          return;
+        }
       }
       res.json({
         allowed: true,
@@ -2496,187 +2880,6 @@ async function startServer() {
     });
   }
 
-  async function copyCoreRecordsBetweenStores(
-    source: DataStore,
-    target: DataStore,
-  ): Promise<Record<string, number>> {
-    const counts: Record<string, number> = {
-      companies: 0,
-      roles: 0,
-      permissionMatrices: 0,
-      users: 0,
-      workSites: 0,
-      employees: 0,
-      shifts: 0,
-    };
-    const companies = await source.listCompanies();
-    for (const comp of companies) {
-      const existing =
-        (await target.getCompanyById(comp.id)) ??
-        (comp.code ? await target.findCompanyByCode(comp.code) : null) ??
-        (await target.findCompanyBySlug(comp.slug));
-      const targetCompanyId = existing ? existing.id : comp.id;
-      if (!existing) {
-        await target.createCompany(comp);
-        counts.companies += 1;
-      } else {
-        await target.updateCompany({
-          ...existing,
-          name: comp.name,
-          nameAr: comp.nameAr,
-          enabledModules: comp.enabledModules,
-          hideSoonBadges: comp.hideSoonBadges,
-          menuVersion: comp.menuVersion,
-          featureFlags: comp.featureFlags,
-          signInPolicy: comp.signInPolicy,
-          defaultShift: comp.defaultShift,
-          defaultLanguage: comp.defaultLanguage,
-          defaultTimezone: comp.defaultTimezone,
-          updatedAtUtc: new Date().toISOString(),
-        });
-      }
-
-      const [roles, matrix, sites, exportedComp, employees, shifts] = await Promise.all([
-        source.listCompanyRoles(comp.id),
-        source.getCompanyPermissionMatrix(comp.id),
-        source.listWorkSites(comp.id),
-        source.exportAllCollections(comp.id),
-        source.listEmployees(comp.id, '', ''),
-        source.listCompanyShifts(comp.id).catch(() => []),
-      ]);
-      const users = ((exportedComp.users || []) as unknown as User[]).filter((u) => u && u.companyId === comp.id);
-
-      const targetRoles = await target.listCompanyRoles(targetCompanyId);
-      const targetRoleKeys = new Set(targetRoles.map((r) => r.key));
-      for (const r of roles) {
-        if (!targetRoleKeys.has(r.key)) {
-          await target.createCompanyRole({ ...r, companyId: targetCompanyId });
-          counts.roles += 1;
-        }
-      }
-      if (matrix) {
-        await target.saveCompanyPermissionMatrix({ ...matrix, companyId: targetCompanyId });
-        counts.permissionMatrices += 1;
-      }
-      const existingShifts = await target.listCompanyShifts(targetCompanyId).catch(() => []);
-      const existingShiftIds = new Set(existingShifts.map((s) => s.id));
-      for (const shift of shifts) {
-        if (!existingShiftIds.has(shift.id)) {
-          await target.createCompanyShift({ ...shift, companyId: targetCompanyId }).catch(() => undefined);
-          counts.shifts += 1;
-        }
-      }
-      const existingSites = await target.listWorkSites(targetCompanyId);
-      const existingSiteIds = new Set(existingSites.map((s) => s.id));
-      for (const s of sites) {
-        if (!existingSiteIds.has(s.id)) {
-          await target.createWorkSite({ ...s, companyId: targetCompanyId }).catch(() => undefined);
-          counts.workSites += 1;
-        }
-      }
-      for (const u of users) {
-        const dup =
-          (await target.getUserById(u.id)) ??
-          (await target.findUserByEmail(u.email)) ??
-          (u.employeeCode ? await target.findUserByCompanyIdentifier(targetCompanyId, u.employeeCode) : null);
-        if (!dup) {
-          await target.createUser({ ...u, companyId: targetCompanyId });
-          counts.users += 1;
-        }
-      }
-      const existingEmps = await target.listEmployees(targetCompanyId, '', '');
-      const existingEmpUsers = new Set(existingEmps.map((e) => e.userId));
-      for (const e of employees) {
-        if (!existingEmpUsers.has(e.userId)) {
-          const matchedUser =
-            (await target.getUserById(e.userId)) ??
-            (await target.findUserByEmail(e.email));
-          if (matchedUser) {
-            await target.createEmployee({ ...e, companyId: targetCompanyId, userId: matchedUser.id }).catch(() => undefined);
-            counts.employees += 1;
-          }
-        }
-      }
-    }
-    return counts;
-  }
-
-  async function runSmokeLoginForCompany(params: {
-    store: DataStore;
-    auth: PasswordAuthProvider;
-    companyCode: string;
-    candidates: Array<{ identifier: string; password: string }>;
-  }): Promise<{ ok: boolean; companyCode: string; identifier: string; durationMs: number; detail: string }> {
-    const t0 = performance.now();
-    const company =
-      (await params.store.findCompanyByCode(params.companyCode)) ??
-      (await params.store.findCompanyBySlug(params.companyCode.toLowerCase()));
-    if (!company) {
-      return {
-        ok: false,
-        companyCode: params.companyCode,
-        identifier: params.candidates[0]?.identifier || '',
-        durationMs: Math.round(performance.now() - t0),
-        detail: `Company "${params.companyCode}" missing on candidate database`,
-      };
-    }
-
-    for (const cand of params.candidates) {
-      const authRes = await params.auth.authenticate({
-        companyCode: params.companyCode,
-        identifier: cand.identifier,
-        password: cand.password,
-        preResolvedCompany: company,
-      });
-      if (authRes.ok && authRes.user) {
-        const principal: NonNullable<RequestWithAuth['principal']> = {
-          sessionId: 'smoke-test',
-          scope: 'workspace',
-          userId: authRes.user.id,
-          companyId: company.id,
-          activeCompanyId: company.id,
-          email: authRes.user.email,
-          fullName: authRes.user.fullName,
-          role: authRes.user.role,
-          assignedProjectIds: authRes.user.assignedProjectIds,
-          permissions: rolePermissions(authRes.user.role),
-          mustChangePassword: Boolean(authRes.user.mustChangePassword),
-        };
-        await hydratePrincipalRbac(params.store, principal);
-        const { menu } = filterMenuForPrincipal({
-          role: principal.role,
-          permissions: principal.permissions,
-          company,
-          pageMatrix: principal.pageMatrix,
-        });
-        if (principal.permissions.length === 0 || menu.length === 0) {
-          return {
-            ok: false,
-            companyCode: params.companyCode,
-            identifier: cand.identifier,
-            durationMs: Math.round(performance.now() - t0),
-            detail: `RBAC/menu check returned empty permissions (${principal.permissions.length}) or menu (${menu.length})`,
-          };
-        }
-        return {
-          ok: true,
-          companyCode: params.companyCode,
-          identifier: cand.identifier,
-          durationMs: Math.round(performance.now() - t0),
-          detail: `Authenticated ${cand.identifier}, resolved ${principal.permissions.length} permissions & ${menu.length} menu entries`,
-        };
-      }
-    }
-
-    return {
-      ok: false,
-      companyCode: params.companyCode,
-      identifier: params.candidates[0]?.identifier || '',
-      durationMs: Math.round(performance.now() - t0),
-      detail: `Login smoke test failed for ${params.companyCode} (${params.candidates.map((c) => c.identifier).join(' / ')})`,
-    };
-  }
-
   async function verifyAndSwitchDatabase(
     body: Record<string, unknown>,
     actor: { userId: string; sessionId: string; email: string; role: string; activeCompanyId: string },
@@ -2684,6 +2887,9 @@ async function startServer() {
     adapter: DbAdapterKind;
     databaseName: string;
     activeCompanyId?: string;
+    requiresAdopt?: boolean;
+    schemaDiff?: SchemaDiffReport;
+    message?: string;
     verification: SafeSwitchVerification;
   }> {
     const targetAdapter = normalizeAdapterKind(body.adapter);
@@ -2738,259 +2944,96 @@ async function startServer() {
         ? body.postgresMaxConnections
         : decryptedPg.maxConnections;
 
-    const steps: ConnectionTestStep[] = [];
-    let copiedCounts: Record<string, number> = {};
-    let candidateStore: DataStore | null = null;
-    const emptySmoke = {
-      demo: { ok: false, companyCode: 'DEMO', identifier: 'ADMIN', durationMs: 0, detail: 'Not executed' },
-      tdc: { ok: false, companyCode: 'TDC', identifier: 'TDC-ADMIN', durationMs: 0, detail: 'Not executed' },
-    };
+    const prevAdapter = storeRef.current.adapterName as DbAdapterKind;
 
-    try {
-      const tConnect0 = Date.now();
-      if (targetAdapter === 'mongo') {
-        if (!effMongoUri) {
-          throw Object.assign(new Error('MongoDB URI is required for MongoDB adapter'), { code: 'DB_URI_REQUIRED' });
-        }
-        candidateStore = await MongoStore.connect(effMongoUri, effMongoDb);
-      } else if (targetAdapter === 'mysql') {
-        if (!effMysqlHost || !effMysqlUser || !effMysqlDatabase) {
-          throw Object.assign(new Error('MySQL host, database name, and username are required'), {
-            code: 'DB_CONFIG_REQUIRED',
-          });
-        }
-        candidateStore = await MysqlStore.connect({
-          host: effMysqlHost,
-          port: effMysqlPort,
-          database: effMysqlDatabase,
-          user: effMysqlUser,
-          password: effMysqlPwd,
-        });
-      } else if (targetAdapter === 'postgres') {
-        if (!effPgUri && (!effPgHost || !effPgUser || !effPgDb)) {
-          throw Object.assign(new Error('PostgreSQL connection URI or host, database, and user are required'), {
-            code: 'DB_CONFIG_REQUIRED',
-          });
-        }
-        candidateStore = await PostgresStore.connect({
-          uri: effPgUri || undefined,
-          directUri: effPgDirectUri || undefined,
-          host: effPgHost,
-          port: effPgPort,
-          database: effPgDb,
-          user: effPgUser,
-          password: effPgPwd,
-          tls: effPgTls,
-          allowSelfSigned: effPgAllowSelfSigned,
-          maxConnections: effPgMaxConnections,
-        });
-      } else {
-        candidateStore = new MemoryStore('./data/companies.json');
-      }
-      steps.push({
-        step: 'migrate',
-        label: 'Connect & migrate schema',
-        ok: true,
-        durationMs: Date.now() - tConnect0,
-        detail: `Connected to ${targetAdapter} (${candidateStore.databaseName}) and applied schema migrations`,
-      });
-
-      const tCopy0 = Date.now();
-      copiedCounts = await copyCoreRecordsBetweenStores(storeRef.current, candidateStore);
-      await seedBootstrapFromEnv(candidateStore, cipher);
-      if (!SETUP_WIZARD_ENABLED) {
-        await ensureDefaultAdminSeed(candidateStore, cipher);
-      }
-      steps.push({
-        step: 'seed_copy',
-        label: 'Copy & seed core records',
-        ok: true,
-        durationMs: Date.now() - tCopy0,
-        detail: `Synchronized required records (companies=${copiedCounts.companies}, users=${copiedCounts.users}, roles=${copiedCounts.roles})`,
-      });
-
-      const tSmoke0 = Date.now();
-      if (body.simulateSmokeTestFail === true) {
-        throw Object.assign(new Error('Simulated login smoke test failure; previous database remains active'), {
-          code: 'DB_SMOKE_TEST_FAILED',
-        });
-      }
-      const smokeAuth = new PasswordAuthProvider(() => candidateStore!, new LockoutTracker(10, 60_000));
-      const smokeCredsIn = (body.smokeCredentials ?? {}) as {
-        demo?: { identifier?: string; password?: string };
-        tdc?: { identifier?: string; password?: string };
-      };
-      const defaultDemoPwd = process.env.DEFAULT_ADMIN_PASSWORD || 'DemoAdmin@123';
-      const demoCandidates = smokeCredsIn.demo?.identifier && smokeCredsIn.demo?.password
-        ? [{ identifier: smokeCredsIn.demo.identifier, password: smokeCredsIn.demo.password }]
-        : [
-            { identifier: 'ADMIN', password: defaultDemoPwd },
-            { identifier: 'EMP-001', password: 'DemoEmp@123' },
-          ];
-      const tdcCandidates = smokeCredsIn.tdc?.identifier && smokeCredsIn.tdc?.password
-        ? [{ identifier: smokeCredsIn.tdc.identifier, password: smokeCredsIn.tdc.password }]
-        : [
-            { identifier: 'TDC-ADMIN', password: 'TdcAdmin@123' },
-            { identifier: 'TDC-001', password: 'TdcEmp@123' },
-          ];
-
-      const demoRes = await runSmokeLoginForCompany({
-        store: candidateStore,
-        auth: smokeAuth,
-        companyCode: 'DEMO',
-        candidates: demoCandidates,
-      });
-      const tdcRes = await runSmokeLoginForCompany({
-        store: candidateStore,
-        auth: smokeAuth,
-        companyCode: 'TDC',
-        candidates: tdcCandidates,
-      });
-      emptySmoke.demo = demoRes;
-      emptySmoke.tdc = tdcRes;
-      const smokeOk = demoRes.ok && tdcRes.ok;
-      steps.push({
-        step: 'smoke_demo',
-        label: 'DEMO login smoke test',
-        ok: demoRes.ok,
-        durationMs: demoRes.durationMs,
-        detail: demoRes.detail,
-      });
-      steps.push({
-        step: 'smoke_tdc',
-        label: 'TDC login smoke test',
-        ok: tdcRes.ok,
-        durationMs: tdcRes.durationMs,
-        detail: tdcRes.detail,
-      });
-      if (!smokeOk) {
-        throw Object.assign(
-          new Error(`Database switch aborted: login smoke test failed (${!demoRes.ok ? demoRes.detail : tdcRes.detail})`),
-          {
-            code: 'DB_SMOKE_TEST_FAILED',
-            verification: { steps, copiedCounts, smokeTest: emptySmoke },
-          },
-        );
-      }
-
-      // Safe swap ONLY after migrations, record copy/seed, and DEMO/TDC smoke tests succeed
-      const prevAdapter = storeRef.current.adapterName as DbAdapterKind;
-      const prevActiveCompany = await storeRef.current.getCompanyById(actor.activeCompanyId).catch(() => null);
-      const prevStore = storeRef.current;
-
-      serverCfg.saveDatabaseConfig({
-        adapter: targetAdapter,
-        setActiveAdapter: true,
-        recordPreviousAdapter: prevAdapter,
-        mongoDb: effMongoDb,
-        mongoUri: rawMongoUri || undefined,
-        mysqlHost: effMysqlHost,
-        mysqlPort: effMysqlPort,
-        mysqlDatabase: effMysqlDatabase,
-        mysqlUser: effMysqlUser,
-        mysqlPassword: rawMysqlPwd || undefined,
-        mysqlTls: effMysqlTls,
-        postgresUri: rawPgUri || undefined,
-        postgresDirectUri: rawPgDirectUri || undefined,
-        postgresHost: effPgHost,
-        postgresPort: effPgPort,
-        postgresDatabase: effPgDb,
-        postgresUser: effPgUser,
-        postgresPassword: rawPgPwd || undefined,
-        postgresTls: effPgTls,
-        postgresAllowSelfSigned: effPgAllowSelfSigned,
-        postgresMaxConnections: effPgMaxConnections,
-      });
-
-      storeRef.current = candidateStore;
-      await prevStore.close().catch(() => undefined);
-
-      await seedModuleSampleData(ctx);
-      const targetCodeVersion = ctx.updates.getActiveCodeVersion();
-      if (storeRef.current.adapterName === 'memory' && !strictSchemaGate) {
-        await ctx.migrations.runUp({
-          executedBy: 'system:ephemeral-init',
-          targetVersion: targetCodeVersion,
-        });
-      }
-      const postSwitchGate = await evaluateStartupGate({
-        store: storeRef.current,
-        runner: ctx.migrations,
-        codeVersion: targetCodeVersion,
-        isProduction: IS_PROD,
-        strictGate: strictSchemaGate,
-        autoBaselineInNonProd: !IS_PROD && !strictSchemaGate,
-      });
-      if (postSwitchGate.status === 'refuse_start') {
-        console.warn(`[DB SWITCH GATE WARNING] ${postSwitchGate.message}`);
-      }
-      invalidateGateCache();
-
-      const companies = await storeRef.current.listCompanies();
-      for (const c of companies) {
-        await ctx.cache.invalidateCompany(c.id).catch(() => undefined);
-      }
-      const matchedCompany =
-        (prevActiveCompany?.slug ? companies.find((c) => c.slug === prevActiveCompany.slug) : undefined) ||
-        companies.find((c) => c.isDemo || c.slug === 'demo') ||
-        companies[0];
-      const nextActiveCompanyId = matchedCompany?.id || '';
-      const validCompanyIds = new Set(companies.map((c) => c.id));
-      const matchedCallerUser =
-        (await storeRef.current.findUserByEmail(actor.email)) ??
-        (await storeRef.current.findUserByEmployeeCode('ADMIN'));
-
-      if (nextActiveCompanyId) {
-        ctx.sessions.remapAllWorkspaceSessions((s) => {
-          if (s.id === actor.sessionId) {
-            return {
-              userId: matchedCallerUser?.id ?? s.userId,
-              companyId: nextActiveCompanyId,
-              activeCompanyId: nextActiveCompanyId,
-            };
+    return performVerifyAndSwitchDatabase({
+      targetAdapter,
+      body,
+      actor,
+      storeRef,
+      ctx,
+      serverCfg,
+      invalidateGateCache,
+      connectCandidateStore: async () => {
+        if (targetAdapter === 'mongo') {
+          if (!effMongoUri) {
+            throw Object.assign(new Error('MongoDB URI is required for MongoDB adapter'), { code: 'DB_URI_REQUIRED' });
           }
-          if (!validCompanyIds.has(s.companyId) || !validCompanyIds.has(s.activeCompanyId)) {
-            return s.role === 'SuperAdmin'
-              ? { companyId: nextActiveCompanyId, activeCompanyId: nextActiveCompanyId }
-              : 'revoke';
+          return MongoStore.connect(effMongoUri, effMongoDb);
+        }
+        if (targetAdapter === 'mysql') {
+          if (!effMysqlHost || !effMysqlUser || !effMysqlDatabase) {
+            throw Object.assign(new Error('MySQL host, database name, and username are required'), {
+              code: 'DB_CONFIG_REQUIRED',
+            });
           }
-          return null;
+          return MysqlStore.connect(
+            {
+              host: effMysqlHost,
+              port: effMysqlPort,
+              database: effMysqlDatabase,
+              user: effMysqlUser,
+              password: effMysqlPwd,
+              tls: effMysqlTls,
+            },
+            { skipAutoSchema: true },
+          );
+        }
+        if (targetAdapter === 'postgres') {
+          if (!effPgUri && (!effPgHost || !effPgUser || !effPgDb)) {
+            throw Object.assign(new Error('PostgreSQL connection URI or host, database, and user are required'), {
+              code: 'DB_CONFIG_REQUIRED',
+            });
+          }
+          return PostgresStore.connect(
+            {
+              uri: effPgUri || undefined,
+              directUri: effPgDirectUri || undefined,
+              host: effPgHost,
+              port: effPgPort,
+              database: effPgDb,
+              user: effPgUser,
+              password: effPgPwd,
+              tls: effPgTls,
+              allowSelfSigned: effPgAllowSelfSigned,
+              maxConnections: effPgMaxConnections,
+            },
+            { skipAutoSchema: true },
+          );
+        }
+        return new MemoryStore('./data/companies.json');
+      },
+      onPersistConfig: () => {
+        serverCfg.saveDatabaseConfig({
+          adapter: targetAdapter,
+          setActiveAdapter: true,
+          recordPreviousAdapter: prevAdapter,
+          mongoDb: effMongoDb,
+          mongoUri: rawMongoUri || undefined,
+          mysqlHost: effMysqlHost,
+          mysqlPort: effMysqlPort,
+          mysqlDatabase: effMysqlDatabase,
+          mysqlUser: effMysqlUser,
+          mysqlPassword: rawMysqlPwd || undefined,
+          mysqlTls: effMysqlTls,
+          postgresUri: rawPgUri || undefined,
+          postgresDirectUri: rawPgDirectUri || undefined,
+          postgresHost: effPgHost,
+          postgresPort: effPgPort,
+          postgresDatabase: effPgDb,
+          postgresUser: effPgUser,
+          postgresPassword: rawPgPwd || undefined,
+          postgresTls: effPgTls,
+          postgresAllowSelfSigned: effPgAllowSelfSigned,
+          postgresMaxConnections: effPgMaxConnections,
         });
-        await storeRef.current
-          .appendAudit({
-            companyId: nextActiveCompanyId,
-            actorUserId: matchedCallerUser?.id || actor.userId,
-            actorRole: actor.role as Role,
-            action: 'system.database_switched',
-            targetType: 'database',
-            targetId: targetAdapter,
-            summary: `Verified (DEMO & TDC smoke logins passed) and switched active DB from ${prevAdapter} to ${candidateStore.adapterName} (${candidateStore.databaseName})`,
-            before: { adapter: prevAdapter },
-            after: { adapter: candidateStore.adapterName, database: candidateStore.databaseName },
-          })
-          .catch(() => undefined);
-      }
-
-      return {
-        adapter: candidateStore.adapterName as DbAdapterKind,
-        databaseName: candidateStore.databaseName,
-        activeCompanyId: nextActiveCompanyId || undefined,
-        verification: { steps, copiedCounts, smokeTest: emptySmoke },
-      };
-    } catch (err) {
-      if (candidateStore && candidateStore !== storeRef.current) {
-        await candidateStore.close().catch(() => undefined);
-      }
-      const verification: SafeSwitchVerification = (err as { verification?: SafeSwitchVerification })?.verification ?? {
-        steps,
-        copiedCounts,
-        smokeTest: emptySmoke,
-      };
-      if (err && typeof err === 'object') {
-        (err as { verification?: SafeSwitchVerification }).verification = verification;
-      }
-      throw err;
-    }
+      },
+      afterSwitchSuccess: async () => {
+        if (storeRef.current.adapterName === 'memory') {
+          await seedModuleSampleData(ctx);
+        }
+      },
+    });
   }
 
   async function switchBackDatabase(actor: {
@@ -3895,6 +3938,7 @@ async function startServer() {
     createSystemRouter(ctx, {
       authMiddleware,
       asyncHandler,
+      onSchemaUpdated: invalidateGateCache,
       testDatabase: testDatabaseDelegate,
       applyDatabase: verifyAndSwitchDatabase,
       verifyAndSwitchDatabase,
@@ -3937,7 +3981,11 @@ async function startServer() {
     }),
   );
 
-  app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found', code: 'NOT_FOUND' });
+  });
+
+  const globalErrorMiddleware: express.ErrorRequestHandler = (err, _req, res, _next) => {
     if (res.headersSent) {
       return _next(err);
     }
@@ -3964,19 +4012,27 @@ async function startServer() {
     }
     const message = sanitizeConnectionMessage(err instanceof Error ? err.message : 'Internal server error');
     res.status(500).json({ error: message, code: 'INTERNAL_ERROR', requestId: res.getHeader('X-Request-ID') });
-  });
+  };
 
-  let viteInstance: Awaited<ReturnType<typeof createViteServer>> | null = null;
+  app.use(globalErrorMiddleware);
+
+  let viteInstance: { middlewares: express.RequestHandler; close: () => Promise<void> } | null = null;
   if (!IS_PROD) {
+    if (BASE_PREFIX) {
+      hostApp.use(BASE_PREFIX, app);
+    }
     const hmrDisabled = process.env.DISABLE_HMR === 'true';
-    const viteReady = createViteServer({
-      server: {
-        middlewareMode: true,
-        allowedHosts: true,
-        ...(hmrDisabled ? { hmr: false, ws: false, watch: null } : {}),
-      },
-      appType: 'spa',
-    })
+    const viteReady = import('vite')
+      .then(({ createServer: createViteServer }) =>
+        createViteServer({
+          server: {
+            middlewareMode: true,
+            allowedHosts: true,
+            ...(hmrDisabled ? { hmr: false, ws: false, watch: null } : {}),
+          },
+          appType: 'spa',
+        }),
+      )
       .then((v) => {
         viteInstance = v;
         return v;
@@ -3985,7 +4041,7 @@ async function startServer() {
         console.error('Vite dev server failed to initialize:', err);
         process.exit(1);
       });
-    app.use((req, res, next) => {
+    hostApp.use((req, res, next) => {
       if (viteInstance) {
         viteInstance.middlewares(req, res, next);
         return;
@@ -3996,20 +4052,44 @@ async function startServer() {
     });
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    const distAssetsDir = path.join(distDir, 'assets');
+    if (fs.existsSync(distAssetsDir)) {
+      app.use('/assets', express.static(distAssetsDir, { maxAge: '1y', immutable: true }));
+      if (BASE_PREFIX) {
+        hostApp.use('/assets', express.static(distAssetsDir, { maxAge: '1y', immutable: true }));
+      }
+    }
+    app.use(
+      express.static(distDir, {
+        index: false,
+        setHeaders(res, filePath) {
+          if (filePath.endsWith('index.html') || filePath.endsWith('config.json') || filePath.endsWith('sw.js')) {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          }
+        },
+      }),
+    );
     app.get('*', (_req, res) => {
       const indexFile = path.join(distDir, 'index.html');
       if (fs.existsSync(indexFile)) {
-        res.sendFile(indexFile);
+        const html = applyBasePathToIndexHtml(fs.readFileSync(indexFile, 'utf8'), BASE_PATH);
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.send(html);
       } else {
         res.status(404).send('Build output not found');
       }
     });
+    if (BASE_PREFIX) {
+      hostApp.use(BASE_PREFIX, app);
+    }
   }
 
-  const httpServer = app.listen(PORT, HOST, () => {
+  hostApp.use(globalErrorMiddleware);
+
+  const httpServer = hostApp.listen(PORT, HOST, () => {
     console.log(
-      `Smart Attendance server listening on http://${HOST}:${PORT} (adapter=${storeRef.current.adapterName}, db=${storeRef.current.databaseName})`,
+      `Smart Attendance server listening on http://${HOST}:${PORT}${BASE_PREFIX || ''} (adapter=${storeRef.current.adapterName}, db=${storeRef.current.databaseName}, basePath=${BASE_PATH})`,
     );
   });
 

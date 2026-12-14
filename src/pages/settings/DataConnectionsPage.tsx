@@ -33,6 +33,7 @@ import type {
   LiveConnectionsStatusDTO,
   Principal,
   SafeSwitchVerificationDTO,
+  SchemaDiffReportDTO,
 } from '../../types/api';
 import styles from './DataConnectionsPage.module.css';
 
@@ -107,14 +108,26 @@ function formatStepName(step: ConnectionTestStepDTO['step'], isAr: boolean): str
       return 'SELECT 1';
     case 'tx_write_rollback':
       return isAr ? 'كتابة وتراجع المعاملة' : 'TX write + rollback';
+    case 'connect':
+      return isAr ? 'الاتصال بقاعدة البيانات' : 'Connect to database';
+    case 'lock':
+      return isAr ? 'حجز قفل الترحيل' : 'Acquire migration lock';
+    case 'inspect':
+      return isAr ? 'فحص البنية الحالية' : 'Inspect database schema';
     case 'migrate':
       return isAr ? 'ترحيل البنية' : 'Migrate schema';
+    case 'baseline':
+      return isAr ? 'تسجيل خط الأساس' : 'Record schema baseline';
+    case 'adopt':
+      return isAr ? 'فحص/اعتماد البنية الحالية' : 'Inspect / adopt existing schema';
     case 'seed_copy':
       return isAr ? 'نسخ/تهيئة السجلات' : 'Copy / seed core records';
     case 'smoke_demo':
       return isAr ? 'اختبار دخول DEMO' : 'DEMO login smoke test';
     case 'smoke_tdc':
       return isAr ? 'اختبار دخول TDC' : 'TDC login smoke test';
+    case 'switch':
+      return isAr ? 'تبديل الاتصال النشط' : 'Switch active database';
     default:
       return step;
   }
@@ -172,6 +185,7 @@ export function DataConnectionsPage({ lang, user, onNavigate, onRefreshWorkspace
 
   const [dbFeedbackByItem, setDbFeedbackByItem] = useState<Partial<Record<DbAdapterKind, ItemFeedback>>>({});
   const [switchVerification, setSwitchVerification] = useState<SafeSwitchVerificationDTO | null>(null);
+  const [schemaDiffReport, setSchemaDiffReport] = useState<{ adapter: DbAdapterKind; diff: SchemaDiffReportDTO; requiresAdopt: boolean; message: string } | null>(null);
   const [dbBusy, setDbBusy] = useState(false);
   const [confirmSwitchOpen, setConfirmSwitchOpen] = useState(false);
 
@@ -447,13 +461,16 @@ export function DataConnectionsPage({ lang, user, onNavigate, onRefreshWorkspace
     }
   }
 
-  async function handleVerifyAndSwitchDatabase(adapter: DbAdapterKind) {
+  async function handleVerifyAndSwitchDatabase(adapter: DbAdapterKind, adoptExistingSchema = false) {
     setDbBusy(true);
     setDbItemFeedback(adapter, null);
     setSwitchVerification(null);
+    setSchemaDiffReport(null);
     setConfirmSwitchOpen(false);
     try {
-      const res = await api.verifyAndSwitchDatabase(buildDatabasePayloadFor(adapter));
+      const basePayload = buildDatabasePayloadFor(adapter);
+      const payload = adoptExistingSchema ? { ...basePayload, adoptExistingSchema: true } : basePayload;
+      const res = await api.verifyAndSwitchDatabase(payload);
       if (adapter === 'mongo') setMongoUri('');
       if (adapter === 'postgres') {
         setPostgresUri('');
@@ -476,10 +493,20 @@ export function DataConnectionsPage({ lang, user, onNavigate, onRefreshWorkspace
     } catch (err) {
       const apiErr = err as ApiError;
       if (apiErr.verification) setSwitchVerification(apiErr.verification);
+      const diff = apiErr.schemaDiff ?? apiErr.verification?.schemaDiff;
+      const requiresAdopt = Boolean(apiErr.requiresAdopt || apiErr.code === 'ADOPT_REQUIRED' || apiErr.verification?.requiresAdopt);
+      if (diff) {
+        setSchemaDiffReport({
+          adapter,
+          diff,
+          requiresAdopt,
+          message: apiErr.message || diff.summary,
+        });
+      }
       setDbItemFeedback(adapter, {
-        ok: false,
+        ok: requiresAdopt,
         text: apiErr.message || 'Verify and switch failed — previous database remains active.',
-        errorType: apiErr.errorType,
+        errorType: requiresAdopt ? undefined : apiErr.errorType,
         advice: apiErr.advice,
         steps: apiErr.verification?.steps,
       });
@@ -1189,6 +1216,22 @@ export function DataConnectionsPage({ lang, user, onNavigate, onRefreshWorkspace
 
       {loadError && <div className={styles.feedbackErr}>{loadError}</div>}
 
+      {(cfg?.persistence?.ephemeralWarning || cfg?.persistence?.persistent === false) && (
+        <div className={styles.warningBanner} role="alert" data-testid="ephemeral-persistence-warning">
+          <strong>
+            {isAr
+              ? 'تحذير: التخزين الدائم للإعدادات غير متاح — سيعود التطبيق إلى وضع الذاكرة بعد إعادة التشغيل.'
+              : 'Restart Persistence Warning: App will return to memory mode after a restart.'}
+          </strong>
+          <div>
+            {cfg.persistence?.advice ||
+              (isAr
+                ? 'نظام الملفات مؤقت على هذا الخادم؛ اضبط متغيرات البيئة لقاعدة البيانات حتى يستمر الاتصال بعد إعادة التشغيل.'
+                : 'The encrypted bootstrap config store cannot survive container restarts on this host. Configure database environment variables to persist connections across restarts.')}
+          </div>
+        </div>
+      )}
+
       {/* Stacked Tree Menu (Left) + Selected Connection Form (Right) */}
       <div className={styles.workspace}>
         <nav className={styles.treePanel} aria-label={isAr ? 'قائمة اتصالات البيانات' : 'Data connections tree'}>
@@ -1239,6 +1282,7 @@ export function DataConnectionsPage({ lang, user, onNavigate, onRefreshWorkspace
                           onClick={() => {
                             setSelectedItem(item.key);
                             setConfirmSwitchOpen(false);
+                            setSchemaDiffReport(null);
                           }}
                           className={`${styles.treeItemBtn} ${isSelected ? styles.treeItemSelected : ''}`}
                           data-testid={`tree-item-${item.key}`}
@@ -1847,8 +1891,92 @@ export function DataConnectionsPage({ lang, user, onNavigate, onRefreshWorkspace
 
             {renderStepsTable(selectedSteps)}
 
+            {isDbItem && schemaDiffReport && schemaDiffReport.adapter === selectedDbAdapter && (
+              <div
+                className={schemaDiffReport.requiresAdopt ? styles.warningBanner : styles.feedbackErr}
+                role="region"
+                data-testid="schema-diff-panel"
+              >
+                <div>
+                  <strong>
+                    {schemaDiffReport.requiresAdopt
+                      ? isAr
+                        ? 'تم العثور على بنية جداول متوافقة بدون خط أساس'
+                        : 'Compatible Existing Schema Detected (No Baseline Recorded)'
+                      : isAr
+                        ? 'تعارض في مقارنة البنية — تم الإيقاف دون تعديل'
+                        : 'Schema Diff Conflict — Stopped Without Changing Data'}
+                  </strong>
+                  <div>{schemaDiffReport.message}</div>
+                </div>
+                <ul className={styles.schemaDiffList}>
+                  {schemaDiffReport.diff.missingTables.length > 0 && (
+                    <li>Missing tables: {schemaDiffReport.diff.missingTables.join(', ')}</li>
+                  )}
+                  {schemaDiffReport.diff.missingColumns.length > 0 && (
+                    <li>
+                      Missing columns:{' '}
+                      {schemaDiffReport.diff.missingColumns.map((c) => `${c.table}.${c.column}`).join(', ')}
+                    </li>
+                  )}
+                  {schemaDiffReport.diff.typeMismatches.length > 0 && (
+                    <li>
+                      Type mismatches:{' '}
+                      {schemaDiffReport.diff.typeMismatches
+                        .map((m) => `${m.table}.${m.column} (expected ${m.expected}, found ${m.actual})`)
+                        .join('; ')}
+                    </li>
+                  )}
+                  {schemaDiffReport.diff.extraTables.length > 0 && (
+                    <li>Extra tables: {schemaDiffReport.diff.extraTables.join(', ')}</li>
+                  )}
+                </ul>
+                {schemaDiffReport.requiresAdopt && (
+                  <div className={styles.actionsRow}>
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={dbBusy}
+                      data-testid="adopt-existing-schema-btn"
+                      onClick={() => void handleVerifyAndSwitchDatabase(schemaDiffReport.adapter, true)}
+                    >
+                      {isAr ? 'اعتماد البنية الحالية' : 'Adopt existing schema'}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      disabled={dbBusy}
+                      onClick={() => setSchemaDiffReport(null)}
+                    >
+                      {isAr ? 'إلغاء' : 'Cancel'}
+                    </Button>
+                  </div>
+                )}
+              </div>
+            )}
+
             {isDbItem && switchVerification && (
               <div className={styles.telemetryRow}>
+                {switchVerification.caseKind && (
+                  <>
+                    <span>
+                      <strong>Case:</strong> <span className={styles.mono}>{switchVerification.caseKind}</span>
+                    </span>
+                    <span>·</span>
+                  </>
+                )}
+                {switchVerification.baseline && (
+                  <>
+                    <span>
+                      <strong>Baseline:</strong>{' '}
+                      <span className={styles.mono}>
+                        v{switchVerification.baseline.version} ({switchVerification.baseline.checksum.slice(0, 10)}…)
+                      </span>
+                    </span>
+                    <span>·</span>
+                  </>
+                )}
                 <span>
                   <strong>DEMO smoke test:</strong> {switchVerification.smokeTest.demo.ok ? 'PASS' : 'FAIL'} (
                   {switchVerification.smokeTest.demo.durationMs}ms)
@@ -2225,7 +2353,27 @@ export function DataConnectionsPage({ lang, user, onNavigate, onRefreshWorkspace
                   <Table
                     tableId="data-conn-login-timings"
                     userId={user.userId}
-                    rows={diagReport.loginTimings.slice(0, 15).map((entry, idx) => ({ ...entry, _rowKey: `${entry.recordedAtUtc}-${idx}` }))}
+                    rows={(diagReport.loginTimings || []).slice(0, 15).map((entry, idx) => {
+                      const flat = entry as unknown as Partial<Record<
+                        'rateLimitMs' | 'companyLookupMs' | 'userQueryMs' | 'passwordCheckMs' | 'onboardingCheckMs' | 'sessionCreateMs' | 'auditWriteMs',
+                        number
+                      >> & { timestampUtc?: string };
+                      return {
+                        ...entry,
+                        recordedAtUtc: entry.recordedAtUtc || flat.timestampUtc || '',
+                        route: entry.route || 'web',
+                        steps: entry.steps ?? {
+                          rateLimitMs: flat.rateLimitMs ?? 0,
+                          companyLookupMs: flat.companyLookupMs ?? 0,
+                          userQueryMs: flat.userQueryMs ?? 0,
+                          passwordCheckMs: flat.passwordCheckMs ?? 0,
+                          onboardingCheckMs: flat.onboardingCheckMs ?? 0,
+                          sessionCreateMs: flat.sessionCreateMs ?? 0,
+                          auditWriteMs: flat.auditWriteMs ?? 0,
+                        },
+                        _rowKey: `${entry.recordedAtUtc || flat.timestampUtc || 'row'}-${idx}`,
+                      };
+                    })}
                     rowKey={(entry) => entry._rowKey}
                     emptyText={
                       isAr
@@ -2235,13 +2383,13 @@ export function DataConnectionsPage({ lang, user, onNavigate, onRefreshWorkspace
                     columns={[
                       { key: 'route', header: 'Route', sortType: 'text', filterType: 'text', sortValue: (e) => e.route, filterValue: (e) => e.route, render: (e) => <span className={styles.mono}>{e.route}</span> },
                       { key: 'outcome', header: 'Outcome', sortType: 'text', filterType: 'select', sortValue: (e) => e.outcome, filterValue: (e) => e.outcome, render: (e) => <span className={styles.mono}>{e.outcome}</span> },
-                      { key: 'totalMs', header: 'Total', numeric: true, sortType: 'number', filterType: 'text', sortValue: (e) => e.totalMs, filterValue: (e) => String(e.totalMs), render: (e) => <span className={styles.mono}>{e.totalMs} ms</span> },
-                      { key: 'rateLimitMs', header: 'RateLimit', numeric: true, sortType: 'number', filterType: 'text', sortValue: (e) => e.steps.rateLimitMs, render: (e) => <span className={styles.mono}>{e.steps.rateLimitMs} ms</span> },
-                      { key: 'companyLookupMs', header: 'Company', numeric: true, sortType: 'number', filterType: 'text', sortValue: (e) => e.steps.companyLookupMs, render: (e) => <span className={styles.mono}>{e.steps.companyLookupMs} ms</span> },
-                      { key: 'userQueryMs', header: 'User', numeric: true, sortType: 'number', filterType: 'text', sortValue: (e) => e.steps.userQueryMs, render: (e) => <span className={styles.mono}>{e.steps.userQueryMs} ms</span> },
-                      { key: 'passwordCheckMs', header: 'Pwd', numeric: true, sortType: 'number', filterType: 'text', sortValue: (e) => e.steps.passwordCheckMs, render: (e) => <span className={styles.mono}>{e.steps.passwordCheckMs} ms</span> },
-                      { key: 'sessionCreateMs', header: 'Session', numeric: true, sortType: 'number', filterType: 'text', sortValue: (e) => e.steps.sessionCreateMs, render: (e) => <span className={styles.mono}>{e.steps.sessionCreateMs} ms</span> },
-                      { key: 'auditWriteMs', header: 'Audit', numeric: true, sortType: 'number', filterType: 'text', sortValue: (e) => e.steps.auditWriteMs, render: (e) => <span className={styles.mono}>{e.steps.auditWriteMs} ms</span> },
+                      { key: 'totalMs', header: 'Total', numeric: true, sortType: 'number', filterType: 'text', sortValue: (e) => e.totalMs ?? 0, filterValue: (e) => String(e.totalMs ?? 0), render: (e) => <span className={styles.mono}>{e.totalMs ?? 0} ms</span> },
+                      { key: 'rateLimitMs', header: 'RateLimit', numeric: true, sortType: 'number', filterType: 'text', sortValue: (e) => e.steps?.rateLimitMs ?? 0, render: (e) => <span className={styles.mono}>{e.steps?.rateLimitMs ?? 0} ms</span> },
+                      { key: 'companyLookupMs', header: 'Company', numeric: true, sortType: 'number', filterType: 'text', sortValue: (e) => e.steps?.companyLookupMs ?? 0, render: (e) => <span className={styles.mono}>{e.steps?.companyLookupMs ?? 0} ms</span> },
+                      { key: 'userQueryMs', header: 'User', numeric: true, sortType: 'number', filterType: 'text', sortValue: (e) => e.steps?.userQueryMs ?? 0, render: (e) => <span className={styles.mono}>{e.steps?.userQueryMs ?? 0} ms</span> },
+                      { key: 'passwordCheckMs', header: 'Pwd', numeric: true, sortType: 'number', filterType: 'text', sortValue: (e) => e.steps?.passwordCheckMs ?? 0, render: (e) => <span className={styles.mono}>{e.steps?.passwordCheckMs ?? 0} ms</span> },
+                      { key: 'sessionCreateMs', header: 'Session', numeric: true, sortType: 'number', filterType: 'text', sortValue: (e) => e.steps?.sessionCreateMs ?? 0, render: (e) => <span className={styles.mono}>{e.steps?.sessionCreateMs ?? 0} ms</span> },
+                      { key: 'auditWriteMs', header: 'Audit', numeric: true, sortType: 'number', filterType: 'text', sortValue: (e) => e.steps?.auditWriteMs ?? 0, render: (e) => <span className={styles.mono}>{e.steps?.auditWriteMs ?? 0} ms</span> },
                       { key: 'sessionBackend', header: 'Backend', sortType: 'text', filterType: 'select', sortValue: (e) => e.sessionBackend, filterValue: (e) => e.sessionBackend, render: (e) => <span className={styles.mono}>{e.sessionBackend}</span> },
                     ]}
                   />

@@ -16,3 +16,8 @@ mobile/dist/*.apk
 server/downloads/*.zip
 .smart-attendance*
 data/
+dist-server/
+deploy/dist/
+deploy/staging/
+web-app/*.zip
+!web-app/README.txt

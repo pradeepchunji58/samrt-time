@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Building2 } from 'lucide-react';
+import { resolveServerUrl } from '../config/runtime';
 import styles from './CompanyLogo.module.css';
 
 interface CompanyLogoBrand {
@@ -24,7 +25,8 @@ function getInitials(name?: string): string {
 }
 
 export function CompanyLogo({ company, previewSrc, size = 'md', className }: CompanyLogoProps) {
-  const src = previewSrc || company?.logoUrl || company?.logoDataUrl || '';
+  const rawSrc = previewSrc || company?.logoUrl || company?.logoDataUrl || '';
+  const src = rawSrc ? resolveServerUrl(rawSrc) : '';
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
 
   useEffect(() => {

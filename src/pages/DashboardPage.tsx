@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ChangeEvent } from 'react';
 import { api, type ApiError } from '../api/client';
+import { apiUrl } from '../config/runtime';
 import { EmployeeAvatar } from '../components/EmployeeAvatar';
 import { MapView } from '../components/MapView';
 import { Button } from '../components/ui/Button';
@@ -115,7 +116,7 @@ export function DashboardPage({ lang, user, workSites, employees, attendance, lo
     let es: EventSource | null = null;
     try {
       if (typeof EventSource !== 'undefined') {
-        es = new EventSource('/api/v1/monitoring/stream', { withCredentials: true });
+        es = new EventSource(apiUrl('/monitoring/stream'), { withCredentials: true });
         es.onmessage = () => {
           void loadOverview();
         };
@@ -317,13 +318,17 @@ export function DashboardPage({ lang, user, workSites, employees, attendance, lo
               label={t.selectWorkSite}
               value={activeProject?.id || ''}
               onChange={(e) => handleProjectChange(e.target.value)}
-              disabled={Boolean(openSession)}
+              disabled={Boolean(openSession) || selectableProjects.length === 0}
             >
-              {selectableProjects.map((ws) => (
-                <option key={ws.id} value={ws.id}>
-                  {ws.name} ({ws.siteType === 'remote_area' ? t.remoteNoBiometric : t.officeGeofence})
-                </option>
-              ))}
+              {selectableProjects.length === 0 ? (
+                <option value="">{lang === 'ar' ? 'لا توجد مشاريع بعد' : 'No projects yet'}</option>
+              ) : (
+                selectableProjects.map((ws) => (
+                  <option key={ws.id} value={ws.id}>
+                    {ws.name} ({ws.siteType === 'remote_area' ? t.remoteNoBiometric : t.officeGeofence})
+                  </option>
+                ))
+              )}
             </SelectField>
 
             <div className={styles.sourceReadonlyRow}>
@@ -427,7 +432,9 @@ export function DashboardPage({ lang, user, workSites, employees, attendance, lo
             />
           ) : (
             <div style={{ padding: 24, fontSize: 13, color: 'var(--color-text-muted)' }}>
-              No assigned project zones available.
+              {lang === 'ar'
+                ? 'لا توجد مشاريع بعد. أضف مشروعك الأول من الإعدادات > مواقع العمل لعرض النطاقات الجغرافية.'
+                : 'No projects yet. Add your first project in Settings > Work sites & geofences to view site zones.'}
             </div>
           )}
         </Card>

@@ -1926,7 +1926,7 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
         store.listAssets(cid),
       ]);
       const allowedProjects = getAllowedProjectIds(p, employees);
-      if (allowedProjects && (!projectId || !allowedProjects.has(projectId))) {
+      if (allowedProjects && sites.length > 0 && projectId && !allowedProjects.has(projectId)) {
         res.status(403).json({ error: 'Project must belong to your assigned projects', code: 'PROJECT_FORBIDDEN' });
         return;
       }
@@ -2453,7 +2453,19 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
       const issueDate = matching.reduce((d, c) => (c.deployDate > d ? c.deployDate : d), matching[0].deployDate);
       const secMatch = matching.find((c) => c.secondaryEmployeeName || c.secondaryContractorName);
 
-      const basePublicUrl = `${req.protocol}://${req.get('host') || 'localhost'}`;
+      const reqOrigin = `${req.protocol}://${req.get('host') || 'localhost'}`;
+      const configuredPublic = ctx.serverConfig?.getPublicAppUrl(reqOrigin) || reqOrigin;
+      const rawBp = String(process.env.BASE_PATH || '/').trim();
+      const bpPrefix = rawBp && rawBp !== '/' ? `/${rawBp.replace(/^\/+|\/+$/g, '')}` : '';
+      let basePublicUrl = configuredPublic.replace(/\/+$/, '');
+      try {
+        const u = new URL(configuredPublic);
+        if ((!u.pathname || u.pathname === '/') && bpPrefix) {
+          basePublicUrl = `${u.origin}${bpPrefix}`;
+        }
+      } catch {
+        // use configuredPublic fallback
+      }
       const lines = matching.map((cu) => {
         const asset = assetMap.get(cu.assetId);
         const flags = asset ? computeAssetFlags(asset, config, catMap.get(asset.categoryKey)) : null;
@@ -2469,7 +2481,7 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
           value: canViewValue && flags ? flags.totalCostValue : undefined,
           remarks: [cu.remarks, cu.note, cu.accessories].filter(Boolean).join(' · '),
           status: asset?.status || cu.status,
-          qrUrl: asset?.qrToken ? `${basePublicUrl}/a/${encodeURIComponent(asset.qrToken)}` : cu.assetTag,
+          qrUrl: asset?.qrToken ? `${basePublicUrl}/qr/asset/${encodeURIComponent(asset.qrToken)}` : cu.assetTag,
         };
       });
 
@@ -2488,7 +2500,7 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
         issueDate,
         titleEn: config.handoverTemplate.headerTitleEn,
         titleAr: config.handoverTemplate.headerTitleAr,
-        projectName: siteMap.get(matching[0].projectId)?.name || matching[0].projectName,
+        projectName: siteMap.get(matching[0].projectId)?.name || matching[0].projectName || 'No project',
         locationName: matching[0].locationId ? locMap.get(matching[0].locationId)?.name : matching[0].locationName,
         custodian: {
           fullName: canViewCustodian ? primEmp?.fullName || matching[0].primaryEmployeeName : 'Restricted',
@@ -2497,7 +2509,7 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
           department: primEmp?.department,
           jobTitle: primEmp?.jobTitle,
           iqamaNumber: iqamaPlain,
-          projectName: matching[0].projectName,
+          projectName: siteMap.get(matching[0].projectId)?.name || matching[0].projectName || 'No project',
         },
         secondaryCustodian: secMatch
           ? {
@@ -2582,8 +2594,8 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
       const locationId = String(b.locationId || '').trim();
       const deployDate = String(b.deployDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
 
-      if (!assetIds.length || !primaryEmployeeId || !projectId) {
-        res.status(400).json({ error: 'Select at least one asset, a primary TDC custodian, and a project', code: 'VALIDATION_ERROR' });
+      if (!assetIds.length || !primaryEmployeeId) {
+        res.status(400).json({ error: 'Select at least one asset and a primary TDC custodian', code: 'VALIDATION_ERROR' });
         return;
       }
 
@@ -2597,16 +2609,16 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
       ]);
 
       const allowedProjects = getAllowedProjectIds(p, employees);
-      if (allowedProjects && !allowedProjects.has(projectId)) {
+      if (projectId && allowedProjects && !allowedProjects.has(projectId)) {
         res.status(403).json({ error: 'Cannot deploy to an unassigned project', code: 'PROJECT_FORBIDDEN' });
         return;
       }
-      const site = sites.find((s) => s.id === projectId);
-      if (!site) {
+      const site = projectId ? sites.find((s) => s.id === projectId) : undefined;
+      if (projectId && !site) {
         res.status(400).json({ error: 'Selected project not found', code: 'INVALID_PROJECT' });
         return;
       }
-      const loc = locationId ? locations.find((l) => l.id === locationId && l.projectId === projectId) : undefined;
+      const loc = locationId && projectId ? locations.find((l) => l.id === locationId && l.projectId === projectId) : undefined;
       if (locationId && !loc) {
         res.status(400).json({ error: 'Location does not belong to selected project', code: 'INVALID_LOCATION' });
         return;
@@ -2694,7 +2706,7 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
         company,
         config,
         primaryEmployeeId: primaryEmp.id,
-        projectCode: site.code,
+        projectCode: site?.code,
       });
       config.nextHandoverSeq = rev.nextSeq;
       await store.saveAssetConfig(config);
@@ -2729,8 +2741,8 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
                   : {}),
               }
             : {}),
-          projectId: site.id,
-          projectName: site.name,
+          projectId: site?.id || '',
+          projectName: site?.name || 'No project',
           ...(loc ? { locationId: loc.id, locationName: loc.name } : {}),
           deployDate,
           ...(typeof b.accessories === 'string' && b.accessories.trim() ? { accessories: b.accessories.trim() } : {}),
@@ -2747,7 +2759,7 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
 
         const prevStatus = asset.status;
         asset.status = 'Deployed';
-        asset.projectId = site.id;
+        asset.projectId = site?.id || '';
         asset.locationId = loc?.id || '';
         asset.hasCustodyHistory = true;
         asset.activeCustodyId = custody.id;
@@ -2776,7 +2788,7 @@ export function createAssetsRouter(deps: AssetsRouterDeps): express.Router {
           actorUserId: p.userId,
           actorName: p.fullName,
           actorRole: p.role,
-          meta: { handoverNumber: rev.handoverNumber, baseFormNumber: rev.baseFormNumber, revisionNumber: rev.revisionNumber, projectId: site.id },
+          meta: { handoverNumber: rev.handoverNumber, baseFormNumber: rev.baseFormNumber, revisionNumber: rev.revisionNumber, projectId: site?.id || '' },
         });
       }
 

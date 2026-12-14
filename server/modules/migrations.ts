@@ -738,6 +738,171 @@ export const C2_MENU_RBAC_MIGRATION_1_7_0: MigrationDefinition = {
   },
 };
 
+const H1_LEGACY_DEFAULT_COMPANY_NAMES = new Set([
+  'tdc',
+  'yanbu',
+  'tdc yanbu',
+  'tdc yanbu project',
+  'workspace hq',
+  'workspace',
+]);
+
+async function inspectOldDefaultTdcProject(store: DataStore, companyId: string) {
+  const sites = await store.listWorkSites(companyId);
+  const candidates = sites.filter(
+    (s) =>
+      (s.code && s.code.toUpperCase() === 'YNB-01') ||
+      s.name.trim().toLowerCase() === 'tdc yanbu project',
+  );
+  if (candidates.length === 0) return [];
+  const [employees, attendance, assets, custodies, locations] = await Promise.all([
+    store.listEmployees(companyId, '', '').catch(() => []),
+    store.listAttendance(companyId).catch(() => []),
+    store.listAssets(companyId).catch(() => []),
+    store.listAssetCustodies(companyId).catch(() => []),
+    store.listProjectLocations(companyId).catch(() => []),
+  ]);
+  const out: Array<{ id: string; name: string; canDelete: boolean; referenceCount: number }> = [];
+  for (const site of candidates) {
+    let refs = 0;
+    for (const e of employees) {
+      if (e.workSiteId === site.id || (Array.isArray(e.assignedProjectIds) && e.assignedProjectIds.includes(site.id))) {
+        refs++;
+      }
+    }
+    for (const a of attendance) {
+      if (a.workSiteId === site.id) refs++;
+    }
+    for (const ast of assets) {
+      if (ast.projectId === site.id) refs++;
+    }
+    for (const cu of custodies) {
+      if (cu.projectId === site.id) refs++;
+    }
+    for (const loc of locations) {
+      if (loc.projectId === site.id) refs++;
+    }
+    out.push({ id: site.id, name: site.name, canDelete: refs === 0, referenceCount: refs });
+  }
+  return out;
+}
+
+export const H1_DEFAULTS_AND_PROJECTS_MIGRATION_1_5_0: MigrationDefinition = {
+  id: '0009_h1_defaults_and_projects_1_5_0',
+  version: '1.5.0',
+  name: 'h1_default_company_name_and_unreferenced_project_cleanup',
+  description: 'Renames unedited legacy default TDC company names to "TDC Head Office" and removes unused legacy default TDC project only if zero records reference it.',
+  batchSize: 100,
+  sourceDigestSeed: 'h1-defaults-projects-safe-migration-v1',
+  async dryRun({ store }) {
+    const companies = await readCompaniesRows(store);
+    const renames: string[] = [];
+    const projectDeletes: string[] = [];
+    const sampleIds: string[] = [];
+    for (const c of companies) {
+      const code = String(c.code || '').toUpperCase();
+      const slug = String(c.slug || '').toLowerCase();
+      const isTdcDefaultTenant = !c.isDemo && (code === 'TDC' || slug === 'tdc');
+      const curName = String(c.name || '').trim();
+      if (isTdcDefaultTenant && H1_LEGACY_DEFAULT_COMPANY_NAMES.has(curName.toLowerCase())) {
+        renames.push(`${curName} -> TDC Head Office`);
+        sampleIds.push(String(c.id || ''));
+      }
+      if (isTdcDefaultTenant && c.id) {
+        const oldProjects = await inspectOldDefaultTdcProject(store, String(c.id));
+        for (const p of oldProjects) {
+          if (p.canDelete) {
+            projectDeletes.push(`Delete unreferenced "${p.name}" (${p.id})`);
+            sampleIds.push(p.id);
+          }
+        }
+      }
+    }
+    const affectedCount = renames.length + projectDeletes.length;
+    return {
+      affectedCount,
+      summary: `Would rename ${renames.length} unedited default company name(s) and delete ${projectDeletes.length} unreferenced legacy default project(s).`,
+      details: [...renames, ...projectDeletes, 'Custom company names and referenced projects are preserved untouched.'],
+      sampleIds: sampleIds.slice(0, 5),
+    };
+  },
+  async up({ store }) {
+    const companies = await readCompaniesRows(store);
+    const updatedCompanies: Record<string, unknown>[] = [];
+    const logs: string[] = [];
+    for (const c of companies) {
+      const code = String(c.code || '').toUpperCase();
+      const slug = String(c.slug || '').toLowerCase();
+      const isTdcDefaultTenant = !c.isDemo && (code === 'TDC' || slug === 'tdc');
+      const curName = String(c.name || '').trim();
+      if (isTdcDefaultTenant && H1_LEGACY_DEFAULT_COMPANY_NAMES.has(curName.toLowerCase())) {
+        const curNameAr = String(c.nameAr || '').trim();
+        const nextNameAr =
+          !curNameAr || curNameAr === 'تي دي سي' || curNameAr === 'ينبع'
+            ? 'المقر الرئيسي لـ TDC'
+            : curNameAr;
+        updatedCompanies.push({
+          ...c,
+          _h1PrevDefaultName: curName,
+          _h1PrevDefaultNameAr: curNameAr || undefined,
+          name: 'TDC Head Office',
+          nameAr: nextNameAr,
+          ...(typeof c.address === 'string' && c.address.toLowerCase().includes('yanbu')
+            ? { address: 'Olaya District, Riyadh, Saudi Arabia' }
+            : {}),
+        });
+        logs.push(`Renamed unedited legacy default company "${curName}" -> "TDC Head Office"`);
+      }
+      if (isTdcDefaultTenant && c.id) {
+        const oldProjects = await inspectOldDefaultTdcProject(store, String(c.id));
+        for (const p of oldProjects) {
+          if (p.canDelete) {
+            await store.deleteWorkSite(String(c.id), p.id);
+            logs.push(`Deleted unreferenced legacy default project "${p.name}" (${p.id})`);
+          } else {
+            logs.push(`Kept legacy project "${p.name}" (${p.id}) because ${p.referenceCount} record(s) reference it`);
+          }
+        }
+      }
+    }
+    if (updatedCompanies.length > 0) {
+      await store.importCollectionRecords('companies', updatedCompanies, { mode: 'merge' });
+    }
+    return {
+      processedCount: companies.length,
+      totalCount: companies.length,
+      done: true,
+      log: logs.length > 0 ? logs : ['No unedited default company names or unreferenced legacy default projects needed updates'],
+    };
+  },
+  async down({ store }) {
+    const companies = await readCompaniesRows(store);
+    const reverted: Record<string, unknown>[] = [];
+    for (const c of companies) {
+      const prevName = (c as Record<string, unknown>)._h1PrevDefaultName;
+      if (typeof prevName === 'string' && c.name === 'TDC Head Office') {
+        const copy = { ...c };
+        copy.name = prevName;
+        if (typeof (copy as Record<string, unknown>)._h1PrevDefaultNameAr === 'string') {
+          copy.nameAr = (copy as Record<string, unknown>)._h1PrevDefaultNameAr;
+        }
+        delete copy._h1PrevDefaultName;
+        delete copy._h1PrevDefaultNameAr;
+        reverted.push(copy);
+      }
+    }
+    if (reverted.length > 0) {
+      await store.importCollectionRecords('companies', reverted, { mode: 'merge' });
+    }
+    return {
+      processedCount: companies.length,
+      totalCount: companies.length,
+      done: true,
+      log: [`Reverted ${reverted.length} default company rename(s)`],
+    };
+  },
+};
+
 export function buildBuiltinMigrations(): MigrationDefinition[] {
   return [
     BASELINE_MIGRATION_1_0_0,
@@ -748,6 +913,7 @@ export function buildBuiltinMigrations(): MigrationDefinition[] {
     DOCUMENT_VAULT_MIGRATION_1_5_0,
     ASSETS_MODULE_MIGRATION_1_6_0,
     C2_MENU_RBAC_MIGRATION_1_7_0,
+    H1_DEFAULTS_AND_PROJECTS_MIGRATION_1_5_0,
   ];
 }
 
@@ -1042,6 +1208,7 @@ export class MigrationRunner {
     targetVersion?: string;
     extraMigrations?: MigrationDefinition[];
     ownerId?: string;
+    skipLock?: boolean;
     maxBatchesPerMigration?: number;
     beforeMutate?: () => Promise<void>;
     onProgress?: (ev: MigrationProgressEvent) => void;
@@ -1073,11 +1240,14 @@ export class MigrationRunner {
     }
 
     const owner = options.ownerId || `runner-${process.pid}-${crypto.randomUUID()}`;
-    const locked = await this.store.acquireMigrationLock(this.lockId, owner, 5 * 60_000);
-    if (!locked) {
-      const err = new Error('Another migration process currently holds the schema migration lock.') as Error & { code?: string };
-      err.code = 'MIGRATION_LOCKED';
-      throw err;
+    const shouldLock = !options.skipLock;
+    if (shouldLock) {
+      const locked = await this.store.acquireMigrationLock(this.lockId, owner, 5 * 60_000);
+      if (!locked) {
+        const err = new Error('Another migration process currently holds the schema migration lock.') as Error & { code?: string };
+        err.code = 'MIGRATION_LOCKED';
+        throw err;
+      }
     }
 
     let appliedCount = 0;
@@ -1232,7 +1402,9 @@ export class MigrationRunner {
         dryRunReports: [],
       };
     } finally {
-      await this.store.releaseMigrationLock(this.lockId, owner);
+      if (shouldLock) {
+        await this.store.releaseMigrationLock(this.lockId, owner);
+      }
     }
   }
 

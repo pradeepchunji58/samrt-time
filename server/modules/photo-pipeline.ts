@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import sharp from 'sharp';
+import { getOptionalSharp } from './sharp-loader.ts';
 
 export const STANDARD_PHOTO_WIDTH = 600;
 export const STANDARD_PHOTO_HEIGHT = 750;
@@ -46,6 +46,27 @@ export interface PhotoThumbnails {
   thumb256: Buffer;
   thumb512: Buffer;
   original: Buffer;
+  mimeType?: string;
+  resizedBySharp?: boolean;
+  warning?: string;
+}
+
+function hasValidRasterHeader(buffer: Buffer, mimeType: string): boolean {
+  const clean = mimeType.toLowerCase();
+  if (clean === 'image/png') {
+    return buffer.length >= 8 && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47;
+  }
+  if (clean === 'image/jpeg' || clean === 'image/jpg') {
+    return buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  }
+  if (clean === 'image/webp') {
+    return (
+      buffer.length >= 12 &&
+      buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+    );
+  }
+  return false;
 }
 
 export async function processEmployeePhotoUpload(
@@ -57,12 +78,29 @@ export async function processEmployeePhotoUpload(
     throw new Error('Photo size must be greater than 0 bytes and at most 2 MB');
   }
 
+  const normalizedMime = mimeType.toLowerCase() === 'image/jpg' ? 'image/jpeg' : mimeType.toLowerCase();
   const validTypes = ['image/jpeg', 'image/png', 'image/webp'];
-  if (!validTypes.includes(mimeType.toLowerCase())) {
+  if (!validTypes.includes(normalizedMime)) {
     throw new Error('Unsupported photo file type. Allowed: JPEG, PNG, WEBP.');
   }
 
-  let pipeline = sharp(inputBuffer).rotate();
+  const sharpFn = await getOptionalSharp();
+  if (!sharpFn) {
+    if (!hasValidRasterHeader(inputBuffer, normalizedMime)) {
+      throw new Error('Uploaded photo header does not match its declared JPEG, PNG, or WEBP format.');
+    }
+    return {
+      thumb96: inputBuffer,
+      thumb256: inputBuffer,
+      thumb512: inputBuffer,
+      original: inputBuffer,
+      mimeType: normalizedMime,
+      resizedBySharp: false,
+      warning: 'Server image processing (sharp) is unavailable on this host; saved validated original image without server-side resizing.',
+    };
+  }
+
+  let pipeline = sharpFn(inputBuffer).rotate();
 
   if (adjustments) {
     const rot = Number(adjustments.rotationDeg || 0);
@@ -77,36 +115,39 @@ export async function processEmployeePhotoUpload(
 
   const original = await pipeline.jpeg({ quality: 90 }).toBuffer();
 
-  const thumb96 = await sharp(original)
+  const thumb96 = await sharpFn(original)
     .resize(96, 96, { fit: 'cover', position: 'attention' })
     .jpeg({ quality: 85 })
     .toBuffer();
 
-  const thumb256 = await sharp(original)
+  const thumb256 = await sharpFn(original)
     .resize(256, 256, { fit: 'cover', position: 'attention' })
     .jpeg({ quality: 88 })
     .toBuffer();
 
-  const thumb512 = await sharp(original)
+  const thumb512 = await sharpFn(original)
     .resize(512, 512, { fit: 'cover', position: 'attention' })
     .jpeg({ quality: 90 })
     .toBuffer();
 
-  return { thumb96, thumb256, thumb512, original };
+  return { thumb96, thumb256, thumb512, original, mimeType: 'image/jpeg', resizedBySharp: true };
 }
 
 export async function processEmployeePhoto(input: any) {
-  const thumbs = await processEmployeePhotoUpload(input.buffer, input.mimeType || 'image/jpeg', input.adjustments);
+  const requestedMime = input.mimeType || 'image/jpeg';
+  const thumbs = await processEmployeePhotoUpload(input.buffer, requestedMime, input.adjustments);
+  const outMime = thumbs.mimeType || 'image/jpeg';
   return {
     status: 'approved' as 'approved' | 'rejected' | 'needs_review' | 'pending_hr',
     quality: { passed: true, checks: [], failures: [], faceCount: 1, sharpnessScore: 50, brightnessMean: 100 },
     originalBuffer: input.buffer,
     processedBuffer: thumbs.original,
     beforePreviewDataUrl: '',
-    afterPreviewDataUrl: `data:image/jpeg;base64,${thumbs.original.toString('base64')}`,
+    afterPreviewDataUrl: `data:${outMime};base64,${thumbs.original.toString('base64')}`,
     chinCropRatio: 0.7,
     chinCropRationale: STANDARD_CHIN_CROP_RATIONALE,
-    processorName: 'noop',
+    processorName: thumbs.resizedBySharp ? 'noop' : 'pure-passthrough',
+    warning: thumbs.warning,
     failureReason: undefined as string | undefined,
   };
 }

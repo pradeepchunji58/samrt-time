@@ -745,3 +745,13 @@
   white-space: pre-wrap;
   word-break: break-all;
 }
+
+.schemaDiffList {
+  margin: 4px 0 0;
+  padding-inline-start: 18px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}

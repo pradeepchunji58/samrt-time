@@ -7,7 +7,7 @@ import { assetBadgeStyle, downloadTextFile, formatDateShort, formatMoney, warran
 import styles from '../../components/assets/assets.module.css';
 import { Button } from '../../components/ui/Button';
 import { SelectField } from '../../components/ui/Input';
-import { Table } from '../../components/ui/Table';
+import { Table, type Column } from '../../components/ui/Table';
 import { Tabs } from '../../components/ui/Tabs';
 import type { Lang } from '../../i18n/translations';
 import type { AssetValuationReportDTO, Company, Principal, ProjectLocationDTO, WorkSite } from '../../types/api';
@@ -513,7 +513,7 @@ export function AssetsValuationReportPage({ lang, user, company, workSites, onNa
                           render: (r: (typeof report.missingDocs)[number]) => formatMoney(r.totalValue),
                         },
                       ]
-                    : []),
+                    : ([] as Column<(typeof report.missingDocs)[number]>[])),
                 ]}
                 rows={report.missingDocs}
                 rowKey={(r) => r.assetId}

@@ -2,9 +2,15 @@ import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { FieldCipher } from './crypto.ts';
 import type { ConnectionFailureType, ConnectionTestStep } from './modules/cache.ts';
+import {
+  composePublicAppUrl,
+  getBasePrefix,
+  normalizeBasePath,
+} from '../shared/base-path.ts';
 
 export type DbAdapterKind = 'memory' | 'mongo' | 'mysql' | 'postgres';
 
@@ -34,6 +40,28 @@ export interface ItemCheckHistoryEntry {
 }
 
 export const DEFAULT_PUBLIC_APP_URL = 'https://tdc-work.ai.studio';
+
+export function getConfiguredBasePath(): string {
+  return normalizeBasePath(process.env.BASE_PATH);
+}
+
+export function getConfiguredBasePrefix(): string {
+  return getBasePrefix(getConfiguredBasePath());
+}
+
+export function composeRoutePublicUrl(
+  basePublicUrl: string,
+  routePath: string,
+  basePath = getConfiguredBasePath(),
+): string {
+  const composedBase = composePublicAppUrl(basePublicUrl, basePath) || basePublicUrl.replace(/\/+$/, '');
+  const cleanRoute = String(routePath || '/').trim();
+  if (!cleanRoute || cleanRoute === '/') {
+    return `${composedBase}/`;
+  }
+  const suffix = cleanRoute.startsWith('/') ? cleanRoute : `/${cleanRoute}`;
+  return `${composedBase}${suffix}`;
+}
 
 export interface MobilePackageInfo {
   releaseId?: string;
@@ -151,6 +179,12 @@ export interface PublicServerConfigStatus {
     redis: boolean;
     googleSheets: boolean;
   };
+  persistence?: {
+    persistent: boolean;
+    mode: 'encrypted_file' | 'env_only' | 'ephemeral';
+    configPath: string;
+    warning?: string;
+  };
   lastTests: {
     database?: ConnectionTestTelemetry;
     redis?: ConnectionTestTelemetry;
@@ -165,14 +199,28 @@ export function loadOrCreateServerKey(envKey: string | undefined, keyFilePath: s
     return Buffer.from(envKey.trim(), 'utf8');
   }
   const abs = path.resolve(process.cwd(), keyFilePath);
-  if (fs.existsSync(abs)) {
-    const raw = fs.readFileSync(abs, 'utf8').trim();
-    if (raw.length >= 32) {
-      return Buffer.from(raw, 'hex');
+  const tmpAbs = path.join(os.tmpdir(), path.basename(keyFilePath));
+  for (const candidate of [abs, tmpAbs]) {
+    try {
+      if (fs.existsSync(candidate)) {
+        const raw = fs.readFileSync(candidate, 'utf8').trim();
+        if (raw.length >= 32) {
+          return Buffer.from(raw, 'hex');
+        }
+      }
+    } catch {
+      // Try next location
     }
   }
   const generated = crypto.randomBytes(32);
-  fs.writeFileSync(abs, generated.toString('hex'), { mode: 0o600 });
+  for (const candidate of [abs, tmpAbs]) {
+    try {
+      fs.writeFileSync(candidate, generated.toString('hex'), { mode: 0o600 });
+      return generated;
+    } catch {
+      // Fall back to tmp or ephemeral memory key in read-only containers
+    }
+  }
   return generated;
 }
 
@@ -219,17 +267,60 @@ export async function isBlockedExternalHost(host: string): Promise<boolean> {
   }
 }
 
+export function detectDatabaseScheme(rawUrl: string): DbAdapterKind | null {
+  const s = (rawUrl || '').trim().toLowerCase();
+  if (s.startsWith('mysql://') || s.startsWith('mysql2://')) return 'mysql';
+  if (s.startsWith('postgres://') || s.startsWith('postgresql://')) return 'postgres';
+  if (s.startsWith('mongodb://') || s.startsWith('mongodb+srv://')) return 'mongo';
+  return null;
+}
+
+export function parseMysqlConnectionUrl(rawUrl: string): {
+  host: string;
+  port: number;
+  database: string;
+  user: string;
+  password: string;
+  tls: boolean;
+} | null {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return null;
+  try {
+    const normalized = trimmed.startsWith('mysql2://') ? `mysql://${trimmed.slice(9)}` : trimmed;
+    const parsed = new URL(normalized);
+    if (!parsed.protocol.startsWith('mysql')) return null;
+    const sslParam = (parsed.searchParams.get('ssl') || parsed.searchParams.get('ssl-mode') || '').toLowerCase();
+    const tls = sslParam === 'true' || sslParam === '1' || sslParam === 'required' || sslParam === 'verify_ca' || sslParam === 'verify_identity';
+    return {
+      host: parsed.hostname || '',
+      port: Number(parsed.port || 3306) || 3306,
+      database: parsed.pathname ? decodeURIComponent(parsed.pathname.replace(/^\/+/, '')) : '',
+      user: decodeURIComponent(parsed.username || ''),
+      password: decodeURIComponent(parsed.password || ''),
+      tls,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function detectEnvAdapter(): DbAdapterKind {
   const envAdapter = process.env.DB_ADAPTER?.trim().toLowerCase();
   if (envAdapter === 'postgres' || envAdapter === 'postgresql') return 'postgres';
   if (envAdapter === 'mysql' || envAdapter === 'mongo' || envAdapter === 'memory') {
     return envAdapter;
   }
-  if (process.env.POSTGRES_HOST?.trim() || process.env.POSTGRES_URI?.trim() || process.env.DATABASE_URL?.trim()) {
+  const dbUrl = process.env.DATABASE_URL?.trim() || '';
+  if (dbUrl) {
+    const scheme = detectDatabaseScheme(dbUrl);
+    if (scheme) return scheme;
     return 'postgres';
   }
-  if (process.env.MYSQL_HOST?.trim() || process.env.MYSQL_URI?.trim()) {
+  if (process.env.MYSQL_HOST?.trim() || process.env.MYSQL_URI?.trim() || process.env.MYSQL_URL?.trim()) {
     return 'mysql';
+  }
+  if (process.env.POSTGRES_HOST?.trim() || process.env.POSTGRES_URI?.trim()) {
+    return 'postgres';
   }
   if (process.env.MONGODB_URI?.trim()) {
     return 'mongo';
@@ -414,7 +505,9 @@ export class ServerConfigStore {
   }
 
   getDecryptedMongoConfig(): { adapter: DbAdapterKind; mongoDb: string; mongoUri: string } {
-    const envUri = process.env.MONGODB_URI?.trim() || '';
+    const dbUrl = process.env.DATABASE_URL?.trim() || '';
+    const dbUrlMongo = detectDatabaseScheme(dbUrl) === 'mongo' ? dbUrl : '';
+    const envUri = process.env.MONGODB_URI?.trim() || dbUrlMongo || '';
     const storedUri = this.safeDecrypt(this.data.mongoUriEncrypted);
     return {
       adapter: this.getActiveAdapter(),
@@ -431,13 +524,29 @@ export class ServerConfigStore {
     password: string;
     tls: boolean;
   } {
+    const dbUrl = process.env.DATABASE_URL?.trim() || '';
+    const rawMysqlUri =
+      process.env.MYSQL_URI?.trim() ||
+      process.env.MYSQL_URL?.trim() ||
+      (detectDatabaseScheme(dbUrl) === 'mysql' ? dbUrl : '');
+    const uriParsed = rawMysqlUri ? parseMysqlConnectionUrl(rawMysqlUri) : null;
     return {
-      host: process.env.MYSQL_HOST?.trim() || this.data.mysqlHost?.trim() || '',
-      port: Number(process.env.MYSQL_PORT || 0) || this.data.mysqlPort || 3306,
-      database: process.env.MYSQL_DATABASE?.trim() || this.data.mysqlDatabase?.trim() || 'time_db',
-      user: process.env.MYSQL_USER?.trim() || this.data.mysqlUser?.trim() || '',
-      password: process.env.MYSQL_PASSWORD || this.safeDecrypt(this.data.mysqlPasswordEncrypted),
-      tls: process.env.MYSQL_TLS === 'true' || Boolean(this.data.mysqlTls),
+      host: process.env.MYSQL_HOST?.trim() || uriParsed?.host || this.data.mysqlHost?.trim() || '',
+      port: Number(process.env.MYSQL_PORT || 0) || uriParsed?.port || this.data.mysqlPort || 3306,
+      database:
+        process.env.MYSQL_DATABASE?.trim() ||
+        uriParsed?.database ||
+        this.data.mysqlDatabase?.trim() ||
+        'time_db',
+      user: process.env.MYSQL_USER?.trim() || uriParsed?.user || this.data.mysqlUser?.trim() || '',
+      password:
+        process.env.MYSQL_PASSWORD ||
+        uriParsed?.password ||
+        this.safeDecrypt(this.data.mysqlPasswordEncrypted),
+      tls:
+        process.env.MYSQL_TLS === 'true' ||
+        Boolean(uriParsed?.tls) ||
+        Boolean(this.data.mysqlTls),
     };
   }
 
@@ -453,7 +562,10 @@ export class ServerConfigStore {
     allowSelfSigned: boolean;
     maxConnections: number;
   } {
-    const envUri = process.env.DATABASE_URL?.trim() || process.env.POSTGRES_URI?.trim() || '';
+    const dbUrl = process.env.DATABASE_URL?.trim() || '';
+    const dbUrlScheme = detectDatabaseScheme(dbUrl);
+    const dbUrlPg = dbUrl && (dbUrlScheme === null || dbUrlScheme === 'postgres') ? dbUrl : '';
+    const envUri = dbUrlPg || process.env.POSTGRES_URI?.trim() || '';
     const storedUri = this.safeDecrypt(this.data.postgresUriEncrypted);
     const envDirectUri = process.env.POSTGRES_DIRECT_URI?.trim() || '';
     const storedDirectUri = this.safeDecrypt(this.data.postgresDirectUriEncrypted);
@@ -538,7 +650,10 @@ export class ServerConfigStore {
       process.env.DB_ADAPTER?.trim() ||
         process.env.MONGODB_URI?.trim() ||
         process.env.MYSQL_HOST?.trim() ||
+        process.env.MYSQL_URI?.trim() ||
+        process.env.MYSQL_URL?.trim() ||
         process.env.DATABASE_URL?.trim() ||
+        process.env.POSTGRES_URI?.trim() ||
         process.env.POSTGRES_HOST?.trim(),
     );
     const envRedisOverride = Boolean(process.env.REDIS_URL?.trim() || process.env.REDIS_HOST?.trim());
@@ -594,17 +709,59 @@ export class ServerConfigStore {
         redis: envRedisOverride,
         googleSheets: envSheetsOverride,
       },
+      persistence: this.getPersistenceDiagnostics(envDbOverride),
       lastTests: this.data.lastTests ?? {},
       itemTests: this.data.itemTests ?? {},
       itemHistories: this.data.itemHistories ?? {},
     };
   }
 
+  getPersistenceDiagnostics(envDbOverride = false): {
+    persistent: boolean;
+    mode: 'encrypted_file' | 'env_only' | 'ephemeral';
+    configPath: string;
+    warning?: string;
+  } {
+    const isExplicitEphemeral = process.env.EPHEMERAL_FILESYSTEM === 'true' || process.env.READ_ONLY_FS === 'true';
+    const isTmpPath = this.filePath.startsWith('/tmp/') || this.filePath.startsWith('/dev/shm/');
+    let writable = false;
+    try {
+      const dir = path.dirname(this.filePath);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.accessSync(dir, fs.constants.W_OK);
+      writable = true;
+    } catch {
+      writable = false;
+    }
+    if (envDbOverride) {
+      return {
+        persistent: true,
+        mode: 'env_only',
+        configPath: path.basename(this.filePath),
+      };
+    }
+    if (!writable || isExplicitEphemeral || isTmpPath) {
+      return {
+        persistent: false,
+        mode: 'ephemeral',
+        configPath: path.basename(this.filePath),
+        warning:
+          'Host filesystem appears ephemeral or read-only. Saved database settings may revert to memory mode after a restart unless stored in environment variables or a persistent volume.',
+      };
+    }
+    return {
+      persistent: true,
+      mode: 'encrypted_file',
+      configPath: path.basename(this.filePath),
+    };
+  }
+
   getPublicAppUrl(fallbackOrigin?: string): string {
     const stored = normalizePublicAppUrlInput(this.data.publicAppUrl || '');
-    if (stored) return stored;
+    if (stored && stored !== DEFAULT_PUBLIC_APP_URL) return stored;
     const fromEnv = normalizePublicAppUrlInput(process.env.PUBLIC_APP_URL || '');
     if (fromEnv) return fromEnv;
+    if (stored) return stored;
     return DEFAULT_PUBLIC_APP_URL || normalizePublicAppUrlInput(fallbackOrigin || '');
   }
 
@@ -917,7 +1074,17 @@ export class ServerConfigStore {
   }
 
   private persist(): void {
-    fs.writeFileSync(this.filePath, JSON.stringify(this.data, null, 2), { mode: 0o600 });
+    const payload = JSON.stringify(this.data, null, 2);
+    try {
+      fs.writeFileSync(this.filePath, payload, { mode: 0o600 });
+    } catch {
+      try {
+        const fallback = path.join(os.tmpdir(), path.basename(this.filePath));
+        fs.writeFileSync(fallback, payload, { mode: 0o600 });
+      } catch {
+        // Non-fatal in read-only containers
+      }
+    }
   }
 }
 

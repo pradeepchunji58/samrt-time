@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { ArrowLeft, Download, QrCode, RefreshCw, Trash2 } from 'lucide-react';
 import { api, fileToBase64 } from '../../api/client';
+import { resolveServerUrl } from '../../config/runtime';
 import { QrCodeMatrix } from '../../components/QrCodeMatrix';
 import { QrLabelPrintModal } from '../../components/assets/QrLabelPrintModal';
 import {
@@ -662,7 +663,7 @@ export function AssetDetailPage({ assetId, lang, user, company, onNavigate }: Pr
                     render: (d) => (
                       <div className={styles.iconActionGroup}>
                         <a
-                          href={d.downloadUrl || `/api/v1/assets/documents/${encodeURIComponent(d.id)}/download`}
+                          href={resolveServerUrl(d.downloadUrl || `/api/v1/assets/documents/${encodeURIComponent(d.id)}/download`)}
                           download={d.originalName}
                           className={styles.iconActionBtn}
                           title={isAr ? 'تنزيل' : 'Download'}

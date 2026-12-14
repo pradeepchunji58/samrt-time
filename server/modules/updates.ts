@@ -7,10 +7,17 @@ import {
   BASELINE_SCHEMA_VERSION,
   compareSemver,
   DEFAULT_FEATURE_FLAGS_CATALOG,
+  getBuildMetadata,
   getCodeVersion,
   isValidSemver,
   type FeatureFlagDescriptor,
 } from '../version.ts';
+import {
+  composeRoutePublicUrl,
+  getConfiguredBasePath,
+  type ServerConfigStore,
+} from '../server-config.ts';
+import { composePublicAppUrl, normalizeOriginOrUrl } from '../../shared/base-path.ts';
 import type { BackupManager, BackupMetadata } from './backup.ts';
 import {
   hydrateSerializedMigration,
@@ -134,8 +141,25 @@ export interface ApplyUpdateJob {
 
 export interface DeploymentSlotState {
   mode: 'persistent_disk' | 'stateless_container';
+  buildMode: 'full' | 'static';
   activeVersion: string;
   previousVersion?: string;
+  publicAppUrl?: string;
+  basePath: string;
+  apiBaseUrl?: string;
+  allowedOrigins: string[];
+  cookieDomain?: string;
+  cookiePath: string;
+  cookieSameSite?: string;
+  defaultCompanyCode?: string;
+  documentVaultCallbackUrl?: string;
+  googleOAuthCallbackUrl?: string;
+  packageOutputDir: string;
+  nodeVersion?: string;
+  databaseEngine?: string;
+  databaseName?: string;
+  buildDateUtc?: string | null;
+  environment?: string;
   stagedVersions: Array<{ version: string; releaseId: string; stagedAtUtc: string; bundleSha256: string }>;
   containerInstructions: string[];
 }
@@ -246,12 +270,14 @@ export class UpdateManager {
   private runtimeVersionOverride: string | null = null;
   private readonly stagingDir: string;
   private readonly fileStorage?: FileStorage;
+  private readonly serverConfig?: ServerConfigStore;
 
   constructor(options: {
     getStore: () => DataStore;
     runner: MigrationRunner;
     backupManager: BackupManager;
     fileStorage?: FileStorage;
+    serverConfig?: ServerConfigStore;
     publicKeyPem?: string;
     stagingDir?: string;
   }) {
@@ -259,6 +285,7 @@ export class UpdateManager {
     this.runner = options.runner;
     this.backupManager = options.backupManager;
     this.fileStorage = options.fileStorage;
+    this.serverConfig = options.serverConfig;
     this.publicKeyOverride = options.publicKeyPem;
     this.stagingDir = path.resolve(options.stagingDir ?? path.join(process.cwd(), '.smart-attendance-releases'));
   }
@@ -769,10 +796,44 @@ export class UpdateManager {
     }
     stagedVersions.sort((a, b) => b.stagedAtUtc.localeCompare(a.stagedAtUtc));
     const previous = stagedVersions.find((s) => s.version !== activeVersion)?.version;
+    const store = this.getStore();
+    const buildMeta = getBuildMetadata();
+    const basePath = getConfiguredBasePath();
+    const rawPublic = this.serverConfig?.getPublicAppUrl() || process.env.PUBLIC_APP_URL || '';
+    const effectivePublicUrl = rawPublic
+      ? composePublicAppUrl(rawPublic, basePath) || rawPublic
+      : undefined;
+    const allowedOrigins = String(process.env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((s) => normalizeOriginOrUrl(s))
+      .filter(Boolean);
+    const cookieDomain = (process.env.COOKIE_DOMAIN || '').trim() || undefined;
+    const cookiePath = process.env.COOKIE_PATH?.trim() || basePath;
+    const cookieSameSite = (process.env.COOKIE_SAMESITE || '').trim().toLowerCase() || (cookieDomain ? 'lax' : 'auto');
+    const vaultCallback = effectivePublicUrl
+      ? composeRoutePublicUrl(effectivePublicUrl, '/settings/document-vault', basePath)
+      : undefined;
     return {
       mode,
+      buildMode: 'full',
       activeVersion,
       previousVersion: previous,
+      publicAppUrl: effectivePublicUrl,
+      basePath,
+      apiBaseUrl: normalizeOriginOrUrl(process.env.API_BASE_URL || '') || undefined,
+      allowedOrigins,
+      cookieDomain,
+      cookiePath,
+      cookieSameSite,
+      defaultCompanyCode: (process.env.DEFAULT_COMPANY_CODE || '').trim().toUpperCase() || undefined,
+      documentVaultCallbackUrl: vaultCallback,
+      googleOAuthCallbackUrl: vaultCallback,
+      packageOutputDir: 'web-app/',
+      nodeVersion: buildMeta.nodeVersion,
+      databaseEngine: store.adapterName,
+      databaseName: store.databaseName,
+      buildDateUtc: buildMeta.buildDateUtc,
+      environment: process.env.APP_ENV || process.env.NODE_ENV || 'development',
       stagedVersions,
       containerInstructions: [
         '1. Build & push container image tagged with the target release version (e.g. app:1.1.0).',

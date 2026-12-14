@@ -1,4 +1,5 @@
 import type { CSSProperties } from 'react';
+import { appPublicUrl } from '../../config/runtime';
 import type { AssetColorToken, WarrantyStatusKind } from '../../types/api';
 
 export function downloadTextFile(filename: string, content: string, mime = 'text/csv;charset=utf-8;') {
@@ -60,8 +61,7 @@ export function warrantyLabel(status: WarrantyStatusKind, days: number | null, l
 }
 
 export function assetQrUrl(qrToken: string): string {
-  const origin = typeof window !== 'undefined' ? window.location.origin : '';
-  return `${origin}/qr/asset/${encodeURIComponent(qrToken)}`;
+  return appPublicUrl(`/qr/asset/${encodeURIComponent(qrToken)}`);
 }
 
 export function interpolateTemplateVars(text: string, vars: Record<string, string>): string {

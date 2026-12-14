@@ -3,10 +3,13 @@ import path from 'node:path';
 import type { AppContext } from '../app-context.ts';
 import { uuidv7 } from '../crypto.ts';
 import {
+  composeRoutePublicUrl,
   DEFAULT_PUBLIC_APP_URL,
+  getConfiguredBasePath,
   normalizePublicAppUrlInput,
   type MobilePackageInfo,
 } from '../server-config.ts';
+import { composePublicAppUrl, joinBasePath } from '../../shared/base-path.ts';
 import type { Company, WizardDraftPayload } from '../store.ts';
 import { providerLabel, type FileStore, type VaultProvider } from './document-vault.ts';
 import { sha256HexBuffer, validateSingleApkZip } from './zip-builder.ts';
@@ -615,17 +618,20 @@ export async function resolvePublicMobileState(
         }
       : null;
 
+  const basePath = getConfiguredBasePath();
+  const effectivePublicAppUrl = composePublicAppUrl(publicAppUrl, basePath) || publicAppUrl;
+
   return {
     appName: 'Smart Attendance',
     version: packageInfo?.version || pubspec.version,
     buildNumber: packageInfo?.buildNumber || pubspec.buildNumber,
     minimumAppVersion: MINIMUM_MOBILE_APP_VERSION,
     minimumAndroidVersion: MINIMUM_ANDROID_VERSION,
-    publicAppUrl,
-    downloadUrl: '/api/v1/mobile/download',
-    fullDownloadUrl: `${publicAppUrl}/api/v1/mobile/download`,
-    publicPageUrl: '/download',
-    fullPublicPageUrl: `${publicAppUrl}/download`,
+    publicAppUrl: effectivePublicAppUrl,
+    downloadUrl: joinBasePath(basePath, '/api/v1/mobile/download'),
+    fullDownloadUrl: composeRoutePublicUrl(publicAppUrl, '/api/v1/mobile/download', basePath),
+    publicPageUrl: joinBasePath(basePath, '/download'),
+    fullPublicPageUrl: composeRoutePublicUrl(publicAppUrl, '/download', basePath),
     packageReady: Boolean(packageInfo),
     downloadCount: packageInfo?.downloadCount ?? 0,
     source: effectiveSource,

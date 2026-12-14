@@ -63,6 +63,7 @@ import type {
   Company,
   ConnectionHealthState,
   LiveConnectionsStatusDTO,
+  MaintenanceStatusDTO,
   MenuEntry,
   MenuGroupDTO,
   Principal,
@@ -85,6 +86,7 @@ interface LayoutProps {
   menu: MenuEntry[];
   menuGroups?: MenuGroupDTO[];
   hideSoonBadges?: boolean;
+  maintenance?: MaintenanceStatusDTO | null;
   activePath: string;
   onNavigate: (path: string) => void;
   companies: Company[];
@@ -101,6 +103,11 @@ interface LayoutProps {
 function isMenuItemActive(itemPath: string, activePath: string): boolean {
   if (itemPath === activePath) return true;
   if (itemPath === '/teams/employees' && activePath.startsWith('/teams/employees/')) return true;
+  if (itemPath === '/settings/company-profile' && activePath.startsWith('/settings/company-profile/')) return true;
+  if (itemPath === '/settings/email' && activePath.startsWith('/settings/email/')) return true;
+  if (itemPath === '/settings/roles-access' && activePath.startsWith('/settings/roles-access/')) return true;
+  if (itemPath === '/assets/handover' && activePath.startsWith('/assets/handover/')) return true;
+  if (itemPath === '/assets/list' && activePath.startsWith('/assets/detail/')) return true;
   return false;
 }
 
@@ -244,6 +251,7 @@ export function Layout({
   menu,
   menuGroups,
   hideSoonBadges,
+  maintenance,
   activePath,
   onNavigate,
   companies,
@@ -501,6 +509,7 @@ export function Layout({
   const currentEntry = menu.find((m) => isMenuItemActive(m.path, activePath));
   const currentGroup = groups.find((g) => g.items.some((m) => isMenuItemActive(m.path, activePath)));
   const canViewPresentation =
+    !maintenance?.active &&
     ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager'].includes(user.role) &&
     (user.permissions.includes('*') || user.permissions.includes('companies:read'));
   const presentationLabel = lang === 'ar' ? 'العرض التقديمي للإدارة' : 'Management Presentation';
@@ -1037,6 +1046,33 @@ export function Layout({
             </div>
           </div>
         </header>
+
+        {maintenance?.active && (
+          <div className={styles.maintenanceBanner} role="alert" data-testid="maintenance-banner">
+            <div className={styles.maintenanceBannerText}>
+              <AlertTriangle size={16} aria-hidden="true" />
+              <div>
+                <strong>{isAr ? 'وضع الصيانة نشط:' : 'Maintenance mode active:'}</strong>{' '}
+                <span>
+                  {maintenance.message ||
+                    (isAr
+                      ? 'يلزم إكمال ترحيل قاعدة البيانات أو تسجيل خط الأساس.'
+                      : 'Database migrations or schema baseline must be completed before normal access resumes.')}
+                </span>
+              </div>
+            </div>
+            {user.role === 'SuperAdmin' && (
+              <div className={styles.maintenanceBannerActions}>
+                <Button size="sm" onClick={() => onNavigate('/system/updates')}>
+                  {isAr ? 'تشغيل الترحيلات' : 'Run migrations'}
+                </Button>
+                <Button size="sm" variant="secondary" onClick={() => onNavigate('/settings/data-connections')}>
+                  {isAr ? 'اتصالات البيانات' : 'Data Connections'}
+                </Button>
+              </div>
+            )}
+          </div>
+        )}
 
         {activeCompany?.isDemo && (
           <div className={styles.demoBanner} role="status">

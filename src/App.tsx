@@ -17,6 +17,7 @@ import type {
   AuditEntry,
   Company,
   EmployeeDTO,
+  MaintenanceStatusDTO,
   MenuEntry,
   MenuGroupDTO,
   ModuleDescriptor,
@@ -24,6 +25,15 @@ import type {
   ThemeMode,
   WorkSite,
 } from './types/api';
+import {
+  apiUrl,
+  appPath,
+  getApiServerDisplayOrigin,
+  getBasePath,
+  getBuildMode,
+  getStaticDomainMismatchWarning,
+  stripAppBasePath,
+} from './config/runtime';
 import {
   applyThemeMode,
   getStoredThemeMode,
@@ -34,7 +44,7 @@ import {
 
 function readBrowserPathname(): string {
   if (typeof window === 'undefined') return '/';
-  return window.location.pathname || '/';
+  return stripAppBasePath(window.location.pathname || '/');
 }
 
 export default function App() {
@@ -55,6 +65,8 @@ export default function App() {
   );
   const [authorizedEntry, setAuthorizedEntry] = useState<MenuEntry | undefined>(undefined);
   const [routeError, setRouteError] = useState<{ status: number; code?: string; message: string } | null>(null);
+  const [maintenance, setMaintenance] = useState<MaintenanceStatusDTO | null>(null);
+  const [serverUnreachable, setServerUnreachable] = useState<{ attemptedUrl: string; message: string } | null>(null);
 
   const [workSites, setWorkSites] = useState<WorkSite[]>([]);
   const [employees, setEmployees] = useState<EmployeeDTO[]>([]);
@@ -109,11 +121,12 @@ export default function App() {
         setRouteError(null);
         setAuthorizedEntry(res.entry);
         setActivePath(res.canonicalPath);
-        if (typeof window !== 'undefined' && window.location.pathname !== res.canonicalPath) {
+        const browserTarget = appPath(res.canonicalPath);
+        if (typeof window !== 'undefined' && window.location.pathname !== browserTarget) {
           if (replaceHistory || cleanRaw === '/' || res.redirectedFrom) {
-            window.history.replaceState(null, '', res.canonicalPath);
+            window.history.replaceState(null, '', browserTarget);
           } else {
-            window.history.pushState(null, '', res.canonicalPath);
+            window.history.pushState(null, '', browserTarget);
           }
         }
       } catch (err) {
@@ -125,8 +138,9 @@ export default function App() {
           code: apiErr.code,
           message: apiErr.message || 'Access denied',
         });
-        if (typeof window !== 'undefined' && window.location.pathname !== fallbackCanonical && !replaceHistory) {
-          window.history.pushState(null, '', fallbackCanonical);
+        const fallbackBrowserTarget = appPath(fallbackCanonical);
+        if (typeof window !== 'undefined' && window.location.pathname !== fallbackBrowserTarget && !replaceHistory) {
+          window.history.pushState(null, '', fallbackBrowserTarget);
         }
       }
     },
@@ -154,7 +168,17 @@ export default function App() {
       setLoadingData(true);
       try {
         setActiveCompanyHeader(companyIdOverride || null);
-        const [meRes, modRes, compRes] = await Promise.all([api.me(), api.modules(), api.companies()]);
+        const meRes = await api.me();
+        const isMaintActive = Boolean(meRes.maintenance?.active);
+        setMaintenance(meRes.maintenance ?? null);
+
+        const [modRes, compRes] = isMaintActive
+          ? [await api.modules().catch(() => ({ items: [] as ModuleDescriptor[] })), { items: [] as Company[] }]
+          : await Promise.all([
+              api.modules().catch(() => ({ items: [] as ModuleDescriptor[] })),
+              api.companies().catch(() => ({ items: [] as Company[] })),
+            ]);
+
         setCurrentTableUserKey(meRes.user.userId);
         setUser(meRes.user);
         if (isValidThemeMode(meRes.user.themePreference)) {
@@ -174,6 +198,26 @@ export default function App() {
         const effectiveCid = validOverride || validMeCid || compRes.items[0]?.id || meRes.user.companyId;
         setActiveCompanyId(effectiveCid);
         setActiveCompanyHeader(effectiveCid || null);
+
+        if (isMaintActive) {
+          setWorkSites([]);
+          setEmployees([]);
+          setAttendance([]);
+          setAuditLogs([]);
+          setAuditNextCursor(undefined);
+          if (meRes.user.role === 'SuperAdmin') {
+            const rawTarget = (requestedPathOverride ?? readBrowserPathname()).split('?')[0].replace(/\/+$/, '') || '/';
+            const maintTarget =
+              rawTarget === '/system/updates' || rawTarget === '/settings/data-connections'
+                ? rawTarget
+                : '/system/updates';
+            await verifyAndCommitPath(maintTarget, meRes.user.role, true);
+          } else {
+            setRouteError(null);
+            setAuthorizedEntry(undefined);
+          }
+          return;
+        }
 
         const targetPath = requestedPathOverride ?? readBrowserPathname();
         await verifyAndCommitPath(targetPath, meRes.user.role, true);
@@ -199,7 +243,10 @@ export default function App() {
     [verifyAndCommitPath],
   );
 
-  useEffect(() => {
+  const runInit = useCallback(async () => {
+    setBooting(true);
+    setServerUnreachable(null);
+
     async function restoreSession() {
       const ok = await tryRestoreSession();
       if (ok) {
@@ -212,30 +259,52 @@ export default function App() {
       }
     }
 
-    async function init() {
+    try {
+      let status: Awaited<ReturnType<typeof api.setupStatus>> | null = null;
       try {
-        const status = await api.setupStatus().catch(() => null);
-        if (status) {
-          setNeedsBootstrap(status.needsSetup);
-          if (!status.needsSetup) {
-            await restoreSession();
-          }
-        } else {
-          const fallback = await api.bootstrapStatus();
-          setNeedsBootstrap(fallback.needsBootstrap);
-          if (!fallback.needsBootstrap) {
-            await restoreSession();
-          }
+        status = await api.setupStatus();
+      } catch (err) {
+        const apiErr = err as ApiError;
+        if (apiErr?.isNetworkError) {
+          setServerUnreachable({
+            attemptedUrl: apiErr.attemptedUrl || apiUrl('/setup/status'),
+            message: apiErr.message || 'Server could not be reached.',
+          });
+          return;
         }
-      } catch {
-        clearAuthMemory();
-        setActiveCompanyHeader(null);
-      } finally {
-        setBooting(false);
       }
+
+      if (status) {
+        setNeedsBootstrap(status.needsSetup);
+        setMaintenance(status.maintenance ?? null);
+        if (!status.needsSetup) {
+          await restoreSession();
+        }
+      } else {
+        const fallback = await api.bootstrapStatus();
+        setNeedsBootstrap(fallback.needsBootstrap);
+        if (!fallback.needsBootstrap) {
+          await restoreSession();
+        }
+      }
+    } catch (err) {
+      const apiErr = err as ApiError;
+      clearAuthMemory();
+      setActiveCompanyHeader(null);
+      if (apiErr?.isNetworkError) {
+        setServerUnreachable({
+          attemptedUrl: apiErr.attemptedUrl || apiUrl('/auth/bootstrap-status'),
+          message: apiErr.message || 'Server could not be reached.',
+        });
+      }
+    } finally {
+      setBooting(false);
     }
-    void init();
   }, [loadWorkspaceData]);
+
+  useEffect(() => {
+    void runInit();
+  }, [runInit]);
 
   async function handleAuthenticated(authenticatedUser: Principal) {
     setNeedsBootstrap(false);
@@ -296,10 +365,16 @@ export default function App() {
     setSecurityOpen(false);
     setPhotoModalTarget(null);
     setRouteError(null);
-    if (typeof window !== 'undefined' && window.location.pathname !== '/') {
-      window.history.replaceState(null, '', '/');
+    const rootBrowserPath = appPath('/');
+    if (typeof window !== 'undefined' && window.location.pathname !== rootBrowserPath) {
+      window.history.replaceState(null, '', rootBrowserPath);
     }
     setActivePath('/');
+    const status = await api.setupStatus().catch(() => null);
+    if (status) {
+      setNeedsBootstrap(status.needsSetup);
+      setMaintenance(status.maintenance ?? null);
+    }
   }
 
   const activeCompany = companies.find((c) => c.id === activeCompanyId) || companies[0];
@@ -314,6 +389,102 @@ export default function App() {
     return <div style={{ padding: 32, color: 'var(--color-text-muted)' }}>Loading Workspace...</div>;
   }
 
+  if (serverUnreachable) {
+    const isAr = lang === 'ar';
+    const domainCmp = getStaticDomainMismatchWarning();
+    const buildMode = getBuildMode();
+    return (
+      <div
+        style={{
+          minHeight: '100vh',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: 24,
+          backgroundColor: 'var(--color-canvas)',
+        }}
+        data-testid="server-unreachable-screen"
+      >
+        <div style={{ width: '100%', maxWidth: 540 }}>
+          <Card
+            title={isAr ? 'تعذر الاتصال بالخادم' : 'Cannot Reach Backend Server'}
+            subtitle={
+              isAr
+                ? 'لم يستجب خادم واجهة برمجة التطبيقات على العنوان المُعد.'
+                : 'The application API server could not be reached at the configured address.'
+            }
+          >
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 14, fontSize: 13 }}>
+              <div
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 'var(--radius-md)',
+                  border: '1px solid var(--color-danger-border)',
+                  backgroundColor: 'var(--color-danger-soft)',
+                  color: 'var(--color-danger)',
+                }}
+              >
+                <div>
+                  <strong>{isAr ? 'العنوان الذي تمت محاولة الاتصال به:' : 'Address attempted:'}</strong>
+                </div>
+                <div
+                  style={{ fontFamily: 'var(--font-mono)', wordBreak: 'break-all', marginTop: 4 }}
+                  data-testid="unreachable-attempted-url"
+                >
+                  {serverUnreachable.attemptedUrl}
+                </div>
+              </div>
+
+              <div style={{ color: 'var(--color-text-secondary)' }}>
+                <div>
+                  <strong>{isAr ? 'وضع التشغيل:' : 'Mode:'}</strong>{' '}
+                  <span style={{ fontFamily: 'var(--font-mono)' }}>{buildMode}</span> ·{' '}
+                  <strong>BASE_PATH:</strong>{' '}
+                  <span style={{ fontFamily: 'var(--font-mono)' }}>{getBasePath()}</span> ·{' '}
+                  <strong>API:</strong>{' '}
+                  <span style={{ fontFamily: 'var(--font-mono)' }}>{getApiServerDisplayOrigin()}</span>
+                </div>
+                {buildMode === 'static' && (
+                  <p style={{ margin: '8px 0 0' }}>
+                    {isAr
+                      ? 'في الحزمة الثابتة يمكنك تغيير عنوان الخادم بتعديل API_BASE_URL داخل ملف config.json في مجلد الموقع دون إعادة البناء.'
+                      : 'In static hosting, update API_BASE_URL inside config.json in your web folder (no rebuild needed) and verify CORS ALLOWED_ORIGINS on the API server.'}
+                  </p>
+                )}
+              </div>
+
+              {domainCmp.comparable && !domainCmp.sameMainDomain && (
+                <div
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: 'var(--radius-md)',
+                    border: '1px solid var(--color-warning-border)',
+                    backgroundColor: 'var(--color-warning-soft)',
+                    color: 'var(--color-warning)',
+                  }}
+                >
+                  <strong>{isAr ? 'تنبيه اختلاف النطاق الرئيسي:' : 'Domain mismatch notice:'}</strong>{' '}
+                  {isAr
+                    ? `نطاق الموقع (${domainCmp.domainA}) ونطاق الخادم (${domainCmp.domainB}) لا يشتركان في نفس النطاق الرئيسي.`
+                    : `This site (${domainCmp.domainA}) and API_BASE_URL (${domainCmp.domainB}) do not share the same main domain, which can block cookies or CORS.`}
+                </div>
+              )}
+
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <Button size="sm" onClick={() => void runInit()}>
+                  {isAr ? 'إعادة المحاولة' : 'Retry Connection'}
+                </Button>
+                <Button variant="secondary" size="sm" onClick={() => setLang((l) => (l === 'en' ? 'ar' : 'en'))}>
+                  {translations[lang].languageLabel}
+                </Button>
+              </div>
+            </div>
+          </Card>
+        </div>
+      </div>
+    );
+  }
+
   const browserPath = readBrowserPathname();
   const normalizedBrowserPath = browserPath.replace(/\/+$/, '') || '/';
   if (normalizedBrowserPath === '/download') {
@@ -326,14 +497,15 @@ export default function App() {
         isAuthenticated={Boolean(user)}
         onGoSignIn={() => {
           const target = user ? (user.role === 'Employee' ? '/attendance/my' : '/attendance/dashboard') : '/';
-          window.history.pushState(null, '', target);
+          window.history.pushState(null, '', appPath(target));
           setActivePath(target);
         }}
       />
     );
   }
-  if (browserPath.startsWith('/qr/asset/')) {
-    const qrToken = decodeURIComponent(browserPath.slice('/qr/asset/'.length).split('/')[0] || '');
+  if (browserPath.startsWith('/qr/asset/') || browserPath.startsWith('/a/')) {
+    const prefixUsed = browserPath.startsWith('/qr/asset/') ? '/qr/asset/' : '/a/';
+    const qrToken = decodeURIComponent(browserPath.slice(prefixUsed.length).split('/')[0] || '');
     return (
       <PublicAssetQrPage
         token={qrToken}
@@ -341,7 +513,7 @@ export default function App() {
         onToggleLang={() => setLang((l) => (l === 'en' ? 'ar' : 'en'))}
         isAuthenticated={Boolean(user)}
         onGoSignIn={() => {
-          window.history.pushState(null, '', '/');
+          window.history.pushState(null, '', appPath('/'));
           setActivePath('/');
         }}
       />
@@ -356,8 +528,40 @@ export default function App() {
         themeMode={themeMode}
         onChangeTheme={handleChangeTheme}
         needsBootstrap={needsBootstrap}
+        maintenance={maintenance}
         onAuthenticated={handleAuthenticated}
       />
+    );
+  }
+
+  if (maintenance?.active && user.role !== 'SuperAdmin') {
+    const isAr = lang === 'ar';
+    return (
+      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24, backgroundColor: 'var(--color-canvas)' }}>
+        <div style={{ width: '100%', maxWidth: 480 }}>
+          <Card
+            title={isAr ? 'النظام في وضع الصيانة' : 'System Maintenance Mode'}
+            subtitle={isAr ? 'تحديث قاعدة البيانات جارٍ حالياً.' : 'Database maintenance is currently in progress.'}
+          >
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <p style={{ margin: 0, color: 'var(--color-text-secondary)', fontSize: 13 }}>
+                {maintenance.message ||
+                  (isAr
+                    ? 'مساحة العمل متوقفة مؤقتاً بينما يكمل المسؤول ترحيل قاعدة البيانات. يرجى المحاولة بعد قليل أو تسجيل الدخول بحساب SuperAdmin.'
+                    : 'The workspace is temporarily paused while an administrator completes database schema setup or migrations. Please check back shortly or sign in with a SuperAdmin account.')}
+              </p>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <Button variant="secondary" size="sm" onClick={() => setLang((l) => (l === 'en' ? 'ar' : 'en'))}>
+                  {translations[lang].languageLabel}
+                </Button>
+                <Button size="sm" onClick={() => void handleLogout()}>
+                  {isAr ? 'تسجيل الخروج' : 'Sign out'}
+                </Button>
+              </div>
+            </div>
+          </Card>
+        </div>
+      </div>
     );
   }
 
@@ -375,6 +579,7 @@ export default function App() {
         menu={menu}
         menuGroups={menuGroups}
         hideSoonBadges={hideSoonBadges}
+        maintenance={maintenance}
         activePath={activePath}
         onNavigate={navigate}
         companies={companies}
@@ -429,6 +634,7 @@ export default function App() {
               auditHasMore: Boolean(auditNextCursor),
               loadingData,
               initialWorkSitesTab,
+              maintenance,
               onNavigate: navigate,
               onRefresh: (cid) => void loadWorkspaceData(cid || activeCompanyId, activePath),
               onSearchEmployees: (q) => void handleSearchEmployees(q),

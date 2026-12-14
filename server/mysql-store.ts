@@ -1,6 +1,12 @@
-import mysql, { type Pool, type RowDataPacket } from 'mysql2/promise';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import mysql, { type Pool, type PoolConnection, type RowDataPacket } from 'mysql2/promise';
 import { uuidv7 } from './crypto.ts';
 import { BASELINE_SCHEMA_VERSION, defaultFeatureFlagsMap } from './version.ts';
+import {
+  getSqlDialect,
+  inspectRawSqlSchema,
+  type RawSchemaInspection,
+} from './modules/db-lifecycle.ts';
 import {
   decodeAuditCursor,
   DEFAULT_APP_NAME,
@@ -67,6 +73,8 @@ export interface MysqlConnectionParams {
   database: string;
   user: string;
   password: string;
+  tls?: boolean;
+  poolOverride?: Pool;
 }
 
 function assertCompanyId(companyId: string): string {
@@ -126,45 +134,59 @@ function parseJsonField<T>(val: unknown, fallback: T): T {
 export class MysqlStore implements DataStore {
   readonly adapterName = 'mysql';
   readonly databaseName: string;
-  private pool: Pool;
+  private basePool: Pool;
+  private readonly txConnStorage = new AsyncLocalStorage<PoolConnection>();
+  private readonly advisoryLockConnections = new Map<string, PoolConnection>();
   private companyRoles = new Map<string, CompanyRole[]>();
   private companyPermissionMatrices = new Map<string, CompanyPermissionMatrix>();
   private companyShifts = new Map<string, CompanyShift[]>();
   private shiftRoster = new Map<string, ShiftRosterAssignment[]>();
 
+  private get pool(): Pool {
+    return (this.txConnStorage.getStore() as unknown as Pool) ?? this.basePool;
+  }
+
   private constructor(pool: Pool, databaseName: string) {
-    this.pool = pool;
+    this.basePool = pool;
     this.databaseName = databaseName;
   }
 
-  static async connect(params: MysqlConnectionParams): Promise<MysqlStore> {
+  static async connect(
+    params: MysqlConnectionParams,
+    options?: { skipAutoSchema?: boolean },
+  ): Promise<MysqlStore> {
     const host = params.host.trim();
     const port = Number(params.port) || 3306;
     const database = params.database.trim() || 'time_db';
     const user = params.user.trim();
     const password = params.password ?? '';
 
-    if (!host || !user) {
+    if (!params.poolOverride && (!host || !user)) {
       throw new Error('MySQL host and user are required');
     }
 
-    const pool = mysql.createPool({
-      host,
-      port,
-      database,
-      user,
-      password,
-      waitForConnections: true,
-      connectionLimit: 10,
-      connectTimeout: 8000,
-      timezone: 'Z',
-      charset: 'utf8mb4',
-    });
+    const pool =
+      params.poolOverride ??
+      mysql.createPool({
+        host,
+        port,
+        database,
+        user,
+        password,
+        ...(params.tls ? { ssl: { rejectUnauthorized: false } } : {}),
+        waitForConnections: true,
+        connectionLimit: 10,
+        connectTimeout: 8000,
+        timezone: 'Z',
+        charset: 'utf8mb4',
+      });
 
     try {
       await pool.query('SELECT 1');
       const store = new MysqlStore(pool, database);
-      await store.ensureSchema();
+      if (!options?.skipAutoSchema) {
+        await store.ensureSchema();
+      }
       return store;
     } catch (err) {
       await pool.end().catch(() => undefined);
@@ -172,7 +194,46 @@ export class MysqlStore implements DataStore {
     }
   }
 
-  private async ensureSchema(): Promise<void> {
+  async inspectRawSchema(): Promise<RawSchemaInspection> {
+    const activeConn = this.txConnStorage.getStore();
+    if (activeConn) {
+      return inspectRawSqlSchema({
+        engine: 'mysql',
+        query: async <T extends Record<string, unknown>>(sql: string, values?: unknown[]) => {
+          const [rows] = await activeConn.query<RowDataPacket[]>(sql, values);
+          return rows as unknown as T[];
+        },
+      });
+    }
+    return inspectRawSqlSchema({
+      engine: 'mysql',
+      query: async <T extends Record<string, unknown>>(sql: string, values?: unknown[]) => {
+        const [rows] = await this.basePool.query<RowDataPacket[]>(sql, values);
+        return rows as unknown as T[];
+      },
+    });
+  }
+
+  async withTransaction<T>(fn: () => Promise<T>): Promise<T> {
+    const existing = this.txConnStorage.getStore();
+    if (existing) {
+      return fn();
+    }
+    const conn = await this.basePool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const result = await this.txConnStorage.run(conn, fn);
+      await conn.commit();
+      return result;
+    } catch (err) {
+      await conn.rollback().catch(() => undefined);
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  async ensureSchema(): Promise<void> {
     const statements: string[] = [
       `CREATE TABLE IF NOT EXISTS companies (
         id VARCHAR(64) NOT NULL PRIMARY KEY,
@@ -367,7 +428,10 @@ export class MysqlStore implements DataStore {
         last_update_at_utc DATETIME(3) NOT NULL,
         maintenance_mode TINYINT(1) NOT NULL DEFAULT 0,
         maintenance_reason VARCHAR(512) NULL,
-        active_release_id VARCHAR(128) NULL
+        active_release_id VARCHAR(128) NULL,
+        baseline_version VARCHAR(32) NULL,
+        baseline_checksum VARCHAR(128) NULL,
+        baseline_recorded_at_utc DATETIME(3) NULL
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
       `CREATE TABLE IF NOT EXISTS update_history (
@@ -600,6 +664,9 @@ export class MysqlStore implements DataStore {
       'ALTER TABLE attendance_records ADD COLUMN checked_zone_name VARCHAR(191) NULL',
       'ALTER TABLE attendance_records ADD COLUMN checked_zone_snapshot_json JSON NULL',
       'ALTER TABLE attendance_records ADD COLUMN meta_json JSON NULL',
+      'ALTER TABLE schema_state ADD COLUMN baseline_version VARCHAR(32) NULL',
+      'ALTER TABLE schema_state ADD COLUMN baseline_checksum VARCHAR(128) NULL',
+      'ALTER TABLE schema_state ADD COLUMN baseline_recorded_at_utc DATETIME(3) NULL',
     ];
     for (const alter of alterStatements) {
       await this.pool.query(alter).catch(() => undefined);
@@ -608,7 +675,7 @@ export class MysqlStore implements DataStore {
 
   async ping(): Promise<boolean> {
     try {
-      await this.pool.query('SELECT 1');
+      await this.basePool.query('SELECT 1');
       return true;
     } catch {
       return false;
@@ -616,7 +683,14 @@ export class MysqlStore implements DataStore {
   }
 
   async close(): Promise<void> {
-    await this.pool.end();
+    for (const [key, conn] of this.advisoryLockConnections.entries()) {
+      const lockId = key.split(':')[0] || 'schema_migrations_lock';
+      const dialect = getSqlDialect('mysql');
+      await conn.query(dialect.advisoryUnlockSql, [`smart_time:${lockId}`]).catch(() => undefined);
+      conn.release();
+      this.advisoryLockConnections.delete(key);
+    }
+    await this.basePool.end();
   }
 
   async countUsers(): Promise<number> {
@@ -1450,28 +1524,52 @@ export class MysqlStore implements DataStore {
   }
 
   async acquireMigrationLock(lockId: string, ownerId: string, ttlMs: number): Promise<boolean> {
-    const [rows] = await this.pool.query<RowDataPacket[]>(
-      'SELECT owner_id, expires_at_utc FROM schema_locks WHERE lock_id = ? LIMIT 1',
-      [lockId],
-    );
-    const now = Date.now();
-    if (rows[0]) {
-      const expMs = Date.parse(toIsoUtc(rows[0].expires_at_utc));
-      if (String(rows[0].owner_id) !== ownerId && Number.isFinite(expMs) && expMs > now) {
+    const key = `${lockId}:${ownerId}`;
+    if (this.advisoryLockConnections.has(key)) {
+      return true;
+    }
+    const conn = await this.basePool.getConnection();
+    try {
+      const dialect = getSqlDialect('mysql');
+      const [rows] = await conn.query<RowDataPacket[]>(dialect.advisoryLockSql, [`smart_time:${lockId}`, 0]);
+      const rawLocked = rows[0]?.locked ?? rows[0]?.LOCKED;
+      const acquired = Number(rawLocked) === 1 || rawLocked === true;
+      if (!acquired) {
+        conn.release();
         return false;
       }
+      const now = Date.now();
+      await conn
+        .query(
+          `INSERT INTO schema_locks (lock_id, owner_id, acquired_at_utc, expires_at_utc)
+           VALUES (?, ?, ?, ?)
+           ON DUPLICATE KEY UPDATE owner_id = VALUES(owner_id), acquired_at_utc = VALUES(acquired_at_utc), expires_at_utc = VALUES(expires_at_utc)`,
+          [lockId, ownerId, toMysqlUtc(now), toMysqlUtc(now + Math.max(1000, ttlMs))],
+        )
+        .catch(() => undefined);
+      this.advisoryLockConnections.set(key, conn);
+      return true;
+    } catch (err) {
+      conn.release();
+      throw err;
     }
-    await this.pool.query(
-      `INSERT INTO schema_locks (lock_id, owner_id, acquired_at_utc, expires_at_utc)
-       VALUES (?, ?, ?, ?)
-       ON DUPLICATE KEY UPDATE owner_id = VALUES(owner_id), acquired_at_utc = VALUES(acquired_at_utc), expires_at_utc = VALUES(expires_at_utc)`,
-      [lockId, ownerId, toMysqlUtc(now), toMysqlUtc(now + Math.max(1000, ttlMs))],
-    );
-    return true;
   }
 
   async releaseMigrationLock(lockId: string, ownerId: string): Promise<void> {
-    await this.pool.query('DELETE FROM schema_locks WHERE lock_id = ? AND owner_id = ?', [lockId, ownerId]);
+    const key = `${lockId}:${ownerId}`;
+    const conn = this.advisoryLockConnections.get(key);
+    const dialect = getSqlDialect('mysql');
+    if (conn) {
+      try {
+        await conn.query('DELETE FROM schema_locks WHERE lock_id = ? AND owner_id = ?', [lockId, ownerId]).catch(() => undefined);
+        await conn.query(dialect.advisoryUnlockSql, [`smart_time:${lockId}`]).catch(() => undefined);
+      } finally {
+        this.advisoryLockConnections.delete(key);
+        conn.release();
+      }
+      return;
+    }
+    await this.basePool.query('DELETE FROM schema_locks WHERE lock_id = ? AND owner_id = ?', [lockId, ownerId]).catch(() => undefined);
   }
 
   async getSystemSchemaState(): Promise<SystemSchemaState | null> {
@@ -1489,21 +1587,28 @@ export class MysqlStore implements DataStore {
       maintenanceMode: Boolean(r.maintenance_mode),
       ...(r.maintenance_reason ? { maintenanceReason: String(r.maintenance_reason) } : {}),
       ...(r.active_release_id ? { activeReleaseId: String(r.active_release_id) } : {}),
+      ...(r.baseline_version ? { baselineVersion: String(r.baseline_version) } : {}),
+      ...(r.baseline_checksum ? { baselineChecksum: String(r.baseline_checksum) } : {}),
+      ...(r.baseline_recorded_at_utc ? { baselineRecordedAtUtc: toIsoUtc(r.baseline_recorded_at_utc) } : {}),
     };
   }
 
   async saveSystemSchemaState(state: SystemSchemaState): Promise<void> {
     await this.pool.query(
       `INSERT INTO schema_state (
-        id, schema_version, code_version_at_update, last_update_at_utc, maintenance_mode, maintenance_reason, active_release_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        id, schema_version, code_version_at_update, last_update_at_utc, maintenance_mode,
+        maintenance_reason, active_release_id, baseline_version, baseline_checksum, baseline_recorded_at_utc
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON DUPLICATE KEY UPDATE
         schema_version = VALUES(schema_version),
         code_version_at_update = VALUES(code_version_at_update),
         last_update_at_utc = VALUES(last_update_at_utc),
         maintenance_mode = VALUES(maintenance_mode),
         maintenance_reason = VALUES(maintenance_reason),
-        active_release_id = VALUES(active_release_id)`,
+        active_release_id = VALUES(active_release_id),
+        baseline_version = VALUES(baseline_version),
+        baseline_checksum = VALUES(baseline_checksum),
+        baseline_recorded_at_utc = VALUES(baseline_recorded_at_utc)`,
       [
         state.id || 'global',
         state.schemaVersion || BASELINE_SCHEMA_VERSION,
@@ -1512,6 +1617,9 @@ export class MysqlStore implements DataStore {
         state.maintenanceMode ? 1 : 0,
         state.maintenanceReason ?? null,
         state.activeReleaseId ?? null,
+        state.baselineVersion ?? null,
+        state.baselineChecksum ?? null,
+        state.baselineRecordedAtUtc ? toMysqlUtc(state.baselineRecordedAtUtc) : null,
       ],
     );
   }

@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { resolveServerUrl } from '../config/runtime';
 import type { PhotoStatus } from '../types/api';
 import styles from './EmployeeAvatar.module.css';
 
@@ -21,7 +22,7 @@ function getInitials(name: string): string {
 export function EmployeeAvatar({ name, photoUrl, photoStatus = 'none', size = 'md' }: EmployeeAvatarProps) {
   const [broken, setBroken] = useState(false);
   const needsReview = photoStatus === 'needs_review' || photoStatus === 'rejected';
-  const effectiveSrc = !broken && photoUrl && !needsReview ? photoUrl : null;
+  const effectiveSrc = !broken && photoUrl && !needsReview ? resolveServerUrl(photoUrl) : null;
   const initials = getInitials(name);
 
   return (

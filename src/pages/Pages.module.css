@@ -589,11 +589,11 @@
 
 .previewViewport {
   width: 100%;
-  height: 440px;
+  min-height: 360px;
   border: 1px solid var(--color-border);
   border-radius: var(--radius-sm);
   background-color: var(--color-surface-subtle);
-  overflow: auto;
+  overflow-x: auto;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1048,11 +1048,102 @@
 
 .permMatrixScroll {
   width: 100%;
-  max-height: 68vh;
-  overflow: auto;
+  overflow-x: auto;
+  overflow-y: visible;
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
   background-color: var(--color-surface);
+}
+
+.permTopTabBar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  border-bottom: 1px solid var(--color-border);
+  padding-bottom: 10px;
+}
+
+.permTopTabBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+  color: var(--color-text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.permTopTabBtn:hover {
+  border-color: var(--color-border-strong);
+  color: var(--color-text);
+  background-color: var(--color-surface-subtle);
+}
+
+.permTopTabBtnActive {
+  border-color: var(--color-primary);
+  background-color: var(--color-primary-soft);
+  color: var(--color-primary);
+  font-weight: 600;
+}
+
+.permGroupTabBar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.permGroupTabBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface-subtle);
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.permGroupTabBtn:hover {
+  border-color: var(--color-border-strong);
+  color: var(--color-text);
+}
+
+.permGroupTabBtnActive {
+  border-color: var(--color-primary);
+  background-color: var(--color-surface);
+  color: var(--color-primary);
+  font-weight: 600;
+}
+
+.permScopeGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 16px;
+}
+
+.permScopeOption {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background-color: var(--color-surface);
+  cursor: pointer;
+}
+
+.permScopeOptionSelected {
+  border-color: var(--color-primary);
+  background-color: var(--color-primary-soft);
 }
 
 .permMatrixTable {
@@ -1080,9 +1171,9 @@
 }
 
 .permMatrixThead th:first-child {
-  text-align: left;
+  text-align: start;
   position: sticky;
-  left: 0;
+  inset-inline-start: 0;
   z-index: 6;
 }
 
@@ -1100,7 +1191,7 @@
 
 .permColExtras {
   width: 260px;
-  text-align: left !important;
+  text-align: start !important;
 }
 
 .permMainRow td {
@@ -1115,7 +1206,7 @@
 
 .permMainRow td:first-child {
   position: sticky;
-  left: 0;
+  inset-inline-start: 0;
   z-index: 2;
   background-color: var(--color-surface-subtle);
 }
@@ -1131,7 +1222,7 @@
   font-weight: 700;
   color: var(--color-text);
   cursor: pointer;
-  text-align: left;
+  text-align: start;
 }
 
 .permGroupToggle:hover {
@@ -1142,7 +1233,7 @@
   font-size: 11px;
   font-weight: 500;
   color: var(--color-text-muted);
-  margin-left: 6px;
+  margin-inline-start: 6px;
 }
 
 .permSubRow td {
@@ -1158,12 +1249,12 @@
 }
 
 .permSubRow td:first-child {
-  text-align: left;
+  text-align: start;
   position: sticky;
-  left: 0;
+  inset-inline-start: 0;
   z-index: 1;
   background-color: inherit;
-  padding-left: 28px;
+  padding-inline-start: 20px;
 }
 
 .permSubLabel {
@@ -1199,7 +1290,7 @@
   flex-direction: column;
   align-items: flex-start;
   gap: 6px;
-  text-align: left;
+  text-align: start;
 }
 
 .permNotApplicable {
@@ -1209,10 +1300,6 @@
 
 /* Mobile / narrow screen card layout for Permission Matrix */
 @media (max-width: 768px) {
-  .permMatrixScroll {
-    max-height: 75vh;
-  }
-
   .permMatrixTable {
     min-width: 0;
     display: block;

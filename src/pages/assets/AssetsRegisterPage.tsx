@@ -692,7 +692,7 @@ export function AssetsRegisterPage({ lang, user, company, workSites, onNavigate 
         sortValue: (a) => `${a.projectName || ''} ${a.locationName || ''}`,
         render: (a) => (
           <div>
-            <div>{a.projectName || '—'}</div>
+            <div>{a.projectName || (isAr ? 'بدون مشروع' : 'No project')}</div>
             {a.locationName && <div className={styles.mutedText}>{a.locationName}</div>}
           </div>
         ),
@@ -1266,7 +1266,7 @@ export function AssetsRegisterPage({ lang, user, company, workSites, onNavigate 
                 setFLocationId('');
               }}
             >
-              <option value="">—</option>
+              <option value="">{isAr ? 'بدون مشروع' : 'No project'}</option>
               {workSites.map((ws) => (
                 <option key={ws.id} value={ws.id}>
                   {ws.name}
@@ -1383,14 +1383,14 @@ export function AssetsRegisterPage({ lang, user, company, workSites, onNavigate 
             <>
               <SelectField
                 id="tr-proj"
-                label={isAr ? 'المشروع الوجهة' : 'Project'}
+                label={isAr ? 'المشروع الوجهة (اختياري)' : 'Project (optional)'}
                 value={trProjectId}
                 onChange={(e) => {
                   setTrProjectId(e.target.value);
                   setTrLocationId('');
                 }}
-                required
               >
+                <option value="">{isAr ? 'بدون مشروع' : 'No project'}</option>
                 {workSites.map((ws) => (
                   <option key={ws.id} value={ws.id}>
                     {ws.name}

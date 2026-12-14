@@ -95,6 +95,15 @@ export interface RequestPrincipal {
   fullName: string;
   role: Role;
   projectScope?: 'all' | 'assigned';
+  departmentScope?: 'all' | 'assigned' | 'specific';
+  allowedDepartments?: string[];
+  sensitiveData?: {
+    salaryPayroll: boolean;
+    nationalId: boolean;
+    contactInfo: boolean;
+    gpsLocation: boolean;
+    confidentialDocs: boolean;
+  };
   assignedProjectIds?: string[];
   permissions: string[];
   pageMatrix?: Record<string, { view: boolean; add: boolean; edit: boolean; delete: boolean; extras: Record<string, boolean> }>;
@@ -537,7 +546,7 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
     workSiteName: {
       header: 'Project',
       weight: 1.3,
-      getValue: (e, siteMap) => siteMap.get(e.workSiteId)?.name || e.workSiteId,
+      getValue: (e, siteMap) => siteMap.get(e.workSiteId)?.name || (e.workSiteId || 'No project'),
     },
     departmentRole: {
       header: 'Department / Role',
@@ -647,7 +656,7 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         jobTitle: e.jobTitle,
         designation: e.designation || e.jobTitle || '',
         workSiteId: e.workSiteId,
-        workSiteName: siteMap.get(e.workSiteId)?.name || e.workSiteId,
+        workSiteName: siteMap.get(e.workSiteId)?.name || (e.workSiteId || ''),
         managerId: e.managerId,
         joiningDate: e.joiningDate,
         shiftId: e.shiftId,
@@ -2785,12 +2794,28 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         targetId: inv.id,
         summary: `Generated one-time activation link and code for ${inv.email}`,
       });
+      const rawActPath = `/activate?token=${encodeURIComponent(issued.linkToken)}`;
+      const fallbackOrigin = `${req.protocol}://${req.get('host') || 'localhost'}`;
+      const basePublic = ctx.serverConfig?.getPublicAppUrl(fallbackOrigin) || fallbackOrigin;
+      const rawBasePath = String(process.env.BASE_PATH || '/').trim();
+      const normBasePath = rawBasePath && rawBasePath !== '/' ? `/${rawBasePath.replace(/^\/+|\/+$/g, '')}/` : '/';
+      const basePrefix = normBasePath === '/' ? '' : normBasePath.slice(0, -1);
+      let activationUrl = `${basePublic.replace(/\/+$/, '')}${rawActPath}`;
+      try {
+        const u = new URL(basePublic);
+        if ((!u.pathname || u.pathname === '/') && basePrefix) {
+          activationUrl = `${u.origin}${basePrefix}${rawActPath}`;
+        }
+      } catch {
+        // fallback already set
+      }
       res.status(201).json({
         ticketId: issued.ticketId,
         invitationId: inv.id,
         code: issued.code,
         linkToken: issued.linkToken,
-        activationPath: `/activate?token=${encodeURIComponent(issued.linkToken)}`,
+        activationPath: rawActPath,
+        activationUrl,
         expiresAtUtc: issued.expiresAtUtc,
       });
     }),
@@ -6519,7 +6544,7 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
           employeeName: e.fullName,
           department: e.department,
           workSiteId: e.workSiteId,
-          workSiteName: siteMap.get(e.workSiteId)?.name || 'Unassigned Site',
+          workSiteName: siteMap.get(e.workSiteId)?.name || 'No project',
           shiftId: e.shiftId,
           managerId: e.managerId,
           consentAccepted: Boolean(e.consentRecordedAtUtc),

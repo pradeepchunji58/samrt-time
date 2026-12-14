@@ -718,7 +718,7 @@ export function getAllowedProjectIds(
     principal.role === 'Auditor' ||
     principal.projectScope === 'all'
   ) {
-    return null; // unrestricted within company
+    return null; // unrestricted within company (includes unassigned workSiteId '')
   }
   const emp = employees.find((e) => e.userId === principal.userId);
   if (
@@ -729,14 +729,18 @@ export function getAllowedProjectIds(
     principal.role === 'DepartmentHead' ||
     principal.projectScope === 'assigned'
   ) {
-    if (Array.isArray(principal.assignedProjectIds)) {
+    if (Array.isArray(principal.assignedProjectIds) && principal.assignedProjectIds.length > 0) {
       return new Set(principal.assignedProjectIds);
     }
-    if (emp && Array.isArray(emp.assignedProjectIds)) {
+    if (emp && Array.isArray(emp.assignedProjectIds) && emp.assignedProjectIds.length > 0) {
       return new Set(emp.assignedProjectIds);
     }
     if (emp?.workSiteId) {
       return new Set([emp.workSiteId]);
+    }
+    if (emp && !emp.workSiteId) {
+      // Unassigned employee in a company with no default project yet
+      return new Set(['']);
     }
     // Synthetic header test harness with no employee record and no x-test-projects header
     return principal.role === 'ProjectManager' ? new Set<string>() : null;
@@ -754,18 +758,44 @@ export function getAllowedProjectIds(
   if (emp?.workSiteId) {
     return new Set([emp.workSiteId]);
   }
-  return new Set<string>();
+  return new Set<string>(['']);
 }
 
 export function getVisibleTeamUserIds(
-  principal: { userId: string; role: Role; assignedProjectIds?: string[] },
+  principal: {
+    userId: string;
+    role: Role;
+    assignedProjectIds?: string[];
+    departmentScope?: 'all' | 'assigned' | 'specific';
+    allowedDepartments?: string[];
+  },
   employees: EmployeeRecord[],
 ): Set<string> | null {
+  const empRecord = employees.find((e) => e.userId === principal.userId);
+  const deptAllowed = (target: EmployeeRecord): boolean => {
+    if (!principal.departmentScope || principal.departmentScope === 'all') return true;
+    const tDept = (target.department || '').trim().toLowerCase();
+    if (principal.departmentScope === 'specific') {
+      const list = new Set((principal.allowedDepartments || []).map((d) => d.trim().toLowerCase()).filter(Boolean));
+      return list.size === 0 ? true : list.has(tDept);
+    }
+    // 'assigned' -> match actor's own department
+    if (!empRecord?.department) return true;
+    return tDept === empRecord.department.trim().toLowerCase();
+  };
+
   if (
     principal.role === 'SuperAdmin' ||
     principal.role === 'CompanyAdmin' ||
     principal.role === 'HR'
   ) {
+    if (principal.departmentScope && principal.departmentScope !== 'all') {
+      const ids = new Set<string>([principal.userId]);
+      for (const emp of employees) {
+        if (deptAllowed(emp)) ids.add(emp.userId);
+      }
+      return ids;
+    }
     return null; // unrestricted within company
   }
   if (principal.role === 'Employee') {
@@ -773,15 +803,16 @@ export function getVisibleTeamUserIds(
   }
   if (principal.role === 'ProjectAdmin' || principal.role === 'ProjectManager') {
     const allowedProjects = getAllowedProjectIds(principal, employees);
-    if (!allowedProjects) {
+    if (!allowedProjects && (!principal.departmentScope || principal.departmentScope === 'all')) {
       return null;
     }
     const ids = new Set<string>([principal.userId]);
     for (const emp of employees) {
-      if (
+      const inProject =
+        !allowedProjects ||
         allowedProjects.has(emp.workSiteId) ||
-        (Array.isArray(emp.assignedProjectIds) && emp.assignedProjectIds.some((pid) => allowedProjects.has(pid)))
-      ) {
+        (Array.isArray(emp.assignedProjectIds) && emp.assignedProjectIds.some((pid) => allowedProjects.has(pid)));
+      if (inProject && deptAllowed(emp)) {
         ids.add(emp.userId);
       }
     }
@@ -789,7 +820,6 @@ export function getVisibleTeamUserIds(
   }
   // Manager sees self + direct reports (+ assigned projects if explicitly configured)
   const ids = new Set<string>([principal.userId]);
-  const empRecord = employees.find((e) => e.userId === principal.userId);
   const managerProjects =
     Array.isArray(principal.assignedProjectIds) && principal.assignedProjectIds.length > 0
       ? new Set(principal.assignedProjectIds)
@@ -798,8 +828,8 @@ export function getVisibleTeamUserIds(
         : null;
   for (const emp of employees) {
     if (emp.managerId === principal.userId) {
-      ids.add(emp.userId);
-    } else if (managerProjects && managerProjects.has(emp.workSiteId)) {
+      if (deptAllowed(emp)) ids.add(emp.userId);
+    } else if (managerProjects && managerProjects.has(emp.workSiteId) && deptAllowed(emp)) {
       ids.add(emp.userId);
     }
   }

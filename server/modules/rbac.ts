@@ -5,6 +5,20 @@ export type MatrixAction = 'view' | 'add' | 'edit' | 'delete';
 export type RoleColorKey = 'amber' | 'emerald' | 'blue' | 'indigo' | 'slate' | 'teal' | 'violet' | 'rose';
 export type RoleIconKey = 'crown' | 'shield' | 'users' | 'briefcase' | 'user' | 'wrench' | 'checkSquare' | 'star';
 
+export interface RoleDataScopeConfig {
+  projectScope: 'all' | 'assigned';
+  departmentScope: 'all' | 'assigned' | 'specific';
+  allowedDepartments: string[];
+}
+
+export interface RoleSensitiveDataConfig {
+  salaryPayroll: boolean;
+  nationalId: boolean;
+  contactInfo: boolean;
+  gpsLocation: boolean;
+  confidentialDocs: boolean;
+}
+
 export interface CompanyRole {
   id: string;
   companyId: string;
@@ -18,12 +32,70 @@ export interface CompanyRole {
   isBuiltIn: boolean;
   isCrown?: boolean;
   projectScope: 'all' | 'assigned';
+  dataScope?: RoleDataScopeConfig;
+  sensitiveData?: RoleSensitiveDataConfig;
   active: boolean;
   version: number;
   lastChangedAtUtc: string | null;
   lastChangedBy: string | null;
   lastChangedByName: string | null;
   createdAtUtc: string;
+}
+
+export function defaultDataScopeForRole(roleKey: string, projectScope: 'all' | 'assigned'): RoleDataScopeConfig {
+  if (roleKey === 'CompanyAdmin' || roleKey === 'HR' || roleKey === 'AssetManager' || roleKey === 'Auditor' || projectScope === 'all') {
+    return { projectScope: 'all', departmentScope: 'all', allowedDepartments: [] };
+  }
+  if (roleKey === 'DepartmentHead' || roleKey === 'Manager' || roleKey === 'Employee' || roleKey === 'User') {
+    return { projectScope, departmentScope: 'assigned', allowedDepartments: [] };
+  }
+  return { projectScope, departmentScope: 'all', allowedDepartments: [] };
+}
+
+export function defaultSensitiveDataForRole(roleKey: string): RoleSensitiveDataConfig {
+  if (roleKey === 'CompanyAdmin' || roleKey === 'HR') {
+    return {
+      salaryPayroll: true,
+      nationalId: true,
+      contactInfo: true,
+      gpsLocation: true,
+      confidentialDocs: true,
+    };
+  }
+  if (roleKey === 'ProjectAdmin' || roleKey === 'ProjectManager') {
+    return {
+      salaryPayroll: false,
+      nationalId: false,
+      contactInfo: true,
+      gpsLocation: true,
+      confidentialDocs: false,
+    };
+  }
+  if (roleKey === 'AssetManager' || roleKey === 'Auditor') {
+    return {
+      salaryPayroll: false,
+      nationalId: false,
+      contactInfo: true,
+      gpsLocation: false,
+      confidentialDocs: true,
+    };
+  }
+  if (roleKey === 'DepartmentHead' || roleKey === 'Manager' || roleKey === 'StoreKeeper' || roleKey === 'ProjectITAdmin') {
+    return {
+      salaryPayroll: false,
+      nationalId: false,
+      contactInfo: true,
+      gpsLocation: false,
+      confidentialDocs: false,
+    };
+  }
+  return {
+    salaryPayroll: false,
+    nationalId: false,
+    contactInfo: false,
+    gpsLocation: false,
+    confidentialDocs: false,
+  };
 }
 
 export interface PageActionPermissions {
@@ -580,6 +652,8 @@ export function createSeedRolesForCompany(companyId: string): CompanyRole[] {
     isBuiltIn: seed.isBuiltIn,
     ...(seed.isCrown ? { isCrown: true } : {}),
     projectScope: seed.projectScope,
+    dataScope: defaultDataScopeForRole(seed.key, seed.projectScope),
+    sensitiveData: defaultSensitiveDataForRole(seed.key),
     active: true,
     version: 1,
     lastChangedAtUtc: null,
@@ -646,6 +720,9 @@ export interface EffectiveRbacResolution {
   permissions: string[];
   roles: string[];
   projectScope: 'all' | 'assigned';
+  departmentScope: 'all' | 'assigned' | 'specific';
+  allowedDepartments: string[];
+  sensitiveData: RoleSensitiveDataConfig;
   pageMatrix: Record<string, PageActionPermissions>;
   permissionVersion: number;
   unmaskPhone: boolean;
@@ -669,6 +746,15 @@ export function resolveEffectiveRbac(params: {
       permissions: ['*'],
       roles: ['SuperAdmin'],
       projectScope: 'all',
+      departmentScope: 'all',
+      allowedDepartments: [],
+      sensitiveData: {
+        salaryPayroll: true,
+        nationalId: true,
+        contactInfo: true,
+        gpsLocation: true,
+        confidentialDocs: true,
+      },
       pageMatrix: {},
       permissionVersion: params.matrix?.permissionVersion ?? 1,
       unmaskPhone: true,
@@ -691,15 +777,58 @@ export function resolveEffectiveRbac(params: {
   const permSet = new Set<string>(['auth:session']); // baseline session self-management
 
   let hasAllScope = false;
+  let hasAllDeptScope = false;
+  let hasAssignedDeptScope = false;
+  const specificDepts = new Set<string>();
+  const sensitiveData: RoleSensitiveDataConfig = {
+    salaryPayroll: false,
+    nationalId: false,
+    contactInfo: false,
+    gpsLocation: false,
+    confidentialDocs: false,
+  };
   let unmaskPhone = false;
   let viewSensitiveId = false;
 
   for (const rKey of heldKeys) {
     const rDef = roleByKey.get(rKey);
-    if (rDef && rDef.projectScope === 'all') {
+    const scope = rDef?.dataScope ?? defaultDataScopeForRole(rKey, rDef?.projectScope ?? 'assigned');
+    if (rDef?.projectScope === 'all' || scope.projectScope === 'all') {
       hasAllScope = true;
     } else if (!rDef && (rKey === 'CompanyAdmin' || rKey === 'HR' || rKey === 'AssetManager' || rKey === 'Auditor')) {
       hasAllScope = true;
+    }
+    if (scope.departmentScope === 'all') {
+      hasAllDeptScope = true;
+    } else if (scope.departmentScope === 'assigned') {
+      hasAssignedDeptScope = true;
+    } else if (scope.departmentScope === 'specific' && Array.isArray(scope.allowedDepartments)) {
+      for (const d of scope.allowedDepartments) {
+        if (String(d).trim()) specificDepts.add(String(d).trim());
+      }
+    }
+    const sens = rDef?.sensitiveData ?? defaultSensitiveDataForRole(rKey);
+    if (sens.salaryPayroll) sensitiveData.salaryPayroll = true;
+    if (sens.nationalId) {
+      sensitiveData.nationalId = true;
+      viewSensitiveId = true;
+      permSet.add('employees:view_sensitive');
+    }
+    if (sens.contactInfo) {
+      sensitiveData.contactInfo = true;
+      unmaskPhone = true;
+      permSet.add('employees:unmask_phone');
+    }
+    if (sens.gpsLocation) {
+      sensitiveData.gpsLocation = true;
+      permSet.add('attendance:view_gps');
+    }
+    if (sens.confidentialDocs) {
+      sensitiveData.confidentialDocs = true;
+      permSet.add('documents:view_confidential');
+    }
+    if (sens.salaryPayroll) {
+      permSet.add('payroll:view_salary');
     }
   }
 
@@ -740,8 +869,14 @@ export function resolveEffectiveRbac(params: {
     for (const ex of page.extraActions) {
       if (merged.extras[ex.key] && !page.superAdminOnly) {
         if (ex.permissionCode) permSet.add(ex.permissionCode);
-        if (ex.key === 'unmaskPhone') unmaskPhone = true;
-        if (ex.key === 'viewSensitiveId') viewSensitiveId = true;
+        if (ex.key === 'unmaskPhone') {
+          unmaskPhone = true;
+          sensitiveData.contactInfo = true;
+        }
+        if (ex.key === 'viewSensitiveId') {
+          viewSensitiveId = true;
+          sensitiveData.nationalId = true;
+        }
       }
     }
   }
@@ -805,10 +940,19 @@ export function resolveEffectiveRbac(params: {
     permSet.add('employees:read');
   }
 
+  const departmentScope: 'all' | 'assigned' | 'specific' = hasAllDeptScope
+    ? 'all'
+    : specificDepts.size > 0 && !hasAssignedDeptScope
+      ? 'specific'
+      : 'assigned';
+
   return {
     permissions: Array.from(permSet),
     roles: heldKeys,
     projectScope: hasAllScope ? 'all' : 'assigned',
+    departmentScope,
+    allowedDepartments: Array.from(specificDepts),
+    sensitiveData,
     pageMatrix,
     permissionVersion: params.matrix?.permissionVersion ?? 1,
     unmaskPhone,
@@ -848,6 +992,8 @@ export function syncRolesAndMatrixWithCatalog(params: {
     isBuiltIn: seed.isBuiltIn,
     ...(seed.isCrown ? { isCrown: true } : {}),
     projectScope: seed.projectScope,
+    dataScope: defaultDataScopeForRole(seed.key, seed.projectScope),
+    sensitiveData: defaultSensitiveDataForRole(seed.key),
     active: true,
     version: 1,
     lastChangedAtUtc: null,
@@ -856,7 +1002,13 @@ export function syncRolesAndMatrixWithCatalog(params: {
     createdAtUtc: now,
   }));
 
-  const allRoles = [...params.roles, ...missingRoles];
+  const normalizedRoles = params.roles.map((r) => ({
+    ...r,
+    dataScope: r.dataScope ?? defaultDataScopeForRole(r.key, r.projectScope),
+    sensitiveData: r.sensitiveData ?? defaultSensitiveDataForRole(r.key),
+  }));
+
+  const allRoles = [...normalizedRoles, ...missingRoles];
   const defaultCells = buildDefaultMatrixCells({
     roleKeys: allRoles.map((r) => r.key),
     modules: params.modules,

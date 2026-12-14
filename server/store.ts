@@ -7,6 +7,7 @@ export type { CompanyRole, CompanyPermissionMatrix };
 import { createSeedRolesForCompany } from './modules/rbac.ts';
 import type { DocumentVaultConfigRecord, StoredDocumentRecord, VaultProvider } from './modules/document-vault.ts';
 export type { DocumentVaultConfigRecord, StoredDocumentRecord, VaultProvider };
+import type { RawSchemaInspection } from './modules/db-lifecycle.ts';
 
 import type {
   AssetActivityRecord,
@@ -57,6 +58,16 @@ export type ThemePreference = 'light' | 'dark' | 'system';
 
 export const DEFAULT_APP_NAME = 'Workspace';
 export const DEFAULT_WORK_SITE_LABEL = 'Project';
+export const DEFAULT_TDC_COMPANY_NAME = 'TDC Head Office';
+export const DEFAULT_TDC_COMPANY_NAME_AR = 'المقر الرئيسي لـ TDC';
+export const LEGACY_DEFAULT_COMPANY_NAMES = [
+  'tdc',
+  'yanbu',
+  'tdc yanbu',
+  'tdc yanbu project',
+  'workspace hq',
+  'workspace',
+];
 export const DEMO_COMPANY_CODE = 'DEMO';
 export const COMPANY_CODE_RE = /^[A-Z]{4,5}$/;
 
@@ -267,6 +278,9 @@ export interface SystemSchemaState {
   maintenanceMode: boolean;
   maintenanceReason?: string;
   activeReleaseId?: string;
+  baselineVersion?: string;
+  baselineChecksum?: string;
+  baselineRecordedAtUtc?: string;
 }
 
 export interface SystemUpdateHistoryRecord {
@@ -401,6 +415,7 @@ export interface WorkSite {
   managerName?: string;
   contactPhone?: string;
   notes?: string;
+  isSample?: boolean;
   active: boolean;
   createdAtUtc: string;
   updatedAtUtc?: string;
@@ -551,6 +566,27 @@ export function defaultOnboardingConfig(): OnboardingConfig {
   };
 }
 
+export function getEnvSmtpDefaults(): EmailSettings {
+  const host = (process.env.SMTP_HOST || '').trim();
+  const port = Number(process.env.SMTP_PORT || 587) || 587;
+  const username = (process.env.SMTP_USER || process.env.SMTP_USERNAME || '').trim();
+  const fromEmail = (process.env.SMTP_FROM || username || '').trim();
+  const useTls =
+    process.env.SMTP_SECURE !== undefined
+      ? process.env.SMTP_SECURE === 'true' || process.env.SMTP_TLS !== 'false'
+      : port === 465 || port === 587;
+  return {
+    enabled: Boolean(host && fromEmail),
+    provider: 'smtp',
+    host,
+    port,
+    username,
+    fromEmail,
+    useTls,
+    hasPassword: Boolean(process.env.SMTP_PASS || process.env.SMTP_PASSWORD),
+  };
+}
+
 export function defaultCompanyPolicies(): Pick<
   Company,
   | 'defaultLanguage'
@@ -578,16 +614,7 @@ export function defaultCompanyPolicies(): Pick<
       sessionTimeoutMinutes: 30,
       ssoStatus: 'coming_soon',
     },
-    emailSettings: {
-      enabled: false,
-      provider: 'smtp',
-      host: '',
-      port: 587,
-      username: '',
-      fromEmail: '',
-      useTls: true,
-      hasPassword: false,
-    },
+    emailSettings: getEnvSmtpDefaults(),
     onboardingConfig: defaultOnboardingConfig(),
     locationRetentionDays: 30,
     locationTrackingEnabled: true,
@@ -901,6 +928,9 @@ export interface DataStore {
   saveSystemSchemaState(state: SystemSchemaState): Promise<void>;
   listSystemUpdateHistory(): Promise<SystemUpdateHistoryRecord[]>;
   appendSystemUpdateHistory(rec: SystemUpdateHistoryRecord): Promise<void>;
+  ensureSchema?(): Promise<void>;
+  inspectRawSchema?(): Promise<RawSchemaInspection>;
+  withTransaction?<T>(fn: () => Promise<T>): Promise<T>;
   countCollections(): Promise<Record<string, number>>;
   exportAllCollections(companyIdFilter?: string): Promise<ExportedCollectionMap>;
   importCollectionRecords(
@@ -2740,6 +2770,26 @@ export function authorizeMenuRoute(params: {
     if (matched) break;
   }
 
+  // Layered subpath routes (Task H1): keep direct URL navigation valid under parent pages
+  if (!matched) {
+    const layeredPrefixes: Array<{ prefix: string; entryId: string; moduleId: string }> = [
+      { prefix: '/settings/company-profile/', entryId: 'settings-company-profile', moduleId: 'companies' },
+      { prefix: '/settings/email/', entryId: 'settings-email', moduleId: 'companies' },
+      { prefix: '/settings/roles-access/', entryId: 'settings-roles', moduleId: 'companies' },
+      { prefix: '/assets/handover/', entryId: 'assets-handover', moduleId: 'assets' },
+    ];
+    for (const lp of layeredPrefixes) {
+      if (canonicalPath.startsWith(lp.prefix)) {
+        const mod = REGISTERED_MODULES.find((m) => m.id === lp.moduleId);
+        const regEntry = mod?.menuEntries.find((e) => e.id === lp.entryId);
+        if (regEntry) {
+          matched = { entry: { ...regEntry, moduleId: lp.moduleId }, moduleId: lp.moduleId };
+        }
+        break;
+      }
+    }
+  }
+
   // Dynamic detail & report sub-routes inside Assets
   if (!matched && (canonicalPath.startsWith('/assets/detail/') || canonicalPath === '/assets/reports/warranty')) {
     const assetsMod = REGISTERED_MODULES.find((m) => m.id === 'assets');
@@ -4499,6 +4549,7 @@ export async function seedInitialCompaniesAndData(
       shiftStartLocal: '08:30',
       shiftEndLocal: '17:00',
       contactPhone: '+966 11 400 1000',
+      isSample: true,
       active: true,
       createdAtUtc: nowIso,
       updatedAtUtc: nowIso,
@@ -4524,6 +4575,7 @@ export async function seedInitialCompaniesAndData(
       verificationMode: 'remote_reason',
       shiftStartLocal: '07:00',
       shiftEndLocal: '15:30',
+      isSample: true,
       active: true,
       createdAtUtc: nowIso,
       updatedAtUtc: nowIso,
@@ -4550,6 +4602,7 @@ export async function seedInitialCompaniesAndData(
       webPunchPolicy: 'allow',
       shiftStartLocal: '08:30',
       shiftEndLocal: '17:00',
+      isSample: true,
       active: true,
       createdAtUtc: nowIso,
       updatedAtUtc: nowIso,
@@ -4813,23 +4866,23 @@ export async function seedInitialCompaniesAndData(
     });
   }
 
-  // Seed second non-demo tenant company: TDC (allowSeededCode exception for 'TDC')
+  // Seed second non-demo tenant company: TDC Head Office (starts with 0 projects; allowSeededCode exception for 'TDC')
   const existingSecond = (await store.findCompanyByCode('TDC')) ?? (await store.findCompanyBySlug('tdc'));
   const secondCompanyId = existingSecond?.id || uuidv7();
   if (!existingSecond) {
     await store.createCompany({
       id: secondCompanyId,
-      name: 'TDC',
-      nameAr: 'تي دي سي',
+      name: DEFAULT_TDC_COMPANY_NAME,
+      nameAr: DEFAULT_TDC_COMPANY_NAME_AR,
       slug: 'tdc',
       code: 'TDC',
       appName: DEFAULT_APP_NAME,
       workSiteLabel: DEFAULT_WORK_SITE_LABEL,
       isDemo: false,
       registrationNumber: 'CR-4030998877',
-      address: 'King Abdulaziz Industrial City, Yanbu, Saudi Arabia',
+      address: 'Olaya District, Riyadh, Saudi Arabia',
       contactEmail: 'ops@tdc.sa',
-      contactPhone: '+966 14 391 0200',
+      contactPhone: '+966 11 400 2000',
       defaultTimezone: 'Asia/Riyadh',
       ...defaultCompanyPolicies(),
       weekendDays: ['FRI', 'SAT'],
@@ -4840,33 +4893,8 @@ export async function seedInitialCompaniesAndData(
     });
   }
 
-  const existingSecondSites = await store.listWorkSites(secondCompanyId);
-  const existingYanbu = existingSecondSites.find(
-    (s) => (s.code && s.code.toUpperCase() === 'YNB-01') || s.name.trim().toLowerCase() === 'tdc yanbu project',
-  );
-  const yanbuSiteId = existingYanbu?.id ?? uuidv7();
-  if (!existingYanbu) {
-    await store.createWorkSite({
-      id: yanbuSiteId,
-      companyId: secondCompanyId,
-      code: 'YNB-01',
-      name: 'TDC Yanbu Project',
-      nameAr: 'مشروع ينبع - تي دي سي',
-      address: 'King Abdulaziz Industrial City, Yanbu',
-      department: 'Grid Telemetry',
-      siteType: 'remote_area',
-      timezone: 'Asia/Riyadh',
-      latitude: 24.0895,
-      longitude: 38.0618,
-      radiusMeters: 600,
-      verificationMode: 'supervisor_approval',
-      shiftStartLocal: '07:30',
-      shiftEndLocal: '16:00',
-      active: true,
-      createdAtUtc: nowIso,
-      updatedAtUtc: nowIso,
-    });
-  }
+  // No built-in default project is created for TDC (users add their first project explicitly).
+  const yanbuSiteId = '';
 
   const existingTdcAdmin = await store.findUserByCompanyIdentifier(secondCompanyId, 'TDC-ADMIN');
   const tdcAdminUserId = existingTdcAdmin?.id ?? uuidv7();

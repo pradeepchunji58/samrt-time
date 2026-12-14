@@ -528,6 +528,34 @@
   font-weight: 500;
 }
 
+.maintenanceBanner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px var(--space-6);
+  background-color: var(--color-warning-soft);
+  border-bottom: 1px solid var(--color-warning);
+  color: var(--color-text);
+  font-size: 13px;
+}
+
+.maintenanceBannerText {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 320px;
+}
+
+.maintenanceBannerActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
 .content {
   padding: var(--space-6);
   width: 100%;

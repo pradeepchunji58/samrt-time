@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Download, RefreshCw, Trash2 } from 'lucide-react';
 import { api } from '../../api/client';
+import { resolveServerUrl } from '../../config/runtime';
 import { assetBadgeStyle, formatDateShort } from '../../components/assets/assetHelpers';
 import styles from '../../components/assets/assets.module.css';
 import { Button } from '../../components/ui/Button';
@@ -143,7 +144,7 @@ export function AssetsDocumentVaultPage({ lang, user, company, workSites, onNavi
       render: (d) => (
         <div className={styles.iconActionGroup}>
           <a
-            href={d.downloadUrl || `/api/v1/assets/documents/${encodeURIComponent(d.id)}/download`}
+            href={resolveServerUrl(d.downloadUrl || `/api/v1/assets/documents/${encodeURIComponent(d.id)}/download`)}
             download={d.originalName}
             className={styles.iconActionBtn}
             title={isAr ? 'تنزيل الوثيقة' : 'Download Document'}

@@ -1,3 +1,5 @@
+import { getConfiguredCompanyCode } from '../config/runtime';
+
 export type ThemeMode = 'light' | 'dark' | 'system';
 
 export const THEME_STORAGE_KEY = 'sa_theme';
@@ -67,6 +69,10 @@ export function getInitialLoginCompanyCode(): string {
     }
   } catch {
     // Ignore storage errors
+  }
+  const configured = getConfiguredCompanyCode();
+  if (configured && configured.trim()) {
+    return configured.trim().toUpperCase();
   }
   return DEMO_CODE;
 }

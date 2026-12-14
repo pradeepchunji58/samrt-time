@@ -3,28 +3,77 @@ import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
+import {normalizeBasePath} from './shared/base-path';
+import {buildServiceWorkerScript, buildWebManifest} from './shared/pwa-assets';
+
+export {buildServiceWorkerScript, buildWebManifest};
 
 export default defineConfig(() => {
+  const basePath = normalizeBasePath(process.env.BASE_PATH);
+
   return {
+    base: basePath,
     plugins: [
       react(),
       tailwindcss(),
-      // Copies src/assets into dist/ so root-relative URLs like
-      // "/src/assets/images/..." (e.g. generate_image output) still resolve
-      // in production builds. Do not remove.
       {
-        name: 'copy-unbundled-src-assets',
+        name: 'inject-base-path-links',
+        transformIndexHtml(html) {
+          let out = html
+            .replace(/href="\/manifest\.webmanifest"/g, `href="${basePath}manifest.webmanifest"`)
+            .replace(/href="\/favicon\.ico"/g, `href="${basePath}favicon.ico"`);
+          if (out.includes('name="app-base-path"')) {
+            out = out.replace(
+              /<meta name="app-base-path" content="[^"]*"\s*\/?>/i,
+              `<meta name="app-base-path" content="${basePath}" />`,
+            );
+          } else {
+            out = out.replace(
+              /<head>/i,
+              `<head>\n    <meta name="app-base-path" content="${basePath}" />`,
+            );
+          }
+          return out;
+        },
+      },
+      // Copies src/assets and favicon, and writes base-aware manifest.webmanifest & sw.js
+      {
+        name: 'copy-unbundled-assets-and-pwa',
         apply: 'build',
         closeBundle(error?: Error): void {
           if (error) {
             return;
           }
           const distDir = path.resolve(import.meta.dirname, 'dist');
+          if (!fs.existsSync(distDir)) return;
+
           const srcAssets = path.resolve(import.meta.dirname, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
-          if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
+          if (fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+
+          const rootFavicon = path.resolve(import.meta.dirname, 'favicon.ico');
+          const publicFavicon = path.resolve(import.meta.dirname, 'public/favicon.ico');
+          const distFavicon = path.resolve(distDir, 'favicon.ico');
+          if (!fs.existsSync(distFavicon)) {
+            if (fs.existsSync(publicFavicon)) {
+              fs.copyFileSync(publicFavicon, distFavicon);
+            } else if (fs.existsSync(rootFavicon)) {
+              fs.copyFileSync(rootFavicon, distFavicon);
+            }
+          }
+
+          fs.writeFileSync(
+            path.join(distDir, 'manifest.webmanifest'),
+            buildWebManifest(basePath),
+            'utf8',
+          );
+          fs.writeFileSync(
+            path.join(distDir, 'sw.js'),
+            buildServiceWorkerScript(basePath),
+            'utf8',
+          );
         },
       },
     ],
