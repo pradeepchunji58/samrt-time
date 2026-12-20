@@ -17,6 +17,7 @@ import { buildBuiltinMigrations, MigrationRunner, type MigrationDefinition } fro
 import { BackupManager, LocalBackupStorage } from './modules/backup.ts';
 import { UpdateManager } from './modules/updates.ts';
 import { DocumentVaultService } from './modules/document-vault.ts';
+import { ReportingStore } from './modules/reporting-store.ts';
 import {
   computeBookValue,
   defaultAssetCategoriesSeed,
@@ -70,6 +71,7 @@ export interface AppContext {
   cache: ResilientCacheService;
   realtimePublisher: RedisRealtimePublisher;
   healthMonitor: ConnectionHealthMonitor;
+  reportingStore: ReportingStore;
   serverConfig?: ServerConfigStore;
   recordLoginDiagnostic: (entry: LoginDiagnosticEntry) => void;
   getLoginDiagnostics: () => LoginDiagnosticEntry[];
@@ -143,6 +145,15 @@ export function createAppContext(
     migrations,
     serverConfig: options?.serverConfig,
   });
+  const reportingStore = new ReportingStore({
+    getStore,
+    getEnabled: () => options?.serverConfig?.getDuckDbConfig().useFastReportingStore ?? true,
+    getSyncIntervalSeconds: () => options?.serverConfig?.getDuckDbConfig().reportingSyncIntervalSeconds ?? 180,
+    getMaxStalenessSeconds: () => options?.serverConfig?.getDuckDbConfig().reportingMaxStalenessSeconds ?? 600,
+    memoryLimit: options?.serverConfig?.getDuckDbConfig().memoryLimit,
+    threads: options?.serverConfig?.getDuckDbConfig().threads,
+    tempDir: options?.serverConfig?.getDuckDbConfig().tempDir,
+  });
   const loginDiagnostics: LoginDiagnosticEntry[] = [];
   const ctx: AppContext = {
     getStore,
@@ -168,6 +179,7 @@ export function createAppContext(
     cache,
     realtimePublisher,
     healthMonitor,
+    reportingStore,
     serverConfig: options?.serverConfig,
     recordLoginDiagnostic(entry: LoginDiagnosticEntry) {
       loginDiagnostics.unshift(entry);

@@ -7,6 +7,7 @@ import {
 } from '../components/DocumentSplitPreviewPane';
 import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
+import { PageHeader, StatusChip } from '../components/ui';
 import { StatusText } from '../components/ui/StatusText';
 import { Table, type Column } from '../components/ui/Table';
 import { Tabs } from '../components/ui/Tabs';
@@ -334,13 +335,13 @@ export function EmployeeDocumentsPage({ lang, user, workSites, onNavigate, onOpe
       filterType: 'select',
       filterValue: (r) => r.reviewStatus,
       render: (r) => (
-        <StatusText
+        <StatusChip
           tone={
             r.reviewStatus === 'approved'
-              ? 'success'
+              ? 'green'
               : r.reviewStatus === 'rejected'
-                ? 'danger'
-                : 'warning'
+                ? 'red'
+                : 'peach'
           }
           label={r.reviewStatus}
         />
@@ -431,37 +432,47 @@ export function EmployeeDocumentsPage({ lang, user, workSites, onNavigate, onOpe
   ];
 
   return (
-    <Card
-      title={t.uploadedDocumentsLabel || 'Employee Documents'}
-      action={
-        <div className={`${styles.actionRow} ${styles.noPrint}`}>
-          <Tabs
-            value={sectionTab}
-            onChange={(val) => {
-              setSectionTab(val);
-              setError(null);
-            }}
-            options={[
-              { value: 'assigned', label: `Assigned (${items.length})` },
-              { value: 'unassigned', label: `Unassigned files (${unassignedItems.length})` },
-            ]}
-          />
-          {sectionTab === 'assigned' && (
+    <div className={styles.pageStack}>
+      <PageHeader
+        title={t.uploadedDocumentsLabel || (lang === 'ar' ? 'مستندات الموظفين' : 'Employee Documents')}
+        subtitle={
+          lang === 'ar'
+            ? `${items.length} مستند مرتبط · ${unassignedItems.length} غير مرتبط`
+            : `${items.length} assigned · ${unassignedItems.length} unassigned Drive files`
+        }
+      />
+
+      <Card
+        title={sectionTab === 'assigned' ? (lang === 'ar' ? 'المستندات المرتبطة' : 'Assigned Documents') : (lang === 'ar' ? 'ملفات Drive غير المرتبطة' : 'Unassigned Drive Files')}
+        action={
+          <div className={`${styles.actionRow} ${styles.noPrint}`}>
             <Tabs
-              value={viewMode}
-              onChange={setViewMode}
+              value={sectionTab}
+              onChange={(val) => {
+                setSectionTab(val);
+                setError(null);
+              }}
               options={[
-                { value: 'table', label: 'Table' },
-                { value: 'tiles', label: 'Tiles' },
-                { value: 'labels', label: 'Labels (4×10)' },
+                { value: 'assigned', label: lang === 'ar' ? 'مرتبطة' : 'Assigned', count: items.length },
+                { value: 'unassigned', label: lang === 'ar' ? 'غير مرتبطة' : 'Unassigned', count: unassignedItems.length },
               ]}
             />
-          )}
-        </div>
-      }
-    >
-      {error && <div className={styles.errorBox} style={{ marginBottom: 12 }}>{error}</div>}
-      {notice && <div className={styles.successBox} style={{ marginBottom: 12 }}>{notice}</div>}
+            {sectionTab === 'assigned' && (
+              <Tabs
+                value={viewMode}
+                onChange={setViewMode}
+                options={[
+                  { value: 'table', label: 'Table' },
+                  { value: 'tiles', label: 'Tiles' },
+                  { value: 'labels', label: 'Labels (4×10)' },
+                ]}
+              />
+            )}
+          </div>
+        }
+      >
+        {error && <div className={`${styles.errorBox} ${styles.spacedNotice}`}>{error}</div>}
+        {notice && <div className={`${styles.successBox} ${styles.spacedNotice}`}>{notice}</div>}
 
       {sectionTab === 'unassigned' ? (
         <div className={styles.vaultStack}>
@@ -806,6 +817,7 @@ export function EmployeeDocumentsPage({ lang, user, workSites, onNavigate, onOpe
           )}
         </>
       )}
-    </Card>
+      </Card>
+    </div>
   );
 }

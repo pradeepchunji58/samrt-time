@@ -424,13 +424,13 @@
 }
 
 .pageBtn {
-  min-width: 30px;
-  height: 30px;
-  padding: 0 8px;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-sm);
-  background-color: var(--color-surface);
-  color: var(--color-text);
+  min-width: 32px;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  background-color: var(--surface);
+  color: var(--ink);
   font-size: 12px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
@@ -438,12 +438,13 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
 
 .pageBtn:hover:not(:disabled) {
-  border-color: var(--color-primary);
-  color: var(--color-primary);
-  background-color: var(--color-surface-subtle);
+  border-color: var(--olive);
+  color: var(--ink);
+  background-color: var(--surface-2);
 }
 
 .pageBtn:disabled {
@@ -452,15 +453,15 @@
 }
 
 .pageBtnActive {
-  border-color: var(--color-primary);
-  background-color: var(--color-primary);
-  color: #fff;
+  border-color: var(--btn-primary-bg);
+  background-color: var(--btn-primary-bg);
+  color: var(--btn-primary-ink);
   font-weight: 600;
 }
 
 .pageBtnActive:hover:not(:disabled) {
-  color: #fff;
-  background-color: var(--color-primary);
+  color: var(--btn-primary-ink);
+  background-color: var(--btn-primary-hover);
 }
 
 .ellipsis {

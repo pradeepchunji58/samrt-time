@@ -381,6 +381,13 @@ export class UpdateManager {
     if (pkg.migrationPack.targetSchemaVersion !== pkg.manifest.version && compareSemver(pkg.migrationPack.targetSchemaVersion, pkg.manifest.version) > 0) {
       throw new Error(`Migration pack target schema (${pkg.migrationPack.targetSchemaVersion}) exceeds release version (${pkg.manifest.version})`);
     }
+    const forbiddenExtra = (pkg.extraFiles ?? []).find((f) => /(^|[\\/])openspec([\\/]|$)/i.test(String(f?.name || '')));
+    const forbiddenManifestExtra = (pkg.manifest.extraFiles ?? []).find((f) => /(^|[\\/])openspec([\\/]|$)/i.test(String(f?.name || '')));
+    if (forbiddenExtra || forbiddenManifestExtra) {
+      const err = new Error('Release bundle must not contain files under openspec/.') as Error & { statusCode?: number };
+      err.statusCode = 400;
+      throw err;
+    }
 
     const sigCheck = verifyReleasePackageSignature(pkg, params.publicKeyPem ?? this.getPublicKeyPem());
     if (!sigCheck.ok) {

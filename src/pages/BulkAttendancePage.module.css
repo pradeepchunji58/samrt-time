@@ -11,10 +11,11 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
-  padding: 14px 16px;
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--color-border);
-  background-color: var(--color-surface);
+  padding: 16px 20px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--surface);
+  box-shadow: var(--shadow-sm);
 }
 
 .titleLeft {
@@ -43,10 +44,11 @@
   flex-wrap: wrap;
   align-items: flex-start;
   gap: var(--space-3);
-  padding: 12px 16px;
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--color-border);
-  background-color: var(--color-surface);
+  padding: 14px 18px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--surface);
+  box-shadow: var(--shadow-sm);
 }
 
 .filterControl {
@@ -71,56 +73,60 @@
 
 .selectInput,
 .textInput {
-  min-height: 36px;
-  padding: 6px 10px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--color-border-strong);
-  background-color: var(--color-surface);
-  color: var(--color-text);
+  min-height: 38px;
+  padding: 6px 14px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--surface-2);
+  color: var(--ink);
   font-size: 13px;
 }
 
-.selectInput:focus,
-.textInput:focus {
-  outline: 2px solid var(--color-primary-ring);
-  border-color: var(--color-primary);
+.selectInput:focus-visible,
+.textInput:focus-visible {
+  outline: 2px solid var(--olive);
+  outline-offset: 2px;
 }
 
 .toggleGroup {
   display: inline-flex;
-  border: 1px solid var(--color-border-strong);
-  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  background-color: var(--surface-2);
+  padding: 3px;
+  gap: 2px;
   overflow: hidden;
-  min-height: 36px;
+  min-height: 38px;
 }
 
 .toggleBtn {
   border: none;
-  background-color: var(--color-surface);
-  color: var(--color-text-secondary);
-  padding: 6px 12px;
-  font-size: 12px;
+  border-radius: var(--radius-pill);
+  background-color: transparent;
+  color: var(--ink-muted);
+  padding: 6px 14px;
+  font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
 }
 
 .toggleBtnActive {
-  background-color: var(--color-primary);
-  color: var(--color-primary-text);
+  background-color: var(--accent);
+  color: var(--accent-ink);
 }
 
 .overwriteLabel {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  min-height: 36px;
-  padding: 6px 12px;
-  border: 1px solid var(--color-border-strong);
-  border-radius: var(--radius-md);
-  background-color: var(--color-surface-subtle);
+  min-height: 38px;
+  padding: 6px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  background-color: var(--surface-2);
   font-size: 13px;
   font-weight: 600;
-  color: var(--color-text);
+  color: var(--ink);
   cursor: pointer;
   margin-top: 17px;
 }
@@ -128,11 +134,12 @@
 .quickFillCard {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 12px 16px;
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--color-border);
-  background-color: var(--color-surface);
+  gap: 10px;
+  padding: 14px 18px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--surface);
+  box-shadow: var(--shadow-sm);
 }
 
 .quickFillRow {
@@ -149,22 +156,27 @@
 }
 
 .statusBtn {
-  min-height: 36px;
-  padding: 6px 14px;
-  border-radius: var(--radius-md);
+  min-height: 38px;
+  padding: 6px 16px;
+  border-radius: var(--radius-pill);
   font-size: 13px;
-  font-weight: 700;
+  font-weight: 600;
   cursor: pointer;
-  border: 2px solid transparent;
-  transition: transform 0.08s ease, box-shadow 0.12s ease;
+  border: 1px solid transparent;
+  transition: transform 120ms ease, box-shadow 140ms ease;
 }
 
 .statusBtn:active {
   transform: translateY(1px);
 }
 
+.statusBtn:focus-visible {
+  outline: 2px solid var(--olive);
+  outline-offset: 2px;
+}
+
 .statusBtnSelected {
-  box-shadow: 0 0 0 2px var(--color-surface), 0 0 0 4px var(--color-primary);
+  box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--olive);
 }
 
 .btnFullDay {
@@ -422,9 +434,10 @@
 }
 
 .subDaysPanel {
-  background-color: var(--color-canvas);
-  border-bottom: 1px solid var(--color-border-strong);
-  padding: 8px 16px 10px 56px;
+  background-color: var(--bg);
+  border-bottom: 1px solid var(--border-subtle);
+  padding-block: 8px 10px;
+  padding-inline: 56px 16px;
   min-width: 1120px;
   display: flex;
   flex-direction: column;

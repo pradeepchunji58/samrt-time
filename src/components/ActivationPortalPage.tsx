@@ -1,8 +1,10 @@
 import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
 import { api } from '../api/client';
 import { Button } from './ui/Button';
+import { Card } from './ui/Card';
 import { SelectField, TextAreaField, TextField } from './ui/Input';
-import { StatusText } from './ui/StatusText';
+import { StatusChip } from './ui/StatusChip';
+import { Stepper } from './ui/Stepper';
 import type { Lang } from '../i18n/translations';
 import type { InvitationDTO, OnboardingConfig, OnboardingSubmissionDTO, WorkSite } from '../types/api';
 import pagesStyles from '../pages/Pages.module.css';
@@ -140,22 +142,39 @@ export function ActivationPortalPage({ initialLinkToken = '', initialCode = '', 
 
   const sections = companyInfo?.onboardingConfig.sections;
 
-  return (
-    <div style={{ width: '100%', maxWidth: 680, margin: '0 auto' }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-        <div>
-          <h2 style={{ fontSize: 18, fontWeight: 700, margin: 0 }}>Employee Activation & Onboarding</h2>
-          <p className={pagesStyles.moduleMeta}>
-            {companyInfo ? `${companyInfo.name} · Restricted Onboarding Portal` : 'Verify your one-time invitation code & identity'}
-          </p>
-        </div>
-        <Button type="button" variant="secondary" size="sm" onClick={onBackToLogin}>
-          Back to Sign In
-        </Button>
-      </div>
+  const stepIndex = step === 'verify' ? 0 : step === 'consent' ? 1 : step === 'form' ? 2 : 3;
 
-      {error && <div className={pagesStyles.errorBox} style={{ marginBottom: 12 }}>{error}</div>}
-      {notice && <div className={pagesStyles.successBox} style={{ marginBottom: 12 }}>{notice}</div>}
+  return (
+    <div style={{ width: '100%', maxWidth: 740, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <Card>
+        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 16 }}>
+          <div>
+            <h2 style={{ fontSize: 22, fontWeight: 600, letterSpacing: '-0.02em', margin: 0, color: 'var(--ink)' }}>
+              Employee Activation & Onboarding
+            </h2>
+            <p className={pagesStyles.moduleMeta} style={{ marginTop: 4 }}>
+              {companyInfo ? `${companyInfo.name} · Restricted Onboarding Portal` : 'Verify your one-time invitation code & identity'}
+            </p>
+          </div>
+          <Button type="button" variant="secondary" size="sm" onClick={onBackToLogin}>
+            Back to Sign In
+          </Button>
+        </div>
+
+        <div style={{ marginBottom: 20 }}>
+          <Stepper
+            steps={[
+              { id: 'verify', label: 'Verify Identity', completed: stepIndex > 0 },
+              { id: 'consent', label: 'Privacy Consent', completed: stepIndex > 1 },
+              { id: 'form', label: 'Profile & Docs', completed: stepIndex > 2 },
+              { id: 'submitted', label: 'Submitted', completed: false },
+            ]}
+            activeId={step}
+          />
+        </div>
+
+        {error && <div className={pagesStyles.errorBox} role="alert" style={{ marginBottom: 12 }}>{error}</div>}
+        {notice && <div className={pagesStyles.successBox} role="status" style={{ marginBottom: 12 }}>{notice}</div>}
 
       {step === 'verify' && (
         <form className={pagesStyles.modalForm} onSubmit={handleVerify}>
@@ -410,10 +429,11 @@ export function ActivationPortalPage({ initialLinkToken = '', initialCode = '', 
                 and issued your Employee ID and temporary password.
               </p>
             </div>
-            <StatusText tone="warning" label={invitation?.status || 'Submitted'} />
+            <StatusChip tone="peach" label={invitation?.status || 'Submitted'} />
           </div>
         </div>
       )}
+      </Card>
     </div>
   );
 }

@@ -522,7 +522,7 @@ export function MobileApplicationPage({ lang, user, company, onNavigate, onRefre
                     padding: '7px 14px',
                     borderRadius: 'var(--radius-md)',
                     backgroundColor: 'var(--color-primary)',
-                    color: 'var(--color-primary-contrast, #fff)',
+                    color: 'var(--olive-on)',
                     fontSize: 13,
                     fontWeight: 600,
                     textDecoration: 'none',

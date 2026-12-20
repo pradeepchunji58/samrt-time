@@ -13,7 +13,7 @@ export interface StoredFileMeta {
   id: string;
   companyId: string;
   ownerInvitationId: string;
-  purpose?: 'onboarding' | 'company_logo' | 'mobile_release';
+  purpose?: 'onboarding' | 'company_logo' | 'mobile_release' | 'duckdb_backup';
   originalName: string;
   mimeType: string;
   sizeBytes: number;
@@ -25,7 +25,7 @@ export interface FileStorage {
   put(params: {
     companyId: string;
     ownerInvitationId: string;
-    purpose?: 'onboarding' | 'company_logo' | 'mobile_release';
+    purpose?: 'onboarding' | 'company_logo' | 'mobile_release' | 'duckdb_backup';
     originalName: string;
     mimeType: string;
     buffer: Buffer;
@@ -93,18 +93,26 @@ export class LocalFileStorage implements FileStorage {
   async put(params: {
     companyId: string;
     ownerInvitationId: string;
-    purpose?: 'onboarding' | 'company_logo' | 'mobile_release';
+    purpose?: 'onboarding' | 'company_logo' | 'mobile_release' | 'duckdb_backup';
     originalName: string;
     mimeType: string;
     buffer: Buffer;
   }): Promise<StoredFileMeta> {
     const isMobileRelease = params.purpose === 'mobile_release';
+    const isDuckDbBackup = params.purpose === 'duckdb_backup';
     if (isMobileRelease) {
       if (params.mimeType !== 'application/zip' && params.mimeType !== 'application/octet-stream') {
         throw new Error('Unsupported mobile release file type. Allowed: application/zip');
       }
       if (params.buffer.length === 0 || params.buffer.length > MAX_MOBILE_RELEASE_BYTES) {
         throw new Error('Mobile release ZIP size must be between 1 byte and 200 MB');
+      }
+    } else if (isDuckDbBackup) {
+      if (params.mimeType !== 'application/gzip' && params.mimeType !== 'application/x-gzip') {
+        throw new Error('Unsupported DuckDB backup file type. Allowed: application/gzip');
+      }
+      if (params.buffer.length === 0 || params.buffer.length > MAX_MOBILE_RELEASE_BYTES) {
+        throw new Error('DuckDB backup archive size must be between 1 byte and 200 MB');
       }
     } else {
       if (!ALLOWED_UPLOAD_MIMES.has(params.mimeType)) {
@@ -117,13 +125,15 @@ export class LocalFileStorage implements FileStorage {
     const id = uuidv7();
     const ext = isMobileRelease
       ? '.zip'
-      : params.mimeType === 'image/png'
-        ? '.png'
-        : params.mimeType === 'image/webp'
-          ? '.webp'
-          : params.mimeType === 'application/pdf'
-            ? '.pdf'
-            : '.jpg';
+      : isDuckDbBackup
+        ? '.gz'
+        : params.mimeType === 'image/png'
+          ? '.png'
+          : params.mimeType === 'image/webp'
+            ? '.webp'
+            : params.mimeType === 'application/pdf'
+              ? '.pdf'
+              : '.jpg';
     const storageKey = `${params.companyId}_${id}${ext}`;
     const fullPath = this.resolveSafePath(storageKey);
     await fs.promises.writeFile(fullPath, params.buffer, { mode: 0o600 });

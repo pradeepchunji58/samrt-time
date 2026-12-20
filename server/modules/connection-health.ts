@@ -67,6 +67,7 @@ const ADAPTER_LABELS: Record<DbAdapterKind, string> = {
   postgres: 'PostgreSQL',
   mongo: 'MongoDB',
   mysql: 'MySQL',
+  duckdb: 'DuckDB (embedded)',
   memory: 'Memory',
 };
 
@@ -297,9 +298,10 @@ export class ConnectionHealthMonitor {
   ): Record<ConnectionItemKey, LiveTreeItemStatusDTO> {
     const cfg = this.serverConfig?.status();
     const itemTests = cfg?.itemTests ?? {};
-    const dbKeys: DbAdapterKind[] = ['mongo', 'postgres', 'mysql', 'memory'];
+    const dbKeys: DbAdapterKind[] = ['duckdb', 'mongo', 'postgres', 'mysql', 'memory'];
 
     const items: Record<ConnectionItemKey, LiveTreeItemStatusDTO> = {
+      duckdb: { key: 'duckdb', configured: true, active: false, status: 'not_configured', latencyMs: null },
       mongo: { key: 'mongo', configured: false, active: false, status: 'not_configured', latencyMs: null },
       postgres: { key: 'postgres', configured: false, active: false, status: 'not_configured', latencyMs: null },
       mysql: { key: 'mysql', configured: false, active: false, status: 'not_configured', latencyMs: null },
@@ -334,13 +336,15 @@ export class ConnectionHealthMonitor {
 
     for (const k of dbKeys) {
       const configured =
-        k === 'mongo'
-          ? Boolean(cfg?.hasMongoUri)
-          : k === 'postgres'
-            ? Boolean(cfg?.postgresHasUri || (cfg?.postgresHost && cfg?.postgresUser))
-            : k === 'mysql'
-              ? Boolean(cfg?.mysqlHost && cfg?.mysqlUser)
-              : true;
+        k === 'duckdb'
+          ? true
+          : k === 'mongo'
+            ? Boolean(cfg?.hasMongoUri)
+            : k === 'postgres'
+              ? Boolean(cfg?.postgresHasUri || (cfg?.postgresHost && cfg?.postgresUser))
+              : k === 'mysql'
+                ? Boolean(cfg?.mysqlHost && cfg?.mysqlUser)
+                : true;
 
       if (k === primaryDb.adapter) {
         items[k] = {
@@ -367,13 +371,17 @@ export class ConnectionHealthMonitor {
           status: last?.status ?? (k === 'memory' ? 'connected' : 'not_configured'),
           latencyMs: last?.latencyMs ?? (k === 'memory' ? 0 : null),
           databaseName:
-            k === 'mongo'
-              ? cfg?.mongoDb
-              : k === 'postgres'
-                ? cfg?.postgresDatabase
-                : k === 'mysql'
-                  ? cfg?.mysqlDatabase
-                  : 'in-memory',
+            k === 'duckdb'
+              ? cfg?.duckdbMode === 'file'
+                ? cfg?.duckdbPath
+                : ':memory:'
+              : k === 'mongo'
+                ? cfg?.mongoDb
+                : k === 'postgres'
+                  ? cfg?.postgresDatabase
+                  : k === 'mysql'
+                    ? cfg?.mysqlDatabase
+                    : 'in-memory',
           serverVersion: last?.serverVersion,
           errorType: last?.errorType,
           usingFallback: last?.status === 'error',

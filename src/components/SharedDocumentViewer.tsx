@@ -243,7 +243,7 @@ export function SharedDocumentViewer({
                 border: 'none',
                 transform: `rotate(${rotation}deg)`,
                 transformOrigin: 'center center',
-                backgroundColor: '#ffffff',
+                backgroundColor: 'var(--color-print-bg)',
                 boxShadow: '0 4px 12px rgba(0,0,0,0.1)',
                 borderRadius: 4,
               }}

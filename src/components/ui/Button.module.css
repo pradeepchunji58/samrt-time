@@ -3,55 +3,95 @@
   align-items: center;
   justify-content: center;
   gap: var(--space-2);
-  padding: 8px 16px;
+  padding: 9px 18px;
   min-height: 38px;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-pill);
   border: 1px solid transparent;
-  font-weight: 500;
+  font-weight: 600;
   font-size: 13px;
   line-height: 1;
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
-  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease, transform 140ms ease, opacity 160ms ease;
+}
+
+.btn:active:not(:disabled) {
+  transform: scale(0.985);
 }
 
 .btn:disabled {
-  opacity: 0.55;
+  opacity: 0.5;
   cursor: not-allowed;
 }
 
 .primary {
-  background-color: var(--color-primary);
-  color: var(--color-primary-text);
+  background-color: var(--btn-primary-bg);
+  color: var(--btn-primary-ink);
+  box-shadow: var(--shadow-sm);
 }
 
 .primary:hover:not(:disabled) {
-  background-color: var(--color-primary-hover);
+  background-color: var(--btn-primary-hover);
 }
 
 .secondary {
-  background-color: var(--color-surface);
-  color: var(--color-text);
-  border-color: var(--color-border-strong);
+  background-color: var(--surface);
+  color: var(--ink);
+  border-color: var(--border-subtle);
+  box-shadow: var(--shadow-sm);
 }
 
 .secondary:hover:not(:disabled) {
-  background-color: var(--color-surface-subtle);
+  background-color: var(--surface-2);
+  border-color: var(--border-strong);
+}
+
+.ghost {
+  background-color: transparent;
+  color: var(--ink-muted);
+}
+
+.ghost:hover:not(:disabled) {
+  background-color: var(--surface-2);
+  color: var(--ink);
+}
+
+.accent {
+  background-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.accent:hover:not(:disabled) {
+  filter: brightness(0.96);
 }
 
 .danger {
-  background-color: var(--color-surface);
-  color: var(--color-danger);
-  border-color: var(--color-border-strong);
+  background-color: var(--red-bg);
+  color: var(--red-ink);
+  border-color: transparent;
 }
 
 .danger:hover:not(:disabled) {
-  border-color: var(--color-danger);
+  filter: brightness(0.96);
 }
 
 .sm {
-  min-height: 30px;
-  padding: 6px 12px;
+  min-height: 32px;
+  padding: 6px 14px;
   font-size: 12px;
+}
+
+.lg {
+  min-height: 44px;
+  padding: 12px 24px;
+  font-size: 14px;
+}
+
+.iconOnly {
+  padding: 0;
+  width: 36px;
+  min-width: 36px;
+  height: 36px;
+  min-height: 36px;
 }

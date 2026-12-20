@@ -2032,7 +2032,7 @@ export function CompanySettingsPage({
                           padding: '6px 12px',
                           borderRadius: 'var(--radius-md)',
                           backgroundColor: 'var(--color-primary)',
-                          color: 'var(--color-primary-contrast, #fff)',
+                          color: 'var(--olive-on)',
                           fontSize: 12,
                           fontWeight: 600,
                           textDecoration: 'none',

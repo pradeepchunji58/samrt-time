@@ -2286,6 +2286,81 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  // TASK I1: DuckDB Embedded, Backups, ReportingStore & Performance Benchmark
+  getDuckDbStatus: () =>
+    request<import('../types/api').DuckDbDiagnosticsDTO>('/system/connections/duckdb/status'),
+  testDuckDbConnection: (body?: {
+    mode?: 'memory' | 'file';
+    path?: string;
+    memoryLimit?: string;
+    threads?: number;
+    tempDir?: string;
+  }) =>
+    request<{
+      ok: boolean;
+      latencyMs: number;
+      message: string;
+      available: boolean;
+      serverVersion?: string;
+      security?: import('../types/api').DuckDbDiagnosticsDTO['security'];
+    }>('/system/connections/duckdb/test', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
+  saveDuckDbConfig: (body: {
+    mode?: 'memory' | 'file';
+    path?: string;
+    memoryLimit?: string;
+    threads?: number;
+    tempDir?: string;
+    backupEnabled?: boolean;
+    useFastReportingStore?: boolean;
+    reportingSyncIntervalSeconds?: number;
+    reportingMaxStalenessSeconds?: number;
+  }) =>
+    request<{
+      ok: boolean;
+      message: string;
+      duckdb: Record<string, unknown>;
+    }>('/system/connections/duckdb', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  listDuckDbBackups: () =>
+    request<{ items: import('../types/api').DuckDbBackupItemDTO[] }>('/system/connections/duckdb/backups'),
+  createDuckDbBackup: () =>
+    request<{
+      backup: import('../types/api').DuckDbBackupItemDTO;
+      prunedCount: number;
+      rowCounts: Record<string, number>;
+    }>('/system/connections/duckdb/backup', { method: 'POST' }),
+  restoreDuckDbBackup: (backupId: string) =>
+    request<{
+      ok: boolean;
+      restoredTables: number;
+      restoredRows: number;
+      exportedAtUtc: string;
+      fileName: string;
+    }>('/system/connections/duckdb/restore', {
+      method: 'POST',
+      body: JSON.stringify({ backupId }),
+    }),
+  getReportingStoreStatus: () =>
+    request<import('../types/api').ReportingStoreStatusDTO>('/system/reporting-store/status'),
+  rebuildReportingStore: (companyId?: string) =>
+    request<{
+      ok: boolean;
+      status: import('../types/api').ReportingStoreStatusDTO;
+    }>('/system/reporting-store/rebuild', {
+      method: 'POST',
+      body: JSON.stringify(companyId ? { companyId } : {}),
+    }),
+  runPerformanceBenchmark: (rowCount = 200_000) =>
+    request<import('../types/api').PerformanceBenchmarkResultDTO>('/system/performance/benchmark', {
+      method: 'POST',
+      body: JSON.stringify({ rowCount }),
+    }),
+
   // TASK D4: Mobile Emulator Portal Helpers
   getMobileEmulatorContext: (companyCode?: string) =>
     request<import('../types/api').MobileEmulatorContextDTO>(

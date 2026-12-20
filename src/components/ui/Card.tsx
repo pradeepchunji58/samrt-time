@@ -1,17 +1,35 @@
 import type { ReactNode } from 'react';
 import styles from './Card.module.css';
 
-interface CardProps {
+export interface CardProps {
   title?: string;
   subtitle?: string;
   action?: ReactNode;
+  variant?: 'default' | 'subtle' | 'accent';
+  flush?: boolean;
   children: ReactNode;
   className?: string;
 }
 
-export function Card({ title, subtitle, action, children, className = '' }: CardProps) {
+export function Card({
+  title,
+  subtitle,
+  action,
+  variant = 'default',
+  flush = false,
+  children,
+  className = '',
+}: CardProps) {
+  const cls = [
+    styles.card,
+    variant === 'subtle' ? styles.subtle : variant === 'accent' ? styles.accent : '',
+    flush ? styles.flush : '',
+    className,
+  ]
+    .filter(Boolean)
+    .join(' ');
   return (
-    <section className={`${styles.card} ${className}`}>
+    <section className={cls}>
       {(title || action) && (
         <div className={styles.header}>
           <div>

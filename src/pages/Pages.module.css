@@ -19,13 +19,40 @@
   min-width: 0;
   flex: 1 1 200px;
   max-width: 440px;
-  min-height: 36px;
-  padding: 6px 12px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--color-border-strong);
-  background-color: var(--color-surface);
-  color: var(--color-text);
+  min-height: 38px;
+  padding: 7px 14px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--surface-2);
+  color: var(--ink);
   font-size: 13px;
+  font-family: inherit;
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.searchInput:focus {
+  outline: none;
+  border-color: var(--olive);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.selectInput {
+  min-height: 36px;
+  padding: 6px 14px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--surface-2);
+  color: var(--ink);
+  font-size: 13px;
+  font-family: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.selectInput:focus {
+  outline: none;
+  border-color: var(--olive);
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 .actionRow {
@@ -66,9 +93,11 @@
   align-items: center;
   gap: 6px;
   font-size: 13px;
-  padding: 6px 10px;
-  border: 1px solid var(--color-border-strong);
-  border-radius: var(--radius-md);
+  padding: 6px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  background-color: var(--surface-2);
+  color: var(--ink);
   cursor: pointer;
 }
 
@@ -103,19 +132,23 @@
 }
 
 .errorBox {
-  padding: 10px 12px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--color-danger);
-  color: var(--color-danger);
+  padding: 11px 14px;
+  border-radius: var(--radius-tile);
+  border: 1px solid var(--color-danger-border);
+  background-color: var(--red-bg);
+  color: var(--red-ink);
   font-size: 13px;
+  font-weight: 500;
 }
 
 .successBox {
-  padding: 10px 12px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--color-success);
-  color: var(--color-success);
+  padding: 11px 14px;
+  border-radius: var(--radius-tile);
+  border: 1px solid rgba(44, 82, 52, 0.22);
+  background-color: var(--green-bg);
+  color: var(--green-ink);
   font-size: 13px;
+  font-weight: 500;
 }
 
 .hiddenInput {
@@ -461,21 +494,21 @@
 
 .popoverPanel {
   position: absolute;
-  top: calc(100% + 6px);
+  top: calc(100% + 8px);
   inset-inline-start: 0;
   min-width: 260px;
   max-width: 340px;
   max-height: 360px;
   overflow-y: auto;
-  background-color: var(--color-surface);
-  border: 1px solid var(--color-border-strong);
-  border-radius: var(--radius-md);
-  box-shadow: var(--color-shadow-card);
-  padding: 10px;
+  background-color: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-float);
+  padding: 12px;
   z-index: 40;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
 .popoverHeaderRow {
@@ -483,11 +516,11 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding-bottom: 6px;
-  border-bottom: 1px solid var(--color-border);
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-subtle);
   font-size: 12px;
   font-weight: 600;
-  color: var(--color-text);
+  color: var(--ink);
 }
 
 .draggableColRow {
@@ -495,44 +528,46 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 5px 8px;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-sm);
-  background-color: var(--color-surface-subtle);
+  padding: 6px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-tile);
+  background-color: var(--surface-2);
   cursor: grab;
   font-size: 12px;
-  color: var(--color-text);
+  color: var(--ink);
 }
 
 .draggableColRow:hover {
-  border-color: var(--color-primary);
+  border-color: var(--olive);
 }
 
 .tileGrid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-  gap: var(--space-3);
+  grid-template-columns: repeat(auto-fill, minmax(268px, 1fr));
+  gap: 14px;
 }
 
 .tileCard {
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  background-color: var(--color-surface);
-  padding: 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card);
+  background-color: var(--surface);
+  padding: 16px;
+  box-shadow: var(--shadow-sm);
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  gap: 10px;
+  transition: border-color 160ms ease, box-shadow 160ms ease, transform 160ms ease;
 }
 
 .tileCard:hover {
-  border-color: var(--color-border-strong);
-  box-shadow: var(--color-shadow-sm);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-card);
+  transform: translateY(-1px);
 }
 
 .tileCardSelected {
-  border-color: var(--color-primary);
-  background-color: var(--color-primary-soft);
+  border-color: var(--olive);
+  background-color: var(--olive-bg);
 }
 
 .paginationBar {
@@ -683,30 +718,19 @@
   cursor: not-allowed;
 }
 
-@keyframes gpsBlink {
-  0%, 100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.3;
-  }
-}
-
 .gpsDotOk {
   width: 10px;
   height: 10px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background-color: var(--color-gps-ok);
-  animation: gpsBlink 1.3s ease-in-out infinite;
   display: inline-block;
 }
 
 .gpsDotBad {
   width: 10px;
   height: 10px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background-color: var(--color-gps-bad);
-  animation: gpsBlink 1.3s ease-in-out infinite;
   display: inline-block;
 }
 
@@ -791,22 +815,22 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
+  width: 32px;
+  height: 32px;
   padding: 0;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--color-border);
-  background-color: var(--color-surface-subtle);
-  color: var(--color-text-secondary);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--surface-2);
+  color: var(--ink-muted);
   cursor: pointer;
   flex-shrink: 0;
-  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  transition: background-color 160ms ease, color 160ms ease, border-color 160ms ease;
 }
 
 .iconActionBtn:hover:not(:disabled) {
-  background-color: var(--color-primary-soft);
-  color: var(--color-primary);
-  border-color: var(--color-primary);
+  background-color: var(--olive-bg);
+  color: var(--olive-ink);
+  border-color: var(--olive);
 }
 
 .iconActionBtn:focus-visible {
@@ -1365,14 +1389,14 @@
     position: static !important;
     border: none;
     padding: 2px 0 !important;
-    text-align: left !important;
+    text-align: start !important;
     background: transparent !important;
   }
 
   .permSubRow td:first-child {
     grid-column: 1 / -1;
     padding-bottom: 4px !important;
-    border-bottom: 1px dashed var(--color-border);
+    border-bottom: 1px dashed var(--border-subtle);
   }
 
   .permSubRow td.permExtrasCellMobile {
@@ -1382,6 +1406,375 @@
   .permSubRow td.permNotApplicableCell {
     display: none;
   }
+}
+
+/* Stage 3: Teams Directory & My Space calm layout helpers */
+.pageStack {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  width: 100%;
+}
+
+.kpiRow4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+
+@media (max-width: 960px) {
+  .kpiRow4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 560px) {
+  .kpiRow4 {
+    grid-template-columns: 1fr;
+  }
+}
+
+.employeeHero {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding-bottom: 16px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.employeeHeroName {
+  font-size: 22px;
+  font-weight: 600;
+  color: var(--ink);
+  letter-spacing: -0.01em;
+}
+
+.profileOverviewGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 16px;
+}
+
+.profileSectionCard {
+  padding: 18px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card);
+  background-color: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.profileSectionHeader {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+.profileSectionTitle {
+  font-weight: 600;
+  font-size: 14px;
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.profileFieldsGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  font-size: 13px;
+}
+
+@media (max-width: 560px) {
+  .profileFieldsGrid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.profileFieldValue {
+  font-weight: 600;
+  color: var(--ink);
+  margin-top: 2px;
+}
+
+.docSplitGrid {
+  display: grid;
+  grid-template-columns: minmax(250px, 1fr) minmax(300px, 1.35fr);
+  gap: 16px;
+}
+
+@media (max-width: 880px) {
+  .docSplitGrid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.docListBtn {
+  text-align: start;
+  padding: 12px 14px;
+  border-radius: var(--radius-tile);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--surface-2);
+  color: var(--ink);
+  cursor: pointer;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  font-family: inherit;
+  transition: border-color 160ms ease, background-color 160ms ease;
+}
+
+.docListBtn:hover {
+  border-color: var(--border-strong);
+}
+
+.docListBtnActive {
+  border-color: var(--olive);
+  background-color: var(--olive-bg);
+}
+
+.docPreviewCard {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card);
+  background-color: var(--surface-2);
+  min-height: 420px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.docPreviewHead {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  background-color: var(--surface);
+}
+
+.downloadLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--olive-ink);
+  background-color: var(--olive-bg);
+  padding: 5px 12px;
+  border-radius: var(--radius-pill);
+  text-decoration: none;
+}
+
+.checklistGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(215px, 1fr));
+  gap: 12px;
+}
+
+.checklistCard {
+  padding: 14px 16px;
+  border-radius: var(--radius-tile);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.uploadDropLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-radius: var(--radius-pill);
+  border: 1px dashed var(--border-strong);
+  background-color: var(--surface-2);
+  color: var(--ink);
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  min-height: 40px;
+  transition: border-color 160ms ease, background-color 160ms ease;
+}
+
+.uploadDropLabel:hover {
+  border-color: var(--olive);
+  background-color: var(--olive-bg);
+}
+
+.metricStripGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.metricStripTile {
+  padding: 14px;
+  border-radius: var(--radius-tile);
+  background-color: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+}
+
+.metricStripLabel {
+  font-size: 12px;
+  color: var(--ink-muted);
+  font-weight: 500;
+}
+
+.metricStripValue {
+  font-size: 24px;
+  font-weight: 600;
+  color: var(--ink);
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.hrCommentBox {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-tile);
+  background-color: var(--peach-bg);
+  color: var(--peach-ink);
+  font-size: 13px;
+}
+
+.spacedActionEnd {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.custodyList {
+  margin: 4px 0 0;
+  padding-inline-start: 18px;
+  font-size: 13px;
+  color: var(--ink);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.iconLead {
+  margin-inline-end: 6px;
+}
+
+.tileHeaderRow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.tileName {
+  font-weight: 600;
+  font-size: 15px;
+  color: var(--ink);
+}
+
+.inlineFlexRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.spacedNotice {
+  margin-bottom: 12px;
+}
+
+.inlineFormStack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sectionTitleRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-weight: 600;
+  font-size: 14px;
+  color: var(--ink);
+}
+
+.emptyPreview {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-muted);
+  padding: 24px;
+  font-size: 13px;
+  text-align: center;
+}
+
+.previewFrame {
+  width: 100%;
+  height: 66vh;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-tile);
+}
+
+.previewImg {
+  width: 100%;
+  max-height: 70vh;
+  object-fit: contain;
+  border-radius: var(--radius-tile);
+}
+
+.completenessHeader {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.missingFieldsText {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--red-ink);
+  font-weight: 500;
+}
+
+.profileMetaText {
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+.profileUploadForm {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: flex-end;
+}
+
+.uploadTypeCol {
+  min-width: 220px;
+  flex: 1 1 220px;
+}
+
+.boldSmallLabel {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  margin-bottom: 4px;
+}
+
+.fileUnderline {
+  text-decoration: underline;
+  color: var(--olive);
+  font-weight: 600;
+  cursor: pointer;
 }
 
 

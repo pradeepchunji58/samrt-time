@@ -5,7 +5,7 @@ import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { SelectField } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
-import { StatusText } from '../../components/ui/StatusText';
+import { PageHeader, StatusChip } from '../../components/ui';
 import { Table, type Column } from '../../components/ui/Table';
 import type { Lang } from '../../i18n/translations';
 import type { MyDocumentEntryDTO, MyDocumentsOverviewDTO } from '../../types/api';
@@ -151,8 +151,8 @@ export function MyDocumentsPage({ lang }: Props) {
       filterType: 'select',
       filterValue: (d) => d.reviewStatus.toUpperCase(),
       render: (d) => (
-        <StatusText
-          tone={d.reviewStatus === 'approved' ? 'success' : d.reviewStatus === 'rejected' ? 'danger' : 'warning'}
+        <StatusChip
+          tone={d.reviewStatus === 'approved' ? 'green' : d.reviewStatus === 'rejected' ? 'red' : 'peach'}
           label={d.reviewStatus.toUpperCase()}
         />
       ),
@@ -177,32 +177,33 @@ export function MyDocumentsPage({ lang }: Props) {
   ];
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-4)' }}>
+    <div className={styles.pageStack}>
+      <PageHeader
+        title={lang === 'ar' ? 'مستنداتي الشخصية' : 'My Documents'}
+        subtitle={
+          overview
+            ? lang === 'ar'
+              ? `${overview.documents.length} مستند مرفوع`
+              : `${overview.documents.length} uploaded document(s)`
+            : undefined
+        }
+      />
+
       {error && <div className={styles.errorBox}>{error}</div>}
       {notice && <div className={styles.successBox}>{notice}</div>}
 
       {overview && overview.requiredDocuments.length > 0 && (
         <Card title={lang === 'ar' ? 'المستندات المطلوبة' : 'Required Documents Checklist'}>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 'var(--space-3)' }}>
+          <div className={styles.checklistGrid}>
             {overview.requiredDocuments.map((reqDoc) => (
-              <div
-                key={reqDoc.kind}
-                style={{
-                  padding: 'var(--space-3)',
-                  borderRadius: 'var(--radius-md)',
-                  border: '1px solid var(--color-border)',
-                  backgroundColor: 'var(--color-surface-subtle)',
-                  minWidth: 210,
-                  flex: '1 1 210px',
-                }}
-              >
-                <div style={{ fontWeight: 600, fontSize: 13 }}>
+              <div key={reqDoc.kind} className={styles.checklistCard}>
+                <div className={styles.moduleName}>
                   {lang === 'ar' ? reqDoc.labelAr : reqDoc.label}
                   {reqDoc.required ? ' *' : ''}
                 </div>
-                <div style={{ marginTop: 4 }}>
-                  <StatusText
-                    tone={reqDoc.uploaded ? 'success' : reqDoc.required ? 'danger' : 'neutral'}
+                <div>
+                  <StatusChip
+                    tone={reqDoc.uploaded ? 'green' : reqDoc.required ? 'red' : 'neutral'}
                     label={reqDoc.uploaded ? 'Uploaded' : reqDoc.required ? 'Missing (Required)' : 'Optional'}
                   />
                 </div>
@@ -213,8 +214,8 @@ export function MyDocumentsPage({ lang }: Props) {
       )}
 
       <Card title={lang === 'ar' ? 'رفع مستند جديد' : 'Upload Personal Document (max 2 MB)'}>
-        <form onSubmit={handleUpload} style={{ display: 'flex', flexWrap: 'wrap', gap: 'var(--space-3)', alignItems: 'flex-end' }}>
-          <div style={{ minWidth: 220, flex: '1 1 220px' }}>
+        <form onSubmit={handleUpload} className={styles.profileUploadForm}>
+          <div className={styles.uploadTypeCol}>
             <SelectField
               id="my-doc-type"
               label={lang === 'ar' ? 'نوع المستند' : 'Document Type'}
@@ -228,25 +229,11 @@ export function MyDocumentsPage({ lang }: Props) {
               ))}
             </SelectField>
           </div>
-          <label
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 8,
-              padding: '8px 14px',
-              borderRadius: 'var(--radius-md)',
-              border: '1px solid var(--color-border-strong)',
-              backgroundColor: 'var(--color-surface-subtle)',
-              cursor: 'pointer',
-              fontSize: 13,
-              fontWeight: 600,
-              minHeight: 38,
-            }}
-          >
+          <label className={styles.uploadDropLabel}>
             <input
               type="file"
               accept="image/*,application/pdf"
-              style={{ display: 'none' }}
+              className={styles.hiddenInput}
               onChange={(e) => void handleFileSelect(e)}
             />
             <Upload size={15} />
@@ -293,13 +280,13 @@ export function MyDocumentsPage({ lang }: Props) {
           <img
             src={previewBlobUrl}
             alt={previewDoc.originalName}
-            style={{ width: '100%', maxHeight: '70vh', objectFit: 'contain' }}
+            className={styles.previewImg}
           />
         ) : (
           <iframe
             title={previewDoc?.originalName || 'Document'}
             src={previewBlobUrl}
-            style={{ width: '100%', height: '66vh', border: '1px solid var(--color-border)' }}
+            className={styles.previewFrame}
           />
         )}
       </Modal>

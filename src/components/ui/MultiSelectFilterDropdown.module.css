@@ -6,35 +6,36 @@
 }
 
 .label {
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--color-text-secondary);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
 }
 
 .trigger {
   width: 100%;
-  min-height: 38px;
-  padding: 8px 12px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--color-border-strong);
-  background-color: var(--color-surface);
-  color: var(--color-text);
+  min-height: 40px;
+  padding: 8px 14px;
+  border-radius: var(--radius-tile);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--surface-2);
+  color: var(--ink);
   font-size: 14px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   cursor: pointer;
-  text-align: left;
+  text-align: start;
 }
 
 .trigger:hover {
-  border-color: var(--color-primary);
+  border-color: var(--border-strong);
 }
 
 .triggerOpen {
-  border-color: var(--color-primary);
-  box-shadow: 0 0 0 2px var(--color-primary-soft);
+  border-color: var(--olive);
+  background-color: var(--surface);
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 .summaryText {
@@ -46,25 +47,26 @@
 .summaryBadge {
   font-size: 11px;
   font-weight: 600;
-  padding: 2px 7px;
-  border-radius: var(--radius-sm);
-  background-color: var(--color-primary-soft);
-  color: var(--color-primary);
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background-color: var(--olive-bg);
+  color: var(--olive-ink);
   flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
 }
 
 .popover {
   position: absolute;
-  top: calc(100% + 4px);
-  left: 0;
+  top: calc(100% + 6px);
+  inset-inline-start: 0;
   z-index: 45;
   width: 100%;
   min-width: 260px;
   max-width: 360px;
-  background-color: var(--color-surface);
-  border: 1px solid var(--color-border-strong);
-  border-radius: var(--radius-md);
-  box-shadow: 0 10px 25px rgba(15, 23, 42, 0.14);
+  background-color: var(--surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-panel);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -72,9 +74,9 @@
 
 .stickyTop {
   flex-shrink: 0;
-  padding: 8px;
-  border-bottom: 1px solid var(--color-border);
-  background-color: var(--color-surface-subtle);
+  padding: 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background-color: var(--surface-2);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -88,25 +90,28 @@
 
 .searchIcon {
   position: absolute;
-  left: 9px;
-  color: var(--color-text-muted);
+  inset-inline-start: 10px;
+  color: var(--ink-muted);
   pointer-events: none;
 }
 
 .searchInput {
   width: 100%;
-  height: 32px;
-  padding: 4px 10px 4px 28px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--color-border-strong);
-  background-color: var(--color-surface);
-  color: var(--color-text);
+  height: 34px;
+  padding-block: 4px;
+  padding-inline-start: 30px;
+  padding-inline-end: 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--surface);
+  color: var(--ink);
   font-size: 13px;
 }
 
 .searchInput:focus {
   outline: none;
-  border-color: var(--color-primary);
+  border-color: var(--olive);
+  box-shadow: 0 0 0 2px var(--focus-ring);
 }
 
 .bulkActions {
@@ -129,7 +134,7 @@
   padding: 2px 0;
   font: inherit;
   font-weight: 600;
-  color: var(--color-primary);
+  color: var(--olive);
   cursor: pointer;
 }
 
@@ -138,14 +143,15 @@
 }
 
 .linkBtn:disabled {
-  color: var(--color-text-muted);
+  color: var(--ink-muted);
   cursor: not-allowed;
   text-decoration: none;
 }
 
 .draftCount {
-  color: var(--color-text-muted);
+  color: var(--ink-muted);
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 
 .scrollList {
@@ -153,22 +159,22 @@
   overflow-y: auto;
   max-height: 210px;
   padding: 4px 0;
-  background-color: var(--color-surface);
+  background-color: var(--surface);
 }
 
 .optionRow {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 7px 12px;
+  padding: 8px 12px;
   font-size: 13px;
-  color: var(--color-text);
+  color: var(--ink);
   cursor: pointer;
   user-select: none;
 }
 
 .optionRow:hover {
-  background-color: var(--color-surface-subtle);
+  background-color: var(--surface-2);
 }
 
 .optionText {
@@ -182,14 +188,14 @@
   padding: 14px 12px;
   text-align: center;
   font-size: 12px;
-  color: var(--color-text-muted);
+  color: var(--ink-muted);
 }
 
 .stickyBottom {
   flex-shrink: 0;
-  padding: 8px 10px;
-  border-top: 1px solid var(--color-border);
-  background-color: var(--color-surface-subtle);
+  padding: 8px 12px;
+  border-top: 1px solid var(--border-subtle);
+  background-color: var(--surface-2);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -198,5 +204,5 @@
 
 .footerHint {
   font-size: 11px;
-  color: var(--color-text-muted);
+  color: var(--ink-muted);
 }

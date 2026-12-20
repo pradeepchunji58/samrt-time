@@ -17,6 +17,7 @@ import { Card } from '../../components/ui/Card';
 import { SelectField, TextAreaField, TextField } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
 import { Table, type Column } from '../../components/ui/Table';
+import { DuckDbConnectionPanel } from '../../components/settings/DuckDbConnectionPanel';
 import type { Lang } from '../../i18n/translations';
 import type {
   ConnectionFailureType,
@@ -1120,6 +1121,7 @@ export function DataConnectionsPage({ lang, user, onNavigate, onRefreshWorkspace
       label: isAr ? 'قواعد البيانات' : 'Databases',
       icon: <Database size={14} aria-hidden="true" />,
       items: [
+        { key: 'duckdb', label: isAr ? 'DuckDB (مدمج)' : 'DuckDB (embedded)' },
         { key: 'mongo', label: 'MongoDB' },
         { key: 'postgres', label: 'PostgreSQL' },
         { key: 'mysql', label: 'MySQL' },
@@ -1335,48 +1337,56 @@ export function DataConnectionsPage({ lang, user, onNavigate, onRefreshWorkspace
                 <div className={styles.detailTitleRow}>
                   <span className={`${styles.dot} ${dotClassForStatus(selectedItemStatus)}`} aria-hidden="true" />
                   <h2 className={styles.detailTitle}>
-                    {selectedItem === 'postgres'
-                      ? 'PostgreSQL'
-                      : selectedItem === 'mongo'
-                        ? 'MongoDB'
-                        : selectedItem === 'mysql'
-                          ? 'MySQL'
-                          : selectedItem === 'memory'
-                            ? isAr
-                              ? 'الذاكرة (للاختبار فقط)'
-                              : 'Memory (test only)'
-                            : selectedItem === 'redis'
-                              ? 'Redis Cache'
-                              : 'Google Sheets Mirror'}
+                    {selectedItem === 'duckdb'
+                      ? isAr
+                        ? 'DuckDB (مدمج)'
+                        : 'DuckDB (embedded)'
+                      : selectedItem === 'postgres'
+                        ? 'PostgreSQL'
+                        : selectedItem === 'mongo'
+                          ? 'MongoDB'
+                          : selectedItem === 'mysql'
+                            ? 'MySQL'
+                            : selectedItem === 'memory'
+                              ? isAr
+                                ? 'الذاكرة (للاختبار فقط)'
+                                : 'Memory (test only)'
+                              : selectedItem === 'redis'
+                                ? 'Redis Cache'
+                                : 'Google Sheets Mirror'}
                   </h2>
                   {selectedIsActivePrimaryDb && (
                     <span className={styles.activeBadge}>{isAr ? 'القاعدة النشطة' : 'Active'}</span>
                   )}
                 </div>
                 <p className={styles.detailSubtitle}>
-                  {selectedItem === 'postgres'
+                  {selectedItem === 'duckdb'
                     ? isAr
-                      ? 'يدعم مجمّع اتصالات PgBouncer مع TLS وخيار الرابط المباشر للترحيل الآمن.'
-                      : 'Supports PgBouncer pooler URLs over TLS and an optional direct URL for migrations.'
-                    : selectedItem === 'mongo'
+                      ? 'قاعدة بيانات تحليلية مدمجة سريعة في الذاكرة أو ملف محلي مع إعدادات أمان صارمة ونسخ احتياطية مضغوطة.'
+                      : 'Embedded analytical database in memory or local file mode with locked-down security settings and compressed vault backups.'
+                    : selectedItem === 'postgres'
                       ? isAr
-                        ? 'قاعدة بيانات مستندات MongoDB مشفرة الأسرار مع التحقق قبل التبديل.'
-                        : 'Encrypted MongoDB connection URI with pre-switch verification and smoke tests.'
-                      : selectedItem === 'mysql'
+                        ? 'يدعم مجمّع اتصالات PgBouncer مع TLS وخيار الرابط المباشر للترحيل الآمن.'
+                        : 'Supports PgBouncer pooler URLs over TLS and an optional direct URL for migrations.'
+                      : selectedItem === 'mongo'
                         ? isAr
-                          ? 'اتصال MySQL قياسي مع تشفير TLS واختبار خطوات الاتصال.'
-                          : 'MySQL connection configuration with TLS and step-by-step verification.'
-                        : selectedItem === 'memory'
+                          ? 'قاعدة بيانات مستندات MongoDB مشفرة الأسرار مع التحقق قبل التبديل.'
+                          : 'Encrypted MongoDB connection URI with pre-switch verification and smoke tests.'
+                        : selectedItem === 'mysql'
                           ? isAr
-                            ? 'تخزين مؤقت داخل الذاكرة للتطوير والاختبار فقط — يُمسح عند إعادة التشغيل.'
-                            : 'Ephemeral in-memory storage for testing only; records are not persisted across restarts.'
-                          : selectedItem === 'redis'
+                            ? 'اتصال MySQL قياسي مع تشفير TLS واختبار خطوات الاتصال.'
+                            : 'MySQL connection configuration with TLS and step-by-step verification.'
+                          : selectedItem === 'memory'
                             ? isAr
-                              ? 'تسريع الجلسات والقوائم ومحدد المعدل مع العودة التلقائية للقاعدة والذاكرة عند الانقطاع.'
-                              : 'Sessions, read-through cache, and rate limits over TLS with automatic DB/memory fallback.'
-                            : isAr
-                              ? 'مرآة احتياطية مجدولة للقراءة فقط إلى Google Sheets بمفتاح حساب الخدمة.'
-                              : 'Scheduled read-only backup mirror using an encrypted Google Service Account key.'}
+                              ? 'تخزين مؤقت داخل الذاكرة للتطوير والاختبار فقط — يُمسح عند إعادة التشغيل.'
+                              : 'Ephemeral in-memory storage for testing only; records are not persisted across restarts.'
+                            : selectedItem === 'redis'
+                              ? isAr
+                                ? 'تسريع الجلسات والقوائم ومحدد المعدل مع العودة التلقائية للقاعدة والذاكرة عند الانقطاع.'
+                                : 'Sessions, read-through cache, and rate limits over TLS with automatic DB/memory fallback.'
+                              : isAr
+                                ? 'مرآة احتياطية مجدولة للقراءة فقط إلى Google Sheets بمفتاح حساب الخدمة.'
+                                : 'Scheduled read-only backup mirror using an encrypted Google Service Account key.'}
                 </p>
               </div>
 
@@ -1666,6 +1676,17 @@ export function DataConnectionsPage({ lang, user, onNavigate, onRefreshWorkspace
                   <span>{isAr ? 'تفعيل اتصال TLS / SSL' : 'Require TLS / SSL'}</span>
                 </label>
               </div>
+            )}
+
+            {/* DuckDB (embedded) Panel */}
+            {selectedItem === 'duckdb' && (
+              <DuckDbConnectionPanel
+                lang={lang}
+                onStatusChanged={() => {
+                  notifyHeaderStatusUpdated();
+                  void loadConnections();
+                }}
+              />
             )}
 
             {/* Memory (test only) Form */}

@@ -431,12 +431,7 @@ export function SetupOrLoginPage({
                 </a>
                 <a
                   href={appPath('/download')}
-                  style={{
-                    fontSize: 12,
-                    fontWeight: 600,
-                    color: 'var(--color-primary)',
-                    textDecoration: 'none',
-                  }}
+                  className={styles.mobileDetailsLink}
                 >
                   {lang === 'ar' ? 'صفحة التحميل' : 'Details (/download)'}
                 </a>

@@ -5,6 +5,7 @@ import { DocumentSplitPreviewPane, type PreviewableDocumentItem } from '../compo
 import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
 import { SelectField, TextField } from '../components/ui/Input';
+import { MetricCard } from '../components/ui/MetricCard';
 import { Modal } from '../components/ui/Modal';
 import { StatusText } from '../components/ui/StatusText';
 import { Table, type Column } from '../components/ui/Table';
@@ -577,14 +578,7 @@ export function InvitationsOnboardingPage({
                 value={dashSiteFilter}
                 onChange={(e) => setDashSiteFilter(e.target.value)}
                 aria-label="Filter by Project"
-                style={{
-                  padding: '6px 10px',
-                  borderRadius: 'var(--radius-sm)',
-                  border: '1px solid var(--color-border-strong)',
-                  background: 'var(--color-surface)',
-                  color: 'var(--color-text)',
-                  fontSize: 13,
-                }}
+                className={pagesStyles.selectInput}
               >
                 <option value="">{isAr ? 'كل المشاريع' : 'All Projects'}</option>
                 {workSites.map((s) => (
@@ -623,74 +617,61 @@ export function InvitationsOnboardingPage({
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))',
                 gap: 12,
               }}
             >
-              {[
-                { label: isAr ? 'مدعوون' : 'Invited', value: kpis.invited, tone: 'var(--color-chart-1)' },
-                { label: isAr ? 'قيد الإكمال (<100%)' : 'In Progress (<100%)', value: kpis.inProgress, tone: 'var(--color-chart-3)' },
-                { label: isAr ? 'جاهز للمراجعة' : 'Ready for Review', value: kpis.readyForReview, tone: 'var(--color-chart-5)' },
-                { label: isAr ? 'تم الاعتماد' : 'Approved', value: kpis.approved, tone: 'var(--color-chart-2)' },
-                { label: isAr ? 'مرفوض / منتهي' : 'Rejected / Expired', value: kpis.rejectedOrExpired, tone: 'var(--color-danger)' },
-              ].map((card) => (
-                <div
-                  key={card.label}
-                  style={{
-                    padding: '14px 16px',
-                    borderRadius: 'var(--radius-md)',
-                    border: '1px solid var(--color-border)',
-                    borderTop: `3px solid ${card.tone}`,
-                    background: 'var(--color-surface-subtle)',
-                  }}
-                >
-                  <div className={pagesStyles.moduleMeta}>{card.label}</div>
-                  <div style={{ fontSize: 26, fontWeight: 700, marginTop: 6, color: 'var(--color-text)' }}>
-                    {card.value}
-                  </div>
-                </div>
-              ))}
+              <MetricCard label={isAr ? 'مدعوون' : 'Invited'} value={kpis.invited} />
+              <MetricCard label={isAr ? 'قيد الإكمال (<100%)' : 'In Progress (<100%)'} value={kpis.inProgress} />
+              <MetricCard label={isAr ? 'جاهز للمراجعة' : 'Ready for Review'} value={kpis.readyForReview} accent={kpis.readyForReview > 0} />
+              <MetricCard label={isAr ? 'تم الاعتماد' : 'Approved'} value={kpis.approved} />
+              <MetricCard label={isAr ? 'مرفوض / منتهي' : 'Rejected / Expired'} value={kpis.rejectedOrExpired} />
             </div>
 
-            {/* Dual SVG Breakdown Charts */}
+            {/* Dual SVG Breakdown Charts (RTL-mirrored) */}
             <div className={pagesStyles.twoCol}>
               <div
                 style={{
-                  padding: 16,
-                  borderRadius: 'var(--radius-md)',
-                  border: '1px solid var(--color-border)',
-                  background: 'var(--color-surface)',
+                  padding: 18,
+                  borderRadius: 'var(--radius-card)',
+                  background: 'var(--surface-2)',
                 }}
               >
-                <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 12 }}>
+                <div style={{ fontWeight: 600, fontSize: 14, marginBottom: 12, color: 'var(--ink)' }}>
                   {isAr ? 'توزيع حالات التوظيف' : `Pipeline Status Breakdown (${kpis.total} Total)`}
                 </div>
                 <svg viewBox="0 0 420 175" width="100%" height="175" role="img" aria-label="Onboarding Pipeline Status Chart">
                   {statusChartSegments.map((seg, i) => {
                     const y = 10 + i * 33;
-                    const barWidth = Math.max(4, Math.round((seg.count / maxStatusCount) * 200));
+                    const barWidth = seg.count === 0 ? 0 : Math.max(6, Math.round((seg.count / maxStatusCount) * 200));
+                    const trackX = isAr ? 54 : 155;
+                    const barX = isAr ? trackX + (200 - barWidth) : trackX;
+                    const labelX = isAr ? 416 : 4;
+                    const countX = isAr ? 36 : 368;
                     return (
                       <g key={seg.key} transform={`translate(0, ${y})`}>
-                        <text x="0" y="16" fontSize="12" fill="var(--color-text)">
+                        <text x={labelX} y="16" fontSize="12" fill="var(--ink)" textAnchor={isAr ? 'end' : 'start'}>
                           {seg.label}
                         </text>
                         <rect
-                          x="155"
+                          x={trackX}
                           y="4"
                           width="200"
                           height="16"
-                          rx="4"
-                          fill="var(--color-surface-subtle)"
+                          rx="8"
+                          fill="var(--surface)"
                         />
-                        <rect
-                          x="155"
-                          y="4"
-                          width={barWidth}
-                          height="16"
-                          rx="4"
-                          fill={seg.color}
-                        />
-                        <text x="366" y="16" fontSize="12" fontWeight="700" fill="var(--color-text)">
+                        {barWidth > 0 && (
+                          <rect
+                            x={barX}
+                            y="4"
+                            width={barWidth}
+                            height="16"
+                            rx="8"
+                            fill={seg.color}
+                          />
+                        )}
+                        <text x={countX} y="16" fontSize="12" fontWeight="700" fill="var(--ink)" textAnchor={isAr ? 'end' : 'start'}>
                           {seg.count}
                         </text>
                       </g>
@@ -701,45 +682,50 @@ export function InvitationsOnboardingPage({
 
               <div
                 style={{
-                  padding: 16,
-                  borderRadius: 'var(--radius-md)',
-                  border: '1px solid var(--color-border)',
-                  background: 'var(--color-surface)',
+                  padding: 18,
+                  borderRadius: 'var(--radius-card)',
+                  background: 'var(--surface-2)',
                 }}
               >
-                <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 12 }}>
+                <div style={{ fontWeight: 600, fontSize: 14, marginBottom: 12, color: 'var(--ink)' }}>
                   {isAr ? 'نواقص الملفات غير المكتملة' : 'Missing Items Breakdown (Incomplete Candidates)'}
                 </div>
                 <svg viewBox="0 0 420 140" width="100%" height="140" role="img" aria-label="Missing Onboarding Items Chart">
                   {[
-                    { key: 'doc', label: isAr ? 'وثيقة الهوية مفقودة' : 'Missing ID Document', count: inc.missingDoc, color: 'var(--color-chart-4)' },
-                    { key: 'photo', label: isAr ? 'الصورة الشخصية مفقودة' : 'Missing Portrait Photo', count: inc.missingPhoto, color: 'var(--color-chart-6)' },
-                    { key: 'fields', label: isAr ? 'حقول إلزامية ناقصة' : 'Incomplete Profile Fields', count: inc.missingFields, color: 'var(--color-chart-3)' },
+                    { key: 'doc', label: isAr ? 'وثيقة الهوية مفقودة' : 'Missing ID Document', count: inc.missingDoc, color: 'var(--chart-2)' },
+                    { key: 'photo', label: isAr ? 'الصورة الشخصية مفقودة' : 'Missing Portrait Photo', count: inc.missingPhoto, color: 'var(--chart-3)' },
+                    { key: 'fields', label: isAr ? 'حقول إلزامية ناقصة' : 'Incomplete Profile Fields', count: inc.missingFields, color: 'var(--chart-1)' },
                   ].map((item, i) => {
                     const y = 12 + i * 40;
-                    const barWidth = Math.max(4, Math.round((item.count / incompleteMax) * 195));
+                    const barWidth = item.count === 0 ? 0 : Math.max(6, Math.round((item.count / incompleteMax) * 195));
+                    const trackX = isAr ? 54 : 160;
+                    const barX = isAr ? trackX + (195 - barWidth) : trackX;
+                    const labelX = isAr ? 416 : 4;
+                    const countX = isAr ? 36 : 368;
                     return (
                       <g key={item.key} transform={`translate(0, ${y})`}>
-                        <text x="0" y="16" fontSize="12" fill="var(--color-text)">
+                        <text x={labelX} y="16" fontSize="12" fill="var(--ink)" textAnchor={isAr ? 'end' : 'start'}>
                           {item.label}
                         </text>
                         <rect
-                          x="160"
+                          x={trackX}
                           y="4"
                           width="195"
                           height="16"
-                          rx="4"
-                          fill="var(--color-surface-subtle)"
+                          rx="8"
+                          fill="var(--surface)"
                         />
-                        <rect
-                          x="160"
-                          y="4"
-                          width={barWidth}
-                          height="16"
-                          rx="4"
-                          fill={item.color}
-                        />
-                        <text x="368" y="16" fontSize="12" fontWeight="700" fill="var(--color-text)">
+                        {barWidth > 0 && (
+                          <rect
+                            x={barX}
+                            y="4"
+                            width={barWidth}
+                            height="16"
+                            rx="8"
+                            fill={item.color}
+                          />
+                        )}
+                        <text x={countX} y="16" fontSize="12" fontWeight="700" fill="var(--ink)" textAnchor={isAr ? 'end' : 'start'}>
                           {item.count}
                         </text>
                       </g>
@@ -805,13 +791,13 @@ export function InvitationsOnboardingPage({
               rows={5}
               style={{
                 width: '100%',
-                padding: 10,
+                padding: 12,
                 fontFamily: 'var(--font-mono)',
                 fontSize: 12,
-                border: '1px solid var(--color-border-strong)',
-                borderRadius: 6,
-                background: 'var(--color-surface)',
-                color: 'var(--color-text)',
+                border: '1px solid var(--border-subtle)',
+                borderRadius: 'var(--radius-tile)',
+                background: 'var(--surface-2)',
+                color: 'var(--ink)',
               }}
             />
             <div className={pagesStyles.actionRow}>
@@ -906,12 +892,13 @@ export function InvitationsOnboardingPage({
                               (r.missingItems.length > 2 ? ` +${r.missingItems.length - 2}` : '')}
                         </span>
                       </div>
-                      <div style={{ height: 6, borderRadius: 3, background: 'var(--color-surface-subtle)', overflow: 'hidden' }}>
+                      <div style={{ height: 7, borderRadius: 9999, background: 'var(--surface-2)', overflow: 'hidden' }}>
                         <div
                           style={{
                             width: `${r.completenessPercent}%`,
                             height: '100%',
-                            background: r.completenessPercent === 100 ? 'var(--color-success)' : 'var(--color-warning-fill)',
+                            borderRadius: 9999,
+                            background: r.completenessPercent === 100 ? 'var(--green-ink)' : 'var(--peach-ink)',
                           }}
                         />
                       </div>

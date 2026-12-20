@@ -23,6 +23,7 @@ import { SharedDocumentViewer } from '../components/SharedDocumentViewer';
 import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
 import { SelectField, TextAreaField, TextField } from '../components/ui/Input';
+import { StatusChip } from '../components/ui/StatusChip';
 import { StatusText } from '../components/ui/StatusText';
 import { Table, type Column } from '../components/ui/Table';
 import { Tabs } from '../components/ui/Tabs';
@@ -428,7 +429,7 @@ export function EmployeeInformationPage({
           />
         }
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', marginBottom: 14, paddingBottom: 14, borderBottom: '1px solid var(--color-border)' }}>
+        <div className={styles.employeeHero}>
           <EmployeeAvatar
             name={detail.fullName}
             photoUrl={detail.processedPhotoUrl}
@@ -436,16 +437,16 @@ export function EmployeeInformationPage({
             size="lg"
           />
           <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-              <span style={{ fontSize: 18, fontWeight: 700 }}>{detail.fullName}</span>
-              <StatusText
-                tone={detail.active ? 'success' : 'neutral'}
+            <div className={styles.inlineFlexRow} style={{ flexWrap: 'wrap' }}>
+              <span className={styles.employeeHeroName}>{detail.fullName}</span>
+              <StatusChip
+                tone={detail.active ? 'green' : 'neutral'}
                 label={detail.active ? (isAr ? 'نشط' : 'Active') : isAr ? 'غير نشط' : 'Inactive'}
               />
               {detail.outstandingCustodiesCount > 0 && (
-                <StatusText
-                  tone="warning"
-                  label={`${detail.outstandingCustodiesCount} active asset custody`}
+                <StatusChip
+                  tone="peach"
+                  label={`${detail.outstandingCustodiesCount} ${isAr ? 'عهدة نشطة' : 'active asset custody'}`}
                 />
               )}
             </div>
@@ -454,14 +455,14 @@ export function EmployeeInformationPage({
             </div>
           </div>
         </div>
-        {actionError && <div className={styles.errorBox} style={{ marginBottom: 12 }}>{actionError}</div>}
-        {notice && <div className={styles.successBox} style={{ marginBottom: 12 }}>{notice}</div>}
+        {actionError && <div className={`${styles.errorBox} ${styles.spacedNotice}`}>{actionError}</div>}
+        {notice && <div className={`${styles.successBox} ${styles.spacedNotice}`}>{notice}</div>}
 
         {section === 'overview' && (
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 16 }}>
-            <div style={{ padding: 16, border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)', backgroundColor: 'var(--color-surface-subtle)', display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ fontWeight: 700, fontSize: 14, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <div className={styles.profileOverviewGrid}>
+            <div className={styles.profileSectionCard}>
+              <div className={styles.profileSectionHeader}>
+                <span className={styles.profileSectionTitle}>
                   <User size={16} />
                   <span>{isAr ? 'البيانات الشخصية والوظيفة' : 'Personal & Job Details'}</span>
                 </span>
@@ -511,10 +512,10 @@ export function EmployeeInformationPage({
                   </div>
                 </form>
               ) : (
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 12, fontSize: 13 }}>
+                <div className={styles.profileFieldsGrid}>
                   <div>
                     <div className={styles.moduleMeta}>{t.email}</div>
-                    <div style={{ fontWeight: 500 }}>{detail.email}</div>
+                    <div className={styles.profileFieldValue}>{detail.email}</div>
                   </div>
                   <div>
                     <div className={styles.moduleMeta}>{t.mobile}</div>
@@ -530,11 +531,11 @@ export function EmployeeInformationPage({
                   </div>
                   <div>
                     <div className={styles.moduleMeta}>{isAr ? 'نوع الموظف' : 'Personnel Type'}</div>
-                    <div style={{ fontWeight: 500 }}>{detail.employeeType || 'TDC'}</div>
+                    <div className={styles.profileFieldValue}>{detail.employeeType || 'TDC'}</div>
                   </div>
                   <div>
                     <div className={styles.moduleMeta}>{isAr ? 'المسمى الوظيفي' : 'Designation'}</div>
-                    <div style={{ fontWeight: 500 }}>{detail.designation || detail.jobTitle || '—'}</div>
+                    <div className={styles.profileFieldValue}>{detail.designation || detail.jobTitle || '—'}</div>
                   </div>
                   <div>
                     <div className={styles.moduleMeta}>{isAr ? 'الموافقة' : 'PDPL Consent'}</div>
@@ -546,13 +547,13 @@ export function EmployeeInformationPage({
               )}
             </div>
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div style={{ padding: 16, border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)', backgroundColor: 'var(--color-surface-subtle)', display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontWeight: 700, fontSize: 14 }}>{isAr ? 'صورة الهوية والمراجعة' : 'Portrait & HR Review'}</span>
+            <div className={styles.inlineFormStack}>
+              <div className={styles.profileSectionCard}>
+                <div className={styles.profileSectionHeader}>
+                  <span className={styles.profileSectionTitle}>{isAr ? 'صورة الهوية والمراجعة' : 'Portrait & HR Review'}</span>
                   {(isHrOrAdmin || detail.userId === user.userId) && (
                     <Button size="sm" variant="secondary" onClick={() => setPhotoModalOpen(true)}>
-                      <Camera size={14} style={{ marginInlineEnd: 6 }} />
+                      <Camera size={14} className={styles.iconLead} />
                       {isAr ? 'إدارة الصورة' : 'Update Photo'}
                     </Button>
                   )}
@@ -561,7 +562,7 @@ export function EmployeeInformationPage({
                   Status: <span className={styles.monoCell}>{detail.photoStatus || 'none'}</span>
                 </div>
                 {isHrOrAdmin && (detail.photoStatus === 'pending_hr' || detail.photoStatus === 'needs_review') && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div className={styles.inlineFormStack}>
                     <input
                       type="text"
                       className={styles.searchInput}
@@ -571,7 +572,7 @@ export function EmployeeInformationPage({
                     />
                     <div className={styles.actionRow}>
                       <Button size="sm" disabled={photoReviewBusy} onClick={() => void handlePhotoDecision('approve')}>
-                        <CheckCircle size={14} style={{ marginInlineEnd: 4 }} />
+                        <CheckCircle size={14} className={styles.iconLead} />
                         {t.approve}
                       </Button>
                       <Button
@@ -580,7 +581,7 @@ export function EmployeeInformationPage({
                         disabled={photoReviewBusy}
                         onClick={() => void handlePhotoDecision('reject')}
                       >
-                        <XCircle size={14} style={{ marginInlineEnd: 4 }} />
+                        <XCircle size={14} className={styles.iconLead} />
                         {t.reject}
                       </Button>
                     </div>
@@ -588,12 +589,12 @@ export function EmployeeInformationPage({
                 )}
               </div>
 
-              <div style={{ padding: 16, border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)', backgroundColor: 'var(--color-surface-subtle)', display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontWeight: 700, fontSize: 14 }}>{isAr ? 'العهد والأصول النشطة' : 'Active Asset Custody'}</span>
+              <div className={styles.profileSectionCard}>
+                <div className={styles.profileSectionHeader}>
+                  <span className={styles.profileSectionTitle}>{isAr ? 'العهد والأصول النشطة' : 'Active Asset Custody'}</span>
                   {canWrite && (
                     <Button size="sm" variant="secondary" onClick={() => setSection('transfer')}>
-                      <ArrowRightLeft size={14} style={{ marginInlineEnd: 6 }} />
+                      <ArrowRightLeft size={14} className={styles.iconLead} />
                       {isAr ? 'نقل المشروع' : 'Transfer Project'}
                     </Button>
                   )}
@@ -601,7 +602,7 @@ export function EmployeeInformationPage({
                 {detail.outstandingAssets.length === 0 ? (
                   <div className={styles.moduleMeta}>{isAr ? 'لا توجد أصول في عهدة الموظف حالياً.' : 'No active custody assets assigned to this employee.'}</div>
                 ) : (
-                  <ul style={{ margin: '4px 0 0 18px', fontSize: 13 }}>
+                  <ul className={styles.custodyList}>
                     {detail.outstandingAssets.map((a) => (
                       <li key={a.id}>
                         <span className={styles.monoCell}>{a.assetTag}</span> — {a.description} ({a.custodyNumber}, {a.role})
@@ -770,8 +771,8 @@ export function EmployeeInformationPage({
         )}
 
         {section === 'documents' && (
-          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(260px, 1fr) minmax(320px, 1.3fr)', gap: 16 }}>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div className={styles.docSplitGrid}>
+            <div className={styles.inlineFormStack}>
               {docs.length === 0 ? (
                 <div className={styles.moduleMeta}>{isAr ? 'لا توجد مستندات مرفوعة لهذا الموظف.' : 'No uploaded documents found for this employee.'}</div>
               ) : (
@@ -782,21 +783,10 @@ export function EmployeeInformationPage({
                       key={doc.id}
                       type="button"
                       onClick={() => setSelectedDocId(doc.id)}
-                      style={{
-                        textAlign: 'start',
-                        padding: 12,
-                        borderRadius: 'var(--radius-md)',
-                        border: active ? '2px solid var(--color-primary)' : '1px solid var(--color-border)',
-                        backgroundColor: active ? 'var(--color-primary-soft)' : 'var(--color-surface)',
-                        cursor: 'pointer',
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        gap: 10,
-                      }}
+                      className={`${styles.docListBtn} ${active ? styles.docListBtnActive : ''}`}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                        <FileText size={16} style={{ color: 'var(--color-primary)', flexShrink: 0 }} />
+                      <div className={styles.inlineFlexRow} style={{ minWidth: 0 }}>
+                        <FileText size={16} style={{ color: 'var(--olive)', flexShrink: 0 }} />
                         <div style={{ minWidth: 0 }}>
                           <div style={{ fontWeight: 600, fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                             {doc.originalName}
@@ -806,8 +796,8 @@ export function EmployeeInformationPage({
                           </div>
                         </div>
                       </div>
-                      <StatusText
-                        tone={doc.reviewStatus === 'approved' ? 'success' : doc.reviewStatus === 'rejected' ? 'danger' : 'warning'}
+                      <StatusChip
+                        tone={doc.reviewStatus === 'approved' ? 'green' : doc.reviewStatus === 'rejected' ? 'red' : 'peach'}
                         label={doc.reviewStatus}
                       />
                     </button>
@@ -816,15 +806,15 @@ export function EmployeeInformationPage({
               )}
             </div>
 
-            <div style={{ border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)', minHeight: 420, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+            <div className={styles.docPreviewCard}>
               {selectedDoc ? (
                 <>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '10px 14px', borderBottom: '1px solid var(--color-border)', backgroundColor: 'var(--color-surface-subtle)' }}>
-                    <span style={{ fontWeight: 600, fontSize: 13 }}>{selectedDoc.originalName}</span>
+                  <div className={styles.docPreviewHead}>
+                    <span className={styles.moduleName}>{selectedDoc.originalName}</span>
                     <a
                       href={selectedDoc.url}
                       download={selectedDoc.originalName}
-                      style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: 'var(--color-primary)', fontWeight: 600, textDecoration: 'none' }}
+                      className={styles.downloadLink}
                     >
                       <Download size={14} />
                       <span>{isAr ? 'تنزيل' : 'Download'}</span>
@@ -842,7 +832,7 @@ export function EmployeeInformationPage({
                   </div>
                 </>
               ) : (
-                <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--color-text-muted)', padding: 24, fontSize: 13 }}>
+                <div className={styles.emptyPreview}>
                   {isAr ? 'اختر مستنداً للمعاينة داخل الصفحة.' : 'Select a document to preview inline without auto-downloading.'}
                 </div>
               )}
@@ -851,14 +841,14 @@ export function EmployeeInformationPage({
         )}
 
         {section === 'security' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <div className={styles.pageStack}>
             {canResetPwd && (
-              <div style={{ padding: 14, border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)', backgroundColor: 'var(--color-surface-subtle)', display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <div className={styles.profileSectionCard}>
+                <div className={styles.profileSectionHeader} style={{ flexWrap: 'wrap' }}>
+                  <span className={styles.profileSectionTitle}>
                     <KeyRound size={16} />
-                    <span style={{ fontWeight: 700, fontSize: 14 }}>{t.resetPasswordHr}</span>
-                  </div>
+                    <span>{t.resetPasswordHr}</span>
+                  </span>
                   <Button size="sm" variant="secondary" disabled={resetBusy} onClick={() => void handleResetPassword()}>
                     {resetBusy ? t.loading : t.resetPasswordHr}
                   </Button>
@@ -873,7 +863,7 @@ export function EmployeeInformationPage({
             )}
 
             <div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8, fontWeight: 700, fontSize: 14 }}>
+              <div className={styles.sectionTitleRow}>
                 <MonitorSmartphone size={16} />
                 <span>{t.employeeDevicesTitle}</span>
               </div>

@@ -8,12 +8,13 @@ html,
 body {
   margin: 0;
   padding: 0;
-  background-color: var(--color-canvas);
-  color: var(--color-text);
+  background-color: var(--bg);
+  color: var(--ink);
   font-family: var(--font-sans);
   font-size: 14px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
   color-scheme: inherit;
 }
 
@@ -34,20 +35,70 @@ textarea {
   color: inherit;
 }
 
+a {
+  color: var(--olive);
+}
+
 .tabular {
   font-variant-numeric: tabular-nums;
+}
+
+.mono {
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.sa-page-title {
+  font-size: 32px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+  color: var(--ink);
+}
+
+.sa-page-summary {
+  font-size: 14px;
+  font-weight: 400;
+  color: var(--ink-muted);
+  line-height: 1.45;
+}
+
+.sa-card-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.3;
+}
+
+.sa-metric-value {
+  font-size: 32px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
 }
 
 :focus-visible {
-  outline: 2px solid var(--color-primary);
+  outline: 2px solid var(--olive);
   outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 @media print {
   html,
   body {
-    background-color: var(--color-logo-bg) !important;
+    background-color: var(--color-print-bg) !important;
   }
 
   .no-print {

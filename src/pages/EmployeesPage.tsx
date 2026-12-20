@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
-import { ArrowRightLeft, Eye, Pencil } from 'lucide-react';
+import { ArrowRightLeft, Eye, FileWarning, Pencil, UserCheck, Users } from 'lucide-react';
 import { api } from '../api/client';
 import { EmployeeAvatar } from '../components/EmployeeAvatar';
 import { PdfViewerModal } from '../components/PdfViewerModal';
@@ -7,6 +7,7 @@ import { PhotoPipelineModal } from '../components/PhotoPipelineModal';
 import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
 import { SelectField, TextField } from '../components/ui/Input';
+import { MetricCard, PageHeader, StaggerItem, StatusChip } from '../components/ui';
 import { Modal } from '../components/ui/Modal';
 import { StatusText } from '../components/ui/StatusText';
 import {
@@ -590,7 +591,12 @@ export function EmployeesPage({
       filterType: 'select',
       sortValue: (e) => (e.active ? 'Active' : 'Inactive'),
       filterValue: (e) => (e.active ? 'Active' : 'Inactive'),
-      render: (e) => <StatusText tone={e.active ? 'success' : 'neutral'} label={e.active ? 'Active' : 'Inactive'} />,
+      render: (e) => (
+        <StatusChip
+          tone={e.active ? 'green' : 'neutral'}
+          label={e.active ? (lang === 'ar' ? 'نشط' : 'Active') : lang === 'ar' ? 'غير نشط' : 'Inactive'}
+        />
+      ),
     },
   };
 
@@ -785,26 +791,74 @@ export function EmployeesPage({
     },
   ];
 
+  const activeCount = directoryItems.filter((e) => e.active).length;
+  const submittedReviewsCount = reviews.filter((r) => r.submissionStatus === 'Submitted').length;
+
   return (
-    <>
-      <Card
+    <div className={styles.pageStack}>
+      <PageHeader
         title={t.employees}
+        subtitle={
+          lang === 'ar'
+            ? `${directoryItems.length} موظف · ${activeCount} نشط`
+            : `${directoryItems.length} employees · ${activeCount} active`
+        }
+        actions={
+          canWrite ? (
+            <Button onClick={() => setModalOpen(true)}>{t.addEmployee}</Button>
+          ) : undefined
+        }
+      />
+
+      <div className={styles.kpiRow4}>
+        <StaggerItem index={0}>
+          <MetricCard
+            label={lang === 'ar' ? 'إجمالي الموظفين' : 'Total employees'}
+            value={directoryItems.length}
+            icon={<Users size={16} />}
+          />
+        </StaggerItem>
+        <StaggerItem index={1}>
+          <MetricCard
+            label={lang === 'ar' ? 'الموظفون النشطون' : 'Active'}
+            value={activeCount}
+            icon={<UserCheck size={16} />}
+          />
+        </StaggerItem>
+        <StaggerItem index={2}>
+          <MetricCard
+            label={lang === 'ar' ? 'مراجعات الصور' : 'Photo reviews'}
+            value={isHrOrAdmin ? photoReviews.length : '—'}
+            icon={<Eye size={16} />}
+          />
+        </StaggerItem>
+        <StaggerItem index={3}>
+          <MetricCard
+            label={lang === 'ar' ? 'تحديثات الملف' : 'Profile reviews'}
+            value={isHrOrAdmin ? submittedReviewsCount : '—'}
+            icon={<FileWarning size={16} />}
+          />
+        </StaggerItem>
+      </div>
+
+      <Card
+        title={tab === 'directory' ? t.employees : tab === 'photos' ? (lang === 'ar' ? 'مراجعة الصور' : 'Photo Reviews') : t.mobileProfileReviewsTitle}
         action={
           isHrOrAdmin ? (
             <Tabs
               value={tab}
               onChange={setTab}
               options={[
-                { value: 'directory', label: t.employees },
-                { value: 'photos', label: `Photo Reviews (${photoReviews.length})` },
-                { value: 'reviews', label: `${t.mobileProfileReviewsTitle} (${reviews.filter((r) => r.submissionStatus === 'Submitted').length})` },
+                { value: 'directory', label: t.employees, count: directoryItems.length },
+                { value: 'photos', label: lang === 'ar' ? 'مراجعة الصور' : 'Photo Reviews', count: photoReviews.length },
+                { value: 'reviews', label: t.mobileProfileReviewsTitle, count: submittedReviewsCount },
               ]}
             />
           ) : undefined
         }
       >
-        {error && <div className={styles.errorBox} style={{ marginBottom: 12 }}>{error}</div>}
-        {notice && <div className={styles.successBox} style={{ marginBottom: 12 }}>{notice}</div>}
+        {error && <div className={`${styles.errorBox} ${styles.spacedNotice}`}>{error}</div>}
+        {notice && <div className={`${styles.successBox} ${styles.spacedNotice}`}>{notice}</div>}
 
         {tab === 'directory' && (
           <>
@@ -997,14 +1051,19 @@ export function EmployeesPage({
                 ) : (
                   pagedEmployees.map((e) => (
                     <div key={e.id} className={styles.tileCard}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                      <div className={styles.tileHeaderRow}>
                         <EmployeeAvatar name={e.fullName} photoUrl={e.processedPhotoUrl} photoStatus={e.photoStatus} size="sm" />
                         <div style={{ minWidth: 0, flex: 1 }}>
-                          <div style={{ fontWeight: 700, fontSize: 14 }}>{e.fullName}</div>
+                          <div className={styles.tileName}>{e.fullName}</div>
                           <div className={styles.moduleMeta}>
                             {e.employeeCode || e.userId} · {e.workSiteName || siteNameMap.get(e.workSiteId) || e.workSiteId || (lang === 'ar' ? 'بدون مشروع' : 'No project')}
                           </div>
                         </div>
+                        <StatusChip
+                          tone={e.active ? 'green' : 'neutral'}
+                          label={e.active ? (lang === 'ar' ? 'نشط' : 'Active') : lang === 'ar' ? 'غير نشط' : 'Inactive'}
+                          icon="none"
+                        />
                       </div>
                       <div className={styles.moduleMeta}>
                         {e.department} / {e.role} · {canViewSensitive && e.nationalId ? e.nationalId : e.nationalIdMasked}
@@ -1339,6 +1398,6 @@ export function EmployeesPage({
           void loadDirectory();
         }}
       />
-    </>
+    </div>
   );
 }

@@ -5,7 +5,7 @@ import { TimeAmPmInput } from '../components/TimeAmPmInput';
 import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
 import { SelectField, TextAreaField, TextField } from '../components/ui/Input';
-import { StatusText } from '../components/ui/StatusText';
+import { StatusChip, type StatusChipTone } from '../components/ui';
 import { Table, type Column } from '../components/ui/Table';
 import type { Lang } from '../i18n/translations';
 import type {
@@ -86,10 +86,10 @@ function greetingLabel(period: GreetingPeriod, lang: Lang): string {
   return 'Good evening';
 }
 
-function appealStatusTone(status: AttendanceAppealDTO['status']): 'success' | 'warning' | 'danger' | 'neutral' {
-  if (status === 'approved') return 'success';
-  if (status === 'rejected') return 'danger';
-  if (status === 'returned' || status === 'pending' || status === 'pending_stage2') return 'warning';
+function appealStatusTone(status: AttendanceAppealDTO['status']): StatusChipTone {
+  if (status === 'approved') return 'green';
+  if (status === 'rejected') return 'red';
+  if (status === 'returned' || status === 'pending' || status === 'pending_stage2') return 'peach';
   return 'neutral';
 }
 
@@ -322,7 +322,7 @@ export function MyAttendancePage({ lang, user, onRefresh }: Props) {
       header: lang === 'ar' ? 'الحالة' : 'Status',
       filterType: 'select',
       filterValue: (a) => appealStatusLabel(a.status, lang),
-      render: (a) => <StatusText tone={appealStatusTone(a.status)} label={appealStatusLabel(a.status, lang)} />,
+      render: (a) => <StatusChip tone={appealStatusTone(a.status)} label={appealStatusLabel(a.status, lang)} />,
     },
     {
       key: 'comment',
@@ -559,7 +559,7 @@ export function MyAttendancePage({ lang, user, onRefresh }: Props) {
                     ))}
                   </SelectField>
                   <div>
-                    <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                    <div className={pagesStyles.boldSmallLabel}>
                       {lang === 'ar' ? 'وقت الدخول' : 'Check-In Time (AM/PM)'}
                     </div>
                     <TimeAmPmInput
@@ -570,7 +570,7 @@ export function MyAttendancePage({ lang, user, onRefresh }: Props) {
                     />
                   </div>
                   <div>
-                    <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                    <div className={pagesStyles.boldSmallLabel}>
                       {lang === 'ar' ? 'وقت الخروج' : 'Check-Out Time (AM/PM)'}
                     </div>
                     <TimeAmPmInput
@@ -591,14 +591,14 @@ export function MyAttendancePage({ lang, user, onRefresh }: Props) {
                   />
                 </div>
                 <div className={styles.fileRow}>
-                  <label style={{ cursor: 'pointer', fontWeight: 600 }}>
+                  <label className={pagesStyles.uploadDropLabel}>
                     <input
                       type="file"
                       accept="image/*,application/pdf"
-                      style={{ display: 'none' }}
+                      className={pagesStyles.hiddenInput}
                       onChange={(e) => void handleProofFile(e)}
                     />
-                    <span style={{ textDecoration: 'underline' }}>
+                    <span>
                       {appealProof
                         ? `Attached: ${appealProof.originalName}`
                         : lang === 'ar'
@@ -612,7 +612,7 @@ export function MyAttendancePage({ lang, user, onRefresh }: Props) {
                     </Button>
                   )}
                 </div>
-                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 14 }}>
+                <div className={pagesStyles.spacedActionEnd}>
                   <Button type="submit" disabled={submittingAppeal}>
                     {submittingAppeal ? 'Submitting...' : lang === 'ar' ? 'إرسال الاستئناف' : 'Submit Appeal'}
                   </Button>

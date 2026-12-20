@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { MotionConfig } from 'motion/react';
 import { api, clearAuthMemory, isDirectWorkspace, setActiveCompanyHeader, tryRestoreSession, type ApiError } from './api/client';
 import { ForcePasswordChangeModal } from './components/ForcePasswordChangeModal';
 import { Layout } from './components/Layout';
@@ -569,7 +570,7 @@ export default function App() {
   const fallbackHome = user.role === 'Employee' ? '/attendance/my' : '/attendance/dashboard';
 
   return (
-    <>
+    <MotionConfig reducedMotion="user">
       <Layout
         lang={lang}
         onToggleLang={() => setLang((l) => (l === 'en' ? 'ar' : 'en'))}
@@ -585,6 +586,9 @@ export default function App() {
         companies={companies}
         activeCompanyId={activeCompanyId}
         onSelectCompany={handleSelectCompany}
+        workSites={workSites}
+        employees={employees}
+        attendance={attendance}
         directMode={isDirectWorkspace()}
         onSwitchDirectRole={(role) => void handleEnterDirectWorkspace(role)}
         onOpenSecurity={() => setSecurityOpen(true)}
@@ -675,6 +679,6 @@ export default function App() {
         onClose={() => setPhotoModalTarget(null)}
         onCompleted={() => void loadWorkspaceData(activeCompanyId, activePath)}
       />
-    </>
+    </MotionConfig>
   );
 }

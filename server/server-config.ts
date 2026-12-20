@@ -12,9 +12,9 @@ import {
   normalizeBasePath,
 } from '../shared/base-path.ts';
 
-export type DbAdapterKind = 'memory' | 'mongo' | 'mysql' | 'postgres';
+export type DbAdapterKind = 'memory' | 'duckdb' | 'mongo' | 'mysql' | 'postgres';
 
-export type ConnectionItemKey = 'mongo' | 'postgres' | 'mysql' | 'memory' | 'redis' | 'google_sheets';
+export type ConnectionItemKey = 'duckdb' | 'mongo' | 'postgres' | 'mysql' | 'memory' | 'redis' | 'google_sheets';
 
 export type ConnectionHealthState = 'connected' | 'degraded' | 'not_configured' | 'error';
 
@@ -105,6 +105,17 @@ export interface StoredServerConfig {
   postgresTls?: boolean;
   postgresAllowSelfSigned?: boolean;
   postgresMaxConnections?: number;
+  duckdbMode?: 'memory' | 'file';
+  duckdbPath?: string;
+  duckdbMemoryLimit?: string;
+  duckdbThreads?: number;
+  duckdbTempDir?: string;
+  duckdbBackupEnabled?: boolean;
+  duckdbLastBackupAtUtc?: string;
+  duckdbLastBackupFileName?: string;
+  useFastReportingStore?: boolean;
+  reportingSyncIntervalSeconds?: number;
+  reportingMaxStalenessSeconds?: number;
   redisEnabled?: boolean;
   redisHost?: string;
   redisPort?: number;
@@ -157,6 +168,17 @@ export interface PublicServerConfigStatus {
   postgresTls?: boolean;
   postgresAllowSelfSigned: boolean;
   postgresMaxConnections?: number;
+  duckdbMode: 'memory' | 'file';
+  duckdbPath: string;
+  duckdbMemoryLimit: string;
+  duckdbThreads: number;
+  duckdbTempDir: string;
+  duckdbBackupEnabled: boolean;
+  duckdbLastBackupAtUtc?: string;
+  duckdbLastBackupFileName?: string;
+  useFastReportingStore: boolean;
+  reportingSyncIntervalSeconds: number;
+  reportingMaxStalenessSeconds: number;
   redisEnabled: boolean;
   redisHost?: string;
   redisPort?: number;
@@ -307,7 +329,7 @@ export function parseMysqlConnectionUrl(rawUrl: string): {
 function detectEnvAdapter(): DbAdapterKind {
   const envAdapter = process.env.DB_ADAPTER?.trim().toLowerCase();
   if (envAdapter === 'postgres' || envAdapter === 'postgresql') return 'postgres';
-  if (envAdapter === 'mysql' || envAdapter === 'mongo' || envAdapter === 'memory') {
+  if (envAdapter === 'duckdb' || envAdapter === 'mysql' || envAdapter === 'mongo' || envAdapter === 'memory') {
     return envAdapter;
   }
   const dbUrl = process.env.DATABASE_URL?.trim() || '';
@@ -325,12 +347,16 @@ function detectEnvAdapter(): DbAdapterKind {
   if (process.env.MONGODB_URI?.trim()) {
     return 'mongo';
   }
+  if (process.env.DUCKDB_PATH?.trim() || process.env.DUCKDB_MODE?.trim()) {
+    return 'duckdb';
+  }
   return 'memory';
 }
 
 function normalizeAdapterKind(raw: unknown): DbAdapterKind {
   const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
   if (s === 'postgres' || s === 'postgresql') return 'postgres';
+  if (s === 'duckdb') return 'duckdb';
   if (s === 'mongo') return 'mongo';
   if (s === 'mysql') return 'mysql';
   return 'memory';
@@ -374,6 +400,15 @@ export class ServerConfigStore {
       postgresTls: process.env.POSTGRES_TLS === 'true',
       postgresAllowSelfSigned: process.env.POSTGRES_ALLOW_SELF_SIGNED === 'true',
       postgresMaxConnections: Number(process.env.PG_POOL_MAX || 10) || 10,
+      duckdbMode: process.env.DUCKDB_MODE?.trim().toLowerCase() === 'file' ? 'file' : 'memory',
+      duckdbPath: process.env.DUCKDB_PATH?.trim() || 'data/workspace.duckdb',
+      duckdbMemoryLimit: process.env.DUCKDB_MEMORY_LIMIT?.trim() || '256MB',
+      duckdbThreads: Math.max(1, Math.min(16, Number(process.env.DUCKDB_THREADS || 2) || 2)),
+      duckdbTempDir: process.env.DUCKDB_TEMP_DIR?.trim() || 'data/duckdb-tmp',
+      duckdbBackupEnabled: process.env.DUCKDB_BACKUP_ENABLED !== 'false',
+      useFastReportingStore: process.env.USE_FAST_REPORTING_STORE !== 'false',
+      reportingSyncIntervalSeconds: Math.max(30, Number(process.env.REPORTING_SYNC_INTERVAL_SECONDS || 180) || 180),
+      reportingMaxStalenessSeconds: Math.max(60, Number(process.env.REPORTING_MAX_STALENESS_SECONDS || 600) || 600),
       redisEnabled: Boolean(process.env.REDIS_URL?.trim() || process.env.REDIS_HOST?.trim()),
       redisHost: process.env.REDIS_HOST?.trim() || '',
       redisPort: Number(process.env.REDIS_PORT || 6379) || 6379,
@@ -435,6 +470,36 @@ export class ServerConfigStore {
             typeof parsed.postgresMaxConnections === 'number' && parsed.postgresMaxConnections >= 1
               ? parsed.postgresMaxConnections
               : this.data.postgresMaxConnections,
+          duckdbMode: parsed.duckdbMode === 'file' ? 'file' : parsed.duckdbMode === 'memory' ? 'memory' : this.data.duckdbMode,
+          duckdbPath: typeof parsed.duckdbPath === 'string' && parsed.duckdbPath.trim() ? parsed.duckdbPath.trim() : this.data.duckdbPath,
+          duckdbMemoryLimit:
+            typeof parsed.duckdbMemoryLimit === 'string' && parsed.duckdbMemoryLimit.trim()
+              ? parsed.duckdbMemoryLimit.trim()
+              : this.data.duckdbMemoryLimit,
+          duckdbThreads:
+            typeof parsed.duckdbThreads === 'number' && parsed.duckdbThreads >= 1 && parsed.duckdbThreads <= 16
+              ? Math.floor(parsed.duckdbThreads)
+              : this.data.duckdbThreads,
+          duckdbTempDir:
+            typeof parsed.duckdbTempDir === 'string' && parsed.duckdbTempDir.trim()
+              ? parsed.duckdbTempDir.trim()
+              : this.data.duckdbTempDir,
+          duckdbBackupEnabled:
+            typeof parsed.duckdbBackupEnabled === 'boolean' ? parsed.duckdbBackupEnabled : this.data.duckdbBackupEnabled,
+          duckdbLastBackupAtUtc:
+            typeof parsed.duckdbLastBackupAtUtc === 'string' ? parsed.duckdbLastBackupAtUtc : undefined,
+          duckdbLastBackupFileName:
+            typeof parsed.duckdbLastBackupFileName === 'string' ? parsed.duckdbLastBackupFileName : undefined,
+          useFastReportingStore:
+            typeof parsed.useFastReportingStore === 'boolean' ? parsed.useFastReportingStore : this.data.useFastReportingStore,
+          reportingSyncIntervalSeconds:
+            typeof parsed.reportingSyncIntervalSeconds === 'number' && parsed.reportingSyncIntervalSeconds >= 30
+              ? Math.floor(parsed.reportingSyncIntervalSeconds)
+              : this.data.reportingSyncIntervalSeconds,
+          reportingMaxStalenessSeconds:
+            typeof parsed.reportingMaxStalenessSeconds === 'number' && parsed.reportingMaxStalenessSeconds >= 60
+              ? Math.floor(parsed.reportingMaxStalenessSeconds)
+              : this.data.reportingMaxStalenessSeconds,
           redisEnabled: typeof parsed.redisEnabled === 'boolean' ? parsed.redisEnabled : this.data.redisEnabled,
           redisHost: typeof parsed.redisHost === 'string' ? parsed.redisHost : this.data.redisHost,
           redisPort: typeof parsed.redisPort === 'number' && parsed.redisPort > 0 ? parsed.redisPort : this.data.redisPort,
@@ -638,10 +703,55 @@ export class ServerConfigStore {
     };
   }
 
+  getDuckDbConfig(): {
+    mode: 'memory' | 'file';
+    path: string;
+    memoryLimit: string;
+    threads: number;
+    tempDir: string;
+    backupEnabled: boolean;
+    lastBackupAtUtc?: string;
+    lastBackupFileName?: string;
+    useFastReportingStore: boolean;
+    reportingSyncIntervalSeconds: number;
+    reportingMaxStalenessSeconds: number;
+  } {
+    const envMode = process.env.DUCKDB_MODE?.trim().toLowerCase();
+    const mode: 'memory' | 'file' =
+      envMode === 'file' ? 'file' : envMode === 'memory' ? 'memory' : this.data.duckdbMode === 'file' ? 'file' : 'memory';
+    const rawThreads = Number(process.env.DUCKDB_THREADS || 0) || this.data.duckdbThreads || 2;
+    return {
+      mode,
+      path: process.env.DUCKDB_PATH?.trim() || this.data.duckdbPath || 'data/workspace.duckdb',
+      memoryLimit: process.env.DUCKDB_MEMORY_LIMIT?.trim() || this.data.duckdbMemoryLimit || '256MB',
+      threads: Math.max(1, Math.min(16, Math.floor(rawThreads))),
+      tempDir: process.env.DUCKDB_TEMP_DIR?.trim() || this.data.duckdbTempDir || 'data/duckdb-tmp',
+      backupEnabled:
+        process.env.DUCKDB_BACKUP_ENABLED !== undefined
+          ? process.env.DUCKDB_BACKUP_ENABLED !== 'false'
+          : this.data.duckdbBackupEnabled !== false,
+      lastBackupAtUtc: this.data.duckdbLastBackupAtUtc,
+      lastBackupFileName: this.data.duckdbLastBackupFileName,
+      useFastReportingStore:
+        process.env.USE_FAST_REPORTING_STORE !== undefined
+          ? process.env.USE_FAST_REPORTING_STORE !== 'false'
+          : this.data.useFastReportingStore !== false,
+      reportingSyncIntervalSeconds: Math.max(
+        30,
+        Number(process.env.REPORTING_SYNC_INTERVAL_SECONDS || 0) || this.data.reportingSyncIntervalSeconds || 180,
+      ),
+      reportingMaxStalenessSeconds: Math.max(
+        60,
+        Number(process.env.REPORTING_MAX_STALENESS_SECONDS || 0) || this.data.reportingMaxStalenessSeconds || 600,
+      ),
+    };
+  }
+
   status(): PublicServerConfigStatus {
     const mongo = this.getDecryptedMongoConfig();
     const mysql = this.getDecryptedMysqlConfig();
     const pg = this.getDecryptedPostgresConfig();
+    const duckdb = this.getDuckDbConfig();
     const redisUrl = process.env.REDIS_URL?.trim() || this.safeDecrypt(this.data.redisUrlEncrypted);
     const redisPass = process.env.REDIS_PASSWORD || this.safeDecrypt(this.data.redisPasswordEncrypted);
     const sheets = this.getDecryptedSheetsConfig();
@@ -686,6 +796,17 @@ export class ServerConfigStore {
       postgresTls: pg.tls,
       postgresAllowSelfSigned: pg.allowSelfSigned,
       postgresMaxConnections: pg.maxConnections,
+      duckdbMode: duckdb.mode,
+      duckdbPath: duckdb.path,
+      duckdbMemoryLimit: duckdb.memoryLimit,
+      duckdbThreads: duckdb.threads,
+      duckdbTempDir: duckdb.tempDir,
+      duckdbBackupEnabled: duckdb.backupEnabled,
+      duckdbLastBackupAtUtc: duckdb.lastBackupAtUtc,
+      duckdbLastBackupFileName: duckdb.lastBackupFileName,
+      useFastReportingStore: duckdb.useFastReportingStore,
+      reportingSyncIntervalSeconds: duckdb.reportingSyncIntervalSeconds,
+      reportingMaxStalenessSeconds: duckdb.reportingMaxStalenessSeconds,
       redisEnabled: Boolean(envRedisOverride || this.data.redisEnabled),
       redisHost: process.env.REDIS_HOST?.trim() || this.data.redisHost || '',
       redisPort: Number(process.env.REDIS_PORT || 0) || this.data.redisPort || 6379,
@@ -886,6 +1007,55 @@ export class ServerConfigStore {
     this.persist();
   }
 
+  updateDuckDbConfig(opts: {
+    mode?: 'memory' | 'file';
+    path?: string;
+    memoryLimit?: string;
+    threads?: number;
+    tempDir?: string;
+    backupEnabled?: boolean;
+    useFastReportingStore?: boolean;
+    reportingSyncIntervalSeconds?: number;
+    reportingMaxStalenessSeconds?: number;
+  }): void {
+    if (opts.mode === 'memory' || opts.mode === 'file') {
+      this.data.duckdbMode = opts.mode;
+    }
+    if (typeof opts.path === 'string' && opts.path.trim()) {
+      this.data.duckdbPath = opts.path.trim();
+    }
+    if (typeof opts.memoryLimit === 'string' && /^\d+(KB|MB|GB)$/i.test(opts.memoryLimit.trim())) {
+      this.data.duckdbMemoryLimit = opts.memoryLimit.trim().toUpperCase();
+    }
+    if (typeof opts.threads === 'number' && Number.isFinite(opts.threads)) {
+      this.data.duckdbThreads = Math.max(1, Math.min(16, Math.floor(opts.threads)));
+    }
+    if (typeof opts.tempDir === 'string' && opts.tempDir.trim()) {
+      this.data.duckdbTempDir = opts.tempDir.trim();
+    }
+    if (typeof opts.backupEnabled === 'boolean') {
+      this.data.duckdbBackupEnabled = opts.backupEnabled;
+    }
+    if (typeof opts.useFastReportingStore === 'boolean') {
+      this.data.useFastReportingStore = opts.useFastReportingStore;
+    }
+    if (typeof opts.reportingSyncIntervalSeconds === 'number' && Number.isFinite(opts.reportingSyncIntervalSeconds)) {
+      this.data.reportingSyncIntervalSeconds = Math.max(30, Math.min(3600, Math.floor(opts.reportingSyncIntervalSeconds)));
+    }
+    if (typeof opts.reportingMaxStalenessSeconds === 'number' && Number.isFinite(opts.reportingMaxStalenessSeconds)) {
+      this.data.reportingMaxStalenessSeconds = Math.max(60, Math.min(86400, Math.floor(opts.reportingMaxStalenessSeconds)));
+    }
+    this.data.updatedAtUtc = new Date().toISOString();
+    this.persist();
+  }
+
+  recordDuckDbBackup(fileName: string, atUtc = new Date().toISOString()): void {
+    this.data.duckdbLastBackupFileName = fileName;
+    this.data.duckdbLastBackupAtUtc = atUtc;
+    this.data.updatedAtUtc = atUtc;
+    this.persist();
+  }
+
   saveRedisConfig(opts: {
     enabled?: boolean;
     url?: string;
@@ -983,6 +1153,10 @@ export class ServerConfigStore {
         this.data.postgresMaxConnections = 10;
         if (this.data.itemTests) delete this.data.itemTests.postgres;
         if (this.data.itemHistories) delete this.data.itemHistories.postgres;
+      }
+      if (clearAll || adapter === 'duckdb') {
+        if (this.data.itemTests) delete this.data.itemTests.duckdb;
+        if (this.data.itemHistories) delete this.data.itemHistories.duckdb;
       }
       if (clearAll || this.data.dbAdapter === adapter) {
         this.data.dbAdapter = 'memory';

@@ -34,7 +34,7 @@ import type { DbAdapterKind, ServerConfigStore } from '../server-config.ts';
 import { hashPassword, uuidv7 } from '../crypto.ts';
 import { BASELINE_SCHEMA_VERSION, compareSemver } from '../version.ts';
 
-export type SqlEngineKind = 'postgres' | 'mysql';
+export type SqlEngineKind = 'postgres' | 'mysql' | 'duckdb';
 
 export interface SqlDialectHelpers {
   engine: SqlEngineKind;
@@ -60,6 +60,19 @@ export function getSqlDialect(engine: SqlEngineKind): SqlDialectHelpers {
       jsonType: 'JSONB',
       advisoryLockSql: 'SELECT pg_try_advisory_lock($1, $2) AS locked',
       advisoryUnlockSql: 'SELECT pg_advisory_unlock($1, $2) AS unlocked',
+    };
+  }
+  if (engine === 'duckdb') {
+    return {
+      engine: 'duckdb',
+      quoteIdent: (ident: string) => `"${ident.replace(/"/g, '""')}"`,
+      placeholder: (index1Based: number) => `$${index1Based}`,
+      autoIncrementSql: 'BIGINT',
+      booleanType: 'BOOLEAN',
+      timestampType: 'TIMESTAMPTZ',
+      jsonType: 'VARCHAR',
+      advisoryLockSql: 'SELECT TRUE AS locked',
+      advisoryUnlockSql: 'SELECT TRUE AS unlocked',
     };
   }
   return {
@@ -400,7 +413,9 @@ const EXPECTED_MYSQL_TABLES: Record<string, ExpectedTableSpec> = {
 };
 
 export function getExpectedTablesForEngine(engine: SqlEngineKind): Record<string, ExpectedTableSpec> {
-  return engine === 'postgres' ? EXPECTED_PG_TABLES : EXPECTED_MYSQL_TABLES;
+  if (engine === 'postgres') return EXPECTED_PG_TABLES;
+  if (engine === 'duckdb') return EXPECTED_PG_TABLES;
+  return EXPECTED_MYSQL_TABLES;
 }
 
 export interface InspectedColumnInfo {
@@ -645,14 +660,16 @@ export async function inspectRawSqlSchema(params: {
   const { engine, query } = params;
 
   const tablesSql =
-    engine === 'postgres'
+    engine === 'postgres' || engine === 'duckdb'
       ? `SELECT table_name AS table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'`
       : `SELECT table_name AS table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'`;
 
   const columnsSql =
     engine === 'postgres'
       ? `SELECT table_name AS table_name, column_name AS column_name, data_type AS data_type, udt_name AS udt_name, is_nullable AS is_nullable FROM information_schema.columns WHERE table_schema = current_schema()`
-      : `SELECT table_name AS table_name, column_name AS column_name, data_type AS data_type, column_type AS column_type, is_nullable AS is_nullable FROM information_schema.columns WHERE table_schema = DATABASE()`;
+      : engine === 'duckdb'
+        ? `SELECT table_name AS table_name, column_name AS column_name, data_type AS data_type, data_type AS udt_name, is_nullable AS is_nullable FROM information_schema.columns WHERE table_schema = current_schema()`
+        : `SELECT table_name AS table_name, column_name AS column_name, data_type AS data_type, column_type AS column_type, is_nullable AS is_nullable FROM information_schema.columns WHERE table_schema = DATABASE()`;
 
   const tableRows = await query<{ table_name?: string; TABLE_NAME?: string }>(tablesSql);
   const existingTables = tableRows
@@ -686,19 +703,32 @@ export async function inspectRawSqlSchema(params: {
   let stateRecord: SystemSchemaState | null = null;
   let appliedMigrationsCount = 0;
 
-  if (engine === 'postgres') {
+  if (engine === 'postgres' || engine === 'duckdb') {
     if (existingSet.has('system_schema_state')) {
-      const stateRows = await query<{ payload_json: SystemSchemaState }>(
+      const stateRows = await query<{ payload_json: SystemSchemaState | string }>(
         `SELECT payload_json FROM "system_schema_state" WHERE id = $1 LIMIT 1`,
         ['current'],
       ).catch(() => []);
-      if (stateRows[0]?.payload_json) {
-        stateRecord = stateRows[0].payload_json;
+      const rawState = stateRows[0]?.payload_json;
+      if (rawState) {
+        if (typeof rawState === 'string') {
+          try {
+            stateRecord = JSON.parse(rawState) as SystemSchemaState;
+          } catch {
+            stateRecord = null;
+          }
+        } else {
+          stateRecord = rawState;
+        }
       }
     }
     if (existingSet.has('kv_collections')) {
+      const countSql =
+        engine === 'duckdb'
+          ? `SELECT CAST(COUNT(*) AS INTEGER) AS cnt FROM "kv_collections" WHERE collection_name = $1`
+          : `SELECT COUNT(*)::int AS cnt FROM "kv_collections" WHERE collection_name = $1`;
       const migRows = await query<{ cnt?: string | number }>(
-        `SELECT COUNT(*)::int AS cnt FROM "kv_collections" WHERE collection_name = $1`,
+        countSql,
         ['schema_migrations'],
       ).catch(() => []);
       appliedMigrationsCount = Number(migRows[0]?.cnt || 0);

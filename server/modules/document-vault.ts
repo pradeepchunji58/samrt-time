@@ -709,8 +709,18 @@ export class BuiltinFileStore implements FileStore {
     const fs = resolveLocalFileStorage(this.fileStorageSource);
     const meta = await fs.put({
       companyId: this.companyId,
-      ownerInvitationId: input.docType === 'mobile_release' ? 'system:mobile_release' : `employee:${input.employeeId}`,
-      purpose: input.docType === 'mobile_release' ? 'mobile_release' : 'onboarding',
+      ownerInvitationId:
+        input.docType === 'mobile_release'
+          ? 'system:mobile_release'
+          : input.docType === 'duckdb_backup'
+            ? 'system:duckdb_backup'
+            : `employee:${input.employeeId}`,
+      purpose:
+        input.docType === 'mobile_release'
+          ? 'mobile_release'
+          : input.docType === 'duckdb_backup'
+            ? 'duckdb_backup'
+            : 'onboarding',
       originalName: input.originalName,
       mimeType: input.mimeType,
       buffer: input.buffer,
@@ -3352,6 +3362,11 @@ export class DocumentVaultService {
 
     await this.getStore().createStoredDocument(record);
     return record;
+  }
+
+  async deleteDocumentBlob(companyId: string, provider: VaultProvider, providerRef: string): Promise<void> {
+    const fileStore = await this.resolver.resolveStoreForProvider(companyId, provider);
+    await fileStore.delete(providerRef);
   }
 
   /**

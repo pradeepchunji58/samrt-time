@@ -1,17 +1,17 @@
-import { useEffect, useMemo, useState, type ReactNode, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { motion, useReducedMotion } from 'motion/react';
 import {
   AlertTriangle,
   BadgeAlert,
   Ban,
   Banknote,
   BarChart3,
+  Bell,
   Building2,
   CalendarDays,
   CalendarPlus,
   CheckSquare,
   ChevronDown,
-  ChevronLeft,
-  ChevronRight,
   ClipboardCheck,
   ClipboardList,
   Clock,
@@ -23,6 +23,7 @@ import {
   FileText,
   Fingerprint,
   FolderKanban,
+  HelpCircle,
   History,
   Layers,
   LayoutDashboard,
@@ -31,12 +32,15 @@ import {
   LogOut,
   Mail,
   MapPin,
-  Menu,
+  Monitor,
+  Moon,
+  MoreHorizontal,
   Package,
-  Pin,
+  Plus,
   Presentation,
   Receipt,
   RefreshCw,
+  Repeat,
   RotateCcw,
   Scale,
   Search,
@@ -45,23 +49,23 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Smartphone,
+  Sun,
   Table2,
+  User,
   UserCheck,
   UserCog,
   UserMinus,
   UserPlus,
   Users,
   Wallet,
-  X,
-  Bell,
-  User,
-  Repeat,
 } from 'lucide-react';
 import { api } from '../api/client';
 import { translations, type Lang } from '../i18n/translations';
 import type {
+  AttendanceRecord,
   Company,
   ConnectionHealthState,
+  EmployeeDTO,
   LiveConnectionsStatusDTO,
   MaintenanceStatusDTO,
   MenuEntry,
@@ -69,12 +73,15 @@ import type {
   Principal,
   Role,
   ThemeMode,
+  WorkSite,
   WorkflowNotificationDTO,
 } from '../types/api';
 import { CompanyLogo } from './CompanyLogo';
 import { EmployeeAvatar } from './EmployeeAvatar';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { Button } from './ui/Button';
+import { SideDrawer } from './ui/SideDrawer';
+import { SA_EASE, SA_FAST } from './ui/motionPrimitives';
 import styles from './Layout.module.css';
 
 interface LayoutProps {
@@ -92,6 +99,11 @@ interface LayoutProps {
   companies: Company[];
   activeCompanyId: string;
   onSelectCompany: (companyId: string) => void;
+  workSites?: WorkSite[];
+  employees?: EmployeeDTO[];
+  attendance?: AttendanceRecord[];
+  activeProjectId?: string;
+  onSelectProject?: (projectId: string) => void;
   directMode?: boolean;
   onSwitchDirectRole?: (role: 'SuperAdmin' | 'Manager' | 'ProjectAdmin' | 'ProjectManager' | 'Employee') => void;
   onOpenSecurity?: () => void;
@@ -111,7 +123,7 @@ function isMenuItemActive(itemPath: string, activePath: string): boolean {
   return false;
 }
 
-function renderIcon(iconName: string | undefined, size = 15, strokeWidth = 1.85) {
+function renderIcon(iconName: string | undefined, size = 16, strokeWidth = 1.85) {
   switch (iconName) {
     case 'users':
       return <Users size={size} strokeWidth={strokeWidth} aria-hidden="true" />;
@@ -235,12 +247,21 @@ function deriveGroupsFromFlatMenu(menu: MenuEntry[]): MenuGroupDTO[] {
     .sort((a, b) => a.order - b.order);
 }
 
-interface FlyoutAnchor {
-  groupId: string;
-  top: number;
-  left?: number;
-  right?: number;
+function getInitials(label: string): string {
+  const parts = (label || '').trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return 'PR';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0] || ''}${parts[1][0] || ''}`.toUpperCase();
 }
+
+function dotClassForStatus(status: ConnectionHealthState): string {
+  if (status === 'connected') return styles.dotConnected;
+  if (status === 'degraded') return styles.dotDegraded;
+  if (status === 'error') return styles.dotError;
+  return styles.dotOff;
+}
+
+const MAX_PRIMARY_NAV_GROUPS = 7;
 
 export function Layout({
   lang,
@@ -257,30 +278,85 @@ export function Layout({
   companies,
   activeCompanyId,
   onSelectCompany,
+  workSites = [],
+  employees = [],
+  attendance = [],
+  activeProjectId = '',
+  onSelectProject,
   directMode,
   onSwitchDirectRole,
+  onOpenSecurity,
+  onOpenPhoto,
   onLogout,
   children,
 }: LayoutProps) {
   const t = translations[lang];
   const isAr = lang === 'ar';
+  const reduced = useReducedMotion();
   const activeCompany = companies.find((c) => c.id === activeCompanyId);
   const appTitle = activeCompany?.appName || t.appName;
+  const companyDisplayName =
+    isAr && activeCompany?.nameAr ? activeCompany.nameAr : activeCompany?.name || appTitle;
   const shouldHideSoon = Boolean(hideSoonBadges ?? activeCompany?.hideSoonBadges);
+
+  const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [profileDropdownOpen, setProfileDropdownOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [notifLoading, setNotifLoading] = useState(false);
   const [notifError, setNotifError] = useState('');
   const [notifications, setNotifications] = useState<WorkflowNotificationDTO[]>([]);
   const [liveStatus, setLiveStatus] = useState<LiveConnectionsStatusDTO | null>(null);
+  const [localProjectId, setLocalProjectId] = useState(activeProjectId);
 
-  const profileMenuRef = useRef<HTMLDivElement>(null);
-  const notifContainerRef = useRef<HTMLDivElement>(null);
-  const flyoutPanelRef = useRef<HTMLDivElement>(null);
-  const sidebarNavRef = useRef<HTMLElement>(null);
-  const flyoutCloseTimerRef = useRef<number | null>(null);
+  const effectiveProjectId = onSelectProject ? activeProjectId : localProjectId;
+  const handlePickProject = (nextId: string) => {
+    setLocalProjectId(nextId);
+    onSelectProject?.(nextId);
+  };
+
+  const searchRef = useRef<HTMLDivElement>(null);
+  const moreRef = useRef<HTMLDivElement>(null);
+  const moreTriggerRef = useRef<HTMLButtonElement>(null);
+  const notifRef = useRef<HTMLDivElement>(null);
+  const profileRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!moreOpen) return;
+    const timer = window.setTimeout(() => {
+      const first = moreRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]');
+      first?.focus();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [moreOpen]);
+
+  function handleMoreMenuKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    const items = Array.from(
+      e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'),
+    );
+    if (items.length === 0) return;
+    const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      items[(idx + 1 + items.length) % items.length]?.focus();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      items[(idx - 1 + items.length) % items.length]?.focus();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      items[0]?.focus();
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      items[items.length - 1]?.focus();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      setMoreOpen(false);
+      moreTriggerRef.current?.focus();
+    }
+  }
 
   useEffect(() => {
     if (user.role !== 'SuperAdmin') {
@@ -297,12 +373,8 @@ export function Layout({
       }
     };
     void fetchLive();
-    const timer = window.setInterval(() => {
-      void fetchLive();
-    }, 20_000);
-    const onUpdated = () => {
-      void fetchLive();
-    };
+    const timer = window.setInterval(() => void fetchLive(), 30_000);
+    const onUpdated = () => void fetchLive();
     window.addEventListener('sa:connections-updated', onUpdated);
     return () => {
       cancelled = true;
@@ -311,102 +383,47 @@ export function Layout({
     };
   }, [user.role, user.userId]);
 
-  const sidebarCollapsedKey = `sa_sidebar_collapsed_${user.userId}`;
-
-  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(sidebarCollapsedKey) === 'true';
-    } catch {
-      return false;
-    }
-  });
-
-  function toggleSidebarCollapse() {
-    setSidebarCollapsed((prev) => {
-      const next = !prev;
-      try {
-        localStorage.setItem(sidebarCollapsedKey, String(next));
-      } catch {}
-      setFlyoutAnchor(null);
-      return next;
-    });
-  }
-
-  const [flyoutAnchor, setFlyoutAnchor] = useState<FlyoutAnchor | null>(null);
-
-  function cancelFlyoutClose() {
-    if (flyoutCloseTimerRef.current !== null) {
-      window.clearTimeout(flyoutCloseTimerRef.current);
-      flyoutCloseTimerRef.current = null;
-    }
-  }
-
-  function scheduleFlyoutClose() {
-    cancelFlyoutClose();
-    flyoutCloseTimerRef.current = window.setTimeout(() => {
-      setFlyoutAnchor(null);
-    }, 150);
-  }
-
-  function openFlyoutForElement(groupId: string, triggerEl: HTMLElement | null) {
-    if (!triggerEl) return;
-    cancelFlyoutClose();
-    const rect = triggerEl.getBoundingClientRect();
-    const rtl = isAr || (typeof document !== 'undefined' && document.dir === 'rtl');
-    const estimatedMaxHeight = 360;
-    const clampedTop = Math.max(12, Math.min(rect.top, Math.max(12, window.innerHeight - estimatedMaxHeight - 12)));
-    if (rtl) {
-      setFlyoutAnchor({
-        groupId,
-        top: clampedTop,
-        right: Math.max(8, window.innerWidth - rect.left + 8),
-      });
-    } else {
-      setFlyoutAnchor({
-        groupId,
-        top: clampedTop,
-        left: Math.min(rect.right + 8, Math.max(8, window.innerWidth - 260)),
-      });
-    }
-  }
-
+  // Load initial unread notifications count once for the red dot
   useEffect(() => {
+    let cancelled = false;
+    api
+      .workflowNotifications()
+      .then((res) => {
+        if (!cancelled) setNotifications(res.items || []);
+      })
+      .catch(() => undefined);
     return () => {
-      cancelFlyoutClose();
+      cancelled = true;
     };
-  }, []);
+  }, [activeCompanyId, user.userId]);
 
   useEffect(() => {
-    function handleOutsidePointerDown(e: PointerEvent) {
+    function handleOutside(e: PointerEvent) {
       const target = e.target as Node;
-      if (profileMenuRef.current && !profileMenuRef.current.contains(target)) {
-        setProfileDropdownOpen(false);
-      }
-      if (notifContainerRef.current && !notifContainerRef.current.contains(target)) {
-        setNotifOpen(false);
-      }
-      if (
-        flyoutPanelRef.current &&
-        !flyoutPanelRef.current.contains(target) &&
-        (!sidebarNavRef.current || !sidebarNavRef.current.contains(target))
-      ) {
-        setFlyoutAnchor(null);
-      }
+      if (searchRef.current && !searchRef.current.contains(target)) setSearchOpen(false);
+      if (moreRef.current && !moreRef.current.contains(target)) setMoreOpen(false);
+      if (notifRef.current && !notifRef.current.contains(target)) setNotifOpen(false);
+      if (profileRef.current && !profileRef.current.contains(target)) setProfileOpen(false);
     }
-    function handleEscape(e: KeyboardEvent) {
+    function handleKey(e: KeyboardEvent) {
       if (e.key === 'Escape') {
-        setFlyoutAnchor(null);
-        setProfileDropdownOpen(false);
+        const wasMoreOpen = moreOpen;
+        setSearchOpen(false);
+        setMoreOpen(false);
         setNotifOpen(false);
+        setProfileOpen(false);
+        setHelpOpen(false);
+        setMobileMoreOpen(false);
+        if (wasMoreOpen) moreTriggerRef.current?.focus();
       }
     }
-    document.addEventListener('pointerdown', handleOutsidePointerDown);
-    document.addEventListener('keydown', handleEscape);
+    document.addEventListener('pointerdown', handleOutside);
+    document.addEventListener('keydown', handleKey);
     return () => {
-      document.removeEventListener('pointerdown', handleOutsidePointerDown);
-      document.removeEventListener('keydown', handleEscape);
+      document.removeEventListener('pointerdown', handleOutside);
+      document.removeEventListener('keydown', handleKey);
     };
-  }, []);
+  }, [moreOpen]);
 
   async function loadNotifications() {
     setNotifLoading(true);
@@ -419,16 +436,6 @@ export function Layout({
     } finally {
       setNotifLoading(false);
     }
-  }
-
-  function toggleNotifPopover() {
-    setNotifOpen((prev) => {
-      const next = !prev;
-      if (next) {
-        void loadNotifications();
-      }
-      return next;
-    });
   }
 
   function handleNotificationClick(item: WorkflowNotificationDTO) {
@@ -447,92 +454,114 @@ export function Layout({
     return deriveGroupsFromFlatMenu(menu);
   }, [menuGroups, menu]);
 
-  const storageKey = `sa_nav_groups_${user.userId}`;
-  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>(() => {
-    try {
-      const saved = localStorage.getItem(storageKey);
-      if (saved) {
-        return JSON.parse(saved) as Record<string, boolean>;
-      }
-    } catch {}
-    return { teams: true, attendance: true };
-  });
+  const primaryGroups = useMemo(() => groups.slice(0, MAX_PRIMARY_NAV_GROUPS), [groups]);
+  const overflowGroups = useMemo(() => groups.slice(MAX_PRIMARY_NAV_GROUPS), [groups]);
 
-  useEffect(() => {
-    const activeGroup = groups.find((g) => g.items.some((item) => isMenuItemActive(item.path, activePath)));
-    if (activeGroup) {
-      setExpandedGroups((prev) => {
-        if (prev[activeGroup.groupId]) return prev;
-        const next = { ...prev, [activeGroup.groupId]: true };
-        try {
-          localStorage.setItem(storageKey, JSON.stringify(next));
-        } catch {}
-        return next;
-      });
-    }
-  }, [activePath, groups, storageKey]);
-
-  function toggleGroup(groupId: string) {
-    setExpandedGroups((prev) => {
-      const next = { ...prev, [groupId]: !prev[groupId] };
-      try {
-        localStorage.setItem(storageKey, JSON.stringify(next));
-      } catch {}
-      return next;
-    });
-  }
-
-  const normalizedSearch = searchQuery.trim().toLowerCase();
-  const filteredGroups = useMemo(() => {
-    if (!normalizedSearch) return groups;
-    return groups
-      .map((g) => {
-        const groupMatches =
-          g.labelEn.toLowerCase().includes(normalizedSearch) ||
-          g.labelAr.toLowerCase().includes(normalizedSearch);
-        const matchingItems = groupMatches
-          ? g.items
-          : g.items.filter(
-              (item) =>
-                item.labelEn.toLowerCase().includes(normalizedSearch) ||
-                item.labelAr.toLowerCase().includes(normalizedSearch) ||
-                item.path.toLowerCase().includes(normalizedSearch),
-            );
-        return { ...g, items: matchingItems };
-      })
-      .filter((g) => g.items.length > 0);
-  }, [groups, normalizedSearch]);
-
-  const resolveMenuLabel = (item: MenuEntry) => (lang === 'ar' ? item.labelAr : item.labelEn);
-  const resolveGroupLabel = (g: MenuGroupDTO) => (lang === 'ar' ? g.labelAr : g.labelEn);
+  const resolveMenuLabel = (item: MenuEntry) => (isAr ? item.labelAr : item.labelEn);
+  const resolveGroupLabel = (g: MenuGroupDTO) => (isAr ? g.labelAr : g.labelEn);
 
   const currentEntry = menu.find((m) => isMenuItemActive(m.path, activePath));
   const currentGroup = groups.find((g) => g.items.some((m) => isMenuItemActive(m.path, activePath)));
+
   const canViewPresentation =
     !maintenance?.active &&
     ['SuperAdmin', 'CompanyAdmin', 'HR', 'ProjectAdmin', 'ProjectManager', 'Manager'].includes(user.role) &&
     (user.permissions.includes('*') || user.permissions.includes('companies:read'));
-  const presentationLabel = lang === 'ar' ? 'العرض التقديمي للإدارة' : 'Management Presentation';
+  const presentationLabel = isAr ? 'العرض التقديمي للإدارة' : 'Management Presentation';
   const isPresentationActive = activePath === '/management-presentation';
-  const pageTitle = isPresentationActive
+
+  const activeTitle = isPresentationActive
     ? presentationLabel
     : currentEntry
       ? resolveMenuLabel(currentEntry)
       : appTitle;
-  const companyDisplayName =
-    lang === 'ar' && activeCompany?.nameAr ? activeCompany.nameAr : activeCompany?.name || appTitle;
+  const activeSubtitle = isPresentationActive
+    ? isAr
+      ? 'ملخص عرض جاهز للتصدير للإدارة التنفيذية'
+      : 'Executive briefing deck and export summary'
+    : currentGroup
+      ? `${resolveGroupLabel(currentGroup)} · ${companyDisplayName}`
+      : companyDisplayName;
 
-  const activeFlyoutGroup = useMemo(
-    () => (sidebarCollapsed && flyoutAnchor ? groups.find((g) => g.groupId === flyoutAnchor.groupId) ?? null : null),
-    [sidebarCollapsed, flyoutAnchor, groups],
-  );
+  // Projects the current user is allowed to see
+  const allowedProjects = useMemo(() => {
+    if (
+      user.role === 'SuperAdmin' ||
+      user.role === 'CompanyAdmin' ||
+      user.projectScope === 'all' ||
+      !user.assignedProjectIds ||
+      user.assignedProjectIds.length === 0
+    ) {
+      return workSites;
+    }
+    const allowedSet = new Set(user.assignedProjectIds);
+    return workSites.filter((ws) => allowedSet.has(ws.id));
+  }, [workSites, user.role, user.projectScope, user.assignedProjectIds]);
 
-  function handleSelectItem(path: string) {
-    setDrawerOpen(false);
-    setFlyoutAnchor(null);
-    onNavigate(path);
-  }
+  // Real count of users with check-in activity today per project
+  const onShiftByProject = useMemo(() => {
+    const today = new Date().toISOString().slice(0, 10);
+    const map = new Map<string, Set<string>>();
+    for (const rec of attendance) {
+      if (!rec.workSiteId) continue;
+      if ((rec.checkInUtc || '').slice(0, 10) !== today && rec.workDateLocal !== today) continue;
+      if (!map.has(rec.workSiteId)) map.set(rec.workSiteId, new Set());
+      map.get(rec.workSiteId)!.add(rec.employeeId);
+    }
+    return map;
+  }, [attendance]);
 
+  const unreadCount = notifications.filter((n) => !n.read).length;
+
+  // Real count badges for group second-row tabs where a real count exists
+  const getTabCount = (itemPath: string): number | undefined => {
+    if (itemPath === '/teams/employees' && employees.length > 0) return employees.length;
+    if ((itemPath === '/worksites' || itemPath === '/settings/work-sites-geofences') && allowedProjects.length > 0) {
+      return allowedProjects.length;
+    }
+    if (itemPath === '/attendance/daily-approvals') {
+      const pending = attendance.filter((a) => a.approvalStatus === 'pending_review').length;
+      return pending > 0 ? pending : undefined;
+    }
+    if (itemPath === '/attendance/field-activities') {
+      const c = notifications.filter((n) => n.category === 'field_activity' && !n.read).length;
+      return c > 0 ? c : undefined;
+    }
+    if (itemPath === '/teams/photo-reviews') {
+      const c = notifications.filter((n) => n.category === 'photo' && !n.read).length;
+      return c > 0 ? c : undefined;
+    }
+    return undefined;
+  };
+
+  // Search results across allowed menu items
+  const normalizedSearch = searchQuery.trim().toLowerCase();
+  const searchResults = useMemo(() => {
+    const list = menu.filter((item) => {
+      if (!normalizedSearch) return true;
+      return (
+        item.labelEn.toLowerCase().includes(normalizedSearch) ||
+        item.labelAr.toLowerCase().includes(normalizedSearch) ||
+        (item.groupLabelEn || '').toLowerCase().includes(normalizedSearch) ||
+        item.path.toLowerCase().includes(normalizedSearch)
+      );
+    });
+    return list.slice(0, 14);
+  }, [menu, normalizedSearch]);
+
+  const cycleTheme = () => {
+    const next: ThemeMode = themeMode === 'light' ? 'dark' : themeMode === 'dark' ? 'system' : 'light';
+    onChangeTheme(next);
+  };
+
+  const quickAddPath = menu.some((m) => m.path === '/teams/employees')
+    ? '/teams/employees'
+    : menu.some((m) => m.path === '/worksites' || m.path === '/settings/work-sites-geofences')
+      ? menu.find((m) => m.path === '/worksites' || m.path === '/settings/work-sites-geofences')!.path
+      : menu[0]?.path || '/';
+
+  const homePath = user.role === 'Employee' ? '/attendance/my' : '/attendance/dashboard';
+  const mobilePrimaryGroups = groups.slice(0, 4);
   const directRoles: Array<{ role: Role; label: string }> = [
     { role: 'SuperAdmin', label: 'Admin' },
     { role: 'ProjectAdmin', label: 'P.Admin' },
@@ -540,358 +569,258 @@ export function Layout({
     { role: 'Employee', label: 'Employee' },
   ];
 
-  const unreadCount = notifications.filter((n) => !n.read).length;
+  const handleGroupClick = (g: MenuGroupDTO) => {
+    const target = g.items[0];
+    if (target) {
+      setMoreOpen(false);
+      setMobileMoreOpen(false);
+      onNavigate(target.path);
+    }
+  };
+
+  const showMorePill = overflowGroups.length > 0 || canViewPresentation;
+  const isOverflowActive =
+    isPresentationActive ||
+    overflowGroups.some((g) => g.items.some((item) => isMenuItemActive(item.path, activePath)));
 
   return (
     <div className={styles.shell}>
-      {drawerOpen && (
-        <div
-          className={styles.drawerBackdrop}
-          onClick={() => setDrawerOpen(false)}
-          aria-hidden="true"
-        />
-      )}
-
-      <aside
-        className={`${styles.sidebar} ${sidebarCollapsed ? styles.sidebarCollapsedRail : ''} ${drawerOpen ? styles.sidebarOpen : ''}`}
-      >
-        <div className={styles.brandRow}>
-          <div
-            className={styles.brand}
-            onClick={() => sidebarCollapsed && toggleSidebarCollapse()}
-            style={{ cursor: sidebarCollapsed ? 'pointer' : 'default' }}
-            title={sidebarCollapsed ? (isAr ? 'توسيع القائمة' : 'Expand sidebar') : undefined}
-          >
-            <CompanyLogo company={activeCompany} size="sm" />
-            {!sidebarCollapsed && (
-              <div className={styles.brandText}>
-                <span className={styles.brandName}>{companyDisplayName}</span>
-                <span className={styles.brandSub}>{isAr ? 'مساحة العمل · Workspace' : 'Workspace'}</span>
-              </div>
-            )}
-          </div>
+      {/* Floating Rounded Pill Top Bar */}
+      <header className={styles.topBarWrap}>
+        <div className={styles.topBar}>
+          {/* Start: Logo & App Name */}
           <button
             type="button"
-            className={styles.mobileCloseBtn}
-            onClick={() => setDrawerOpen(false)}
-            aria-label={t.cancel}
+            className={styles.brandBtn}
+            onClick={() => onNavigate(homePath)}
+            title={companyDisplayName}
           >
-            <X size={16} aria-hidden="true" />
+            <CompanyLogo company={activeCompany} size="sm" />
+            <span className={styles.brandText}>
+              <span className={styles.brandName}>{appTitle}</span>
+              <span className={styles.brandSub}>{companyDisplayName}</span>
+            </span>
           </button>
-        </div>
 
-        {!sidebarCollapsed && (
-          <div className={styles.searchWrap}>
-            <Search size={14} className={styles.searchIcon} aria-hidden="true" />
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={t.navSearchPlaceholder}
-              aria-label={t.navSearchPlaceholder}
-              className={styles.searchInput}
-            />
-          </div>
-        )}
-
-        <nav ref={sidebarNavRef} className={styles.nav} aria-label="Main navigation">
-          {filteredGroups.length === 0 ? (
-            !sidebarCollapsed && <div className={styles.navEmpty}>{t.navNoMatches}</div>
-          ) : (
-            filteredGroups.map((group) => {
-              const groupLabel = resolveGroupLabel(group);
-              const isExpanded = Boolean(normalizedSearch || expandedGroups[group.groupId]);
-              const subGroupTitle = lang === 'ar' ? group.subGroupAr : group.subGroup;
-              const groupActive = group.items.some((i) => isMenuItemActive(i.path, activePath));
-
-              if (sidebarCollapsed) {
-                const flyoutOpen = flyoutAnchor?.groupId === group.groupId;
+          {/* Centre: Floating Rounded Pill Nav */}
+          <nav className={styles.centerNav} aria-label={isAr ? 'التنقل الرئيسي' : 'Main navigation'}>
+            <div className={styles.navScrollTrack}>
+              {primaryGroups.map((g) => {
+                const gActive = g.items.some((item) => isMenuItemActive(item.path, activePath));
+                const label = resolveGroupLabel(g);
                 return (
-                  <div
-                    key={group.groupId}
-                    className={styles.railGroupContainer}
-                    onMouseEnter={(e) => {
-                      const btn = e.currentTarget.querySelector('button');
-                      openFlyoutForElement(group.groupId, btn);
-                    }}
-                    onMouseLeave={scheduleFlyoutClose}
-                  >
-                    <button
-                      type="button"
-                      className={`${styles.railGroupBtn} ${groupActive ? styles.railGroupActive : ''} ${flyoutOpen ? styles.railGroupHovered : ''}`}
-                      title={groupLabel}
-                      aria-label={groupLabel}
-                      aria-expanded={flyoutOpen}
-                      aria-haspopup="menu"
-                      data-rail-group={group.groupId}
-                      onClick={(e) => {
-                        if (flyoutOpen) {
-                          setFlyoutAnchor(null);
-                        } else {
-                          openFlyoutForElement(group.groupId, e.currentTarget);
-                        }
-                      }}
-                    >
-                      {renderIcon(group.icon || group.items[0]?.icon, 20, 2)}
-                    </button>
-                  </div>
-                );
-              }
-
-              return (
-                <div key={group.groupId} className={styles.navGroup} data-group-id={group.groupId}>
                   <button
+                    key={g.groupId}
                     type="button"
-                    className={styles.groupToggle}
-                    aria-expanded={isExpanded}
-                    onClick={() => toggleGroup(group.groupId)}
+                    onClick={() => handleGroupClick(g)}
+                    className={`${styles.navPillBtn} ${gActive ? styles.navPillBtnActive : ''}`}
+                    aria-current={gActive ? 'page' : undefined}
+                    data-nav-group={g.groupId}
                   >
-                    <span className={styles.groupToggleLeft}>
-                      {renderIcon(group.icon, 16)}
-                      <span className={styles.groupLabel}>{groupLabel}</span>
-                    </span>
-                    <span className={styles.groupChevron}>
-                      {isExpanded ? (
-                        <ChevronDown size={14} aria-hidden="true" />
-                      ) : lang === 'ar' ? (
-                        <ChevronLeft size={14} aria-hidden="true" />
-                      ) : (
-                        <ChevronRight size={14} aria-hidden="true" />
-                      )}
+                    {gActive && (
+                      <motion.span
+                        layoutId="sa-top-nav-active-pill"
+                        className={styles.navPillActiveBg}
+                        transition={{ duration: reduced ? 0 : SA_FAST + 0.04, ease: SA_EASE }}
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span className={styles.navPillContent}>
+                      {gActive && renderIcon(g.icon || g.items[0]?.icon, 15, 2)}
+                      <span>{label}</span>
                     </span>
                   </button>
+                );
+              })}
+            </div>
 
-                  {isExpanded && (
-                    <div className={styles.groupItems}>
-                      {subGroupTitle && <div className={styles.subGroupLabel}>{subGroupTitle}</div>}
-                      {group.items.map((item) => {
-                        const isActive = isMenuItemActive(item.path, activePath);
-                        const showSoon = item.status === 'placeholder' && !shouldHideSoon;
-                        return (
-                          <button
-                            key={item.id}
-                            type="button"
-                            onClick={() => handleSelectItem(item.path)}
-                            className={`${styles.navLink} ${isActive ? styles.navActive : ''}`}
-                            data-nav-path={item.path}
-                          >
-                            <span className={styles.navLinkMain}>
-                              {renderIcon(item.icon, 14)}
-                              <span className={styles.navLinkLabel}>{resolveMenuLabel(item)}</span>
-                            </span>
-                            {showSoon && <span className={styles.soonBadge}>{t.navSoonBadge}</span>}
-                          </button>
-                        );
-                      })}
-                    </div>
+            {showMorePill && (
+              <div className={styles.moreWrap} ref={moreRef}>
+                <button
+                  ref={moreTriggerRef}
+                  type="button"
+                  onClick={() => {
+                    setMoreOpen((v) => !v);
+                    setSearchOpen(false);
+                    setNotifOpen(false);
+                    setProfileOpen(false);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowDown' && !moreOpen) {
+                      e.preventDefault();
+                      setMoreOpen(true);
+                    }
+                  }}
+                  className={`${styles.navPillBtn} ${styles.moreTriggerBtn} ${isOverflowActive ? styles.navPillBtnActive : ''}`}
+                  aria-expanded={moreOpen}
+                  aria-haspopup="menu"
+                >
+                  {isOverflowActive && (
+                    <motion.span
+                      layoutId="sa-top-nav-active-pill"
+                      className={styles.navPillActiveBg}
+                      transition={{ duration: reduced ? 0 : SA_FAST + 0.04, ease: SA_EASE }}
+                      aria-hidden="true"
+                    />
                   )}
-                </div>
-              );
-            })
-          )}
-        </nav>
+                  <span className={styles.navPillContent}>
+                    {isOverflowActive && <MoreHorizontal size={15} aria-hidden="true" />}
+                    <span>{isAr ? 'المزيد' : 'More'}</span>
+                    <ChevronDown size={13} aria-hidden="true" />
+                  </span>
+                </button>
 
-        {!sidebarCollapsed &&
-          canViewPresentation &&
-          (!normalizedSearch ||
-            'management presentation العرض التقديمي للإدارة'.includes(normalizedSearch)) && (
-            <div style={{ padding: '6px 10px', borderTop: '1px solid var(--color-border)' }}>
+                {moreOpen && (
+                  <div
+                    className={styles.moreMenu}
+                    role="menu"
+                    onKeyDown={handleMoreMenuKeyDown}
+                    aria-label={isAr ? 'المزيد من الأقسام' : 'More sections'}
+                  >
+                    {overflowGroups.map((g) => (
+                      <div key={g.groupId}>
+                        <div className={styles.moreGroupTitle}>{resolveGroupLabel(g)}</div>
+                        {g.items.map((item) => {
+                          const itemActive = isMenuItemActive(item.path, activePath);
+                          return (
+                            <button
+                              key={item.id}
+                              type="button"
+                              role="menuitem"
+                              className={`${styles.moreItem} ${itemActive ? styles.moreItemActive : ''}`}
+                              onClick={() => {
+                                setMoreOpen(false);
+                                onNavigate(item.path);
+                              }}
+                            >
+                              {renderIcon(item.icon, 15)}
+                              <span>{resolveMenuLabel(item)}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ))}
+                    {canViewPresentation && (
+                      <>
+                        {overflowGroups.length > 0 && <div className={styles.menuDivider} />}
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className={`${styles.moreItem} ${isPresentationActive ? styles.moreItemActive : ''}`}
+                          onClick={() => {
+                            setMoreOpen(false);
+                            onNavigate('/management-presentation');
+                          }}
+                        >
+                          <Presentation size={15} aria-hidden="true" />
+                          <span>{presentationLabel}</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </nav>
+
+          {/* End: Search, Notifications, Help, Profile */}
+          <div className={styles.endActions}>
+            {/* Search */}
+            <div className={styles.profileWrap} ref={searchRef}>
               <button
                 type="button"
-                onClick={() => handleSelectItem('/management-presentation')}
-                className={`${styles.navLink} ${isPresentationActive ? styles.navActive : ''}`}
-                data-nav-path="/management-presentation"
-                style={{ width: '100%' }}
+                className={styles.iconCircleBtn}
+                onClick={() => {
+                  setSearchOpen((v) => !v);
+                  setNotifOpen(false);
+                  setProfileOpen(false);
+                }}
+                aria-label={t.navSearchPlaceholder}
+                title={t.navSearchPlaceholder}
               >
-                <span className={styles.navLinkMain}>
-                  <Presentation size={14} strokeWidth={1.85} aria-hidden="true" />
-                  <span className={styles.navLinkLabel}>{presentationLabel}</span>
-                </span>
+                <Search size={17} aria-hidden="true" />
               </button>
-            </div>
-          )}
 
-        {sidebarCollapsed && canViewPresentation && (
-          <div style={{ display: 'flex', justifyContent: 'center', paddingBottom: 6 }}>
-            <button
-              type="button"
-              className={`${styles.railGroupBtn} ${isPresentationActive ? styles.railGroupActive : ''}`}
-              title={presentationLabel}
-              aria-label={presentationLabel}
-              onClick={() => handleSelectItem('/management-presentation')}
-              data-nav-path="/management-presentation"
-            >
-              <Presentation size={19} strokeWidth={1.9} aria-hidden="true" />
-            </button>
-          </div>
-        )}
-
-        {sidebarCollapsed && (
-          <div className={styles.railFooter}>
-            <button
-              type="button"
-              className={styles.railExpandBtn}
-              onClick={toggleSidebarCollapse}
-              title={isAr ? 'توسيع الشريط الجانبي' : 'Expand sidebar'}
-              aria-label={isAr ? 'توسيع الشريط الجانبي' : 'Expand sidebar'}
-            >
-              {isAr ? <ChevronLeft size={18} /> : <ChevronRight size={18} />}
-            </button>
-          </div>
-        )}
-
-        {!sidebarCollapsed && directMode && onSwitchDirectRole && (
-          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', padding: '8px 0', borderTop: '1px solid var(--color-border)' }}>
-            {directRoles.map((r) => (
-              <Button
-                key={r.role}
-                variant={user.role === r.role ? 'primary' : 'secondary'}
-                size="sm"
-                onClick={() =>
-                  onSwitchDirectRole(
-                    r.role as 'SuperAdmin' | 'Manager' | 'ProjectAdmin' | 'ProjectManager' | 'Employee',
-                  )
-                }
-              >
-                {r.label}
-              </Button>
-            ))}
-          </div>
-        )}
-      </aside>
-
-      {/* Non-clipped fixed-position fly-out menu for collapsed sidebar rail */}
-      {sidebarCollapsed && activeFlyoutGroup && flyoutAnchor && (
-        <div
-          ref={flyoutPanelRef}
-          className={styles.railFlyout}
-          role="menu"
-          aria-label={resolveGroupLabel(activeFlyoutGroup)}
-          onMouseEnter={cancelFlyoutClose}
-          onMouseLeave={scheduleFlyoutClose}
-          style={{
-            top: flyoutAnchor.top,
-            ...(flyoutAnchor.left !== undefined ? { left: flyoutAnchor.left } : {}),
-            ...(flyoutAnchor.right !== undefined ? { right: flyoutAnchor.right } : {}),
-          }}
-        >
-          <div className={styles.railFlyoutHeader}>
-            <span className={styles.railFlyoutHeaderIcon}>{renderIcon(activeFlyoutGroup.icon, 15, 2)}</span>
-            <span className={styles.railFlyoutTitle}>{resolveGroupLabel(activeFlyoutGroup)}</span>
-          </div>
-          <div className={styles.railFlyoutList}>
-            {activeFlyoutGroup.items.map((item) => {
-              const isActive = isMenuItemActive(item.path, activePath);
-              const showSoon = item.status === 'placeholder' && !shouldHideSoon;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  role="menuitem"
-                  onClick={() => handleSelectItem(item.path)}
-                  className={`${styles.railFlyoutItem} ${isActive ? styles.navActive : ''}`}
-                  data-flyout-path={item.path}
-                >
-                  {renderIcon(item.icon, 15)}
-                  <span className={styles.railFlyoutItemLabel}>{resolveMenuLabel(item)}</span>
-                  {showSoon && <span className={styles.soonBadge}>{t.navSoonBadge}</span>}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
-      <div className={styles.main}>
-        <header className={styles.topbar}>
-          <div className={styles.topbarLeft}>
-            <button
-              type="button"
-              className={styles.mobileMenuBtn}
-              onClick={() => {
-                if (typeof window !== 'undefined' && window.innerWidth <= 860) {
-                  setDrawerOpen(true);
-                } else {
-                  toggleSidebarCollapse();
-                }
-              }}
-              aria-label={t.navToggleMenu}
-              title={isAr ? 'طي/توسيع القائمة' : 'Toggle sidebar'}
-            >
-              <Menu size={18} aria-hidden="true" />
-            </button>
-            <CompanyLogo company={activeCompany} size="sm" />
-            <div className={styles.topbarTitleWrap}>
-              <h1 className={styles.pageHeading}>
-                {currentGroup ? `${resolveGroupLabel(currentGroup)} · ${pageTitle}` : pageTitle}
-              </h1>
-              {activeCompany?.name && (
-                <span className={styles.topbarCompanyName}>{companyDisplayName}</span>
+              {searchOpen && (
+                <div className={styles.popover} role="dialog" aria-label={t.navSearchPlaceholder}>
+                  <div className={styles.popoverSearchWrap}>
+                    <input
+                      autoFocus
+                      type="search"
+                      className={styles.popoverSearchInput}
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder={t.navSearchPlaceholder}
+                      aria-label={t.navSearchPlaceholder}
+                    />
+                  </div>
+                  <div className={styles.popoverBody}>
+                    {searchResults.length === 0 ? (
+                      <div className={styles.popoverEmpty}>{t.navNoMatches}</div>
+                    ) : (
+                      searchResults.map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          className={`${styles.moreItem} ${isMenuItemActive(item.path, activePath) ? styles.moreItemActive : ''}`}
+                          onClick={() => {
+                            setSearchOpen(false);
+                            setSearchQuery('');
+                            onNavigate(item.path);
+                          }}
+                        >
+                          {renderIcon(item.icon, 15)}
+                          <span>{resolveMenuLabel(item)}</span>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
               )}
             </div>
-          </div>
-          <div className={styles.topbarActions}>
-            {companies.length > 0 && (
-              <select
-                aria-label={t.companyLabel}
-                className={styles.companySelect}
-                value={activeCompanyId}
-                onChange={(e) => onSelectCompany(e.target.value)}
-                disabled={user.role !== 'SuperAdmin' && companies.length <= 1}
-              >
-                {companies.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name} ({c.defaultTimezone})
-                  </option>
-                ))}
-              </select>
-            )}
 
-            {user.role === 'SuperAdmin' && liveStatus && (
-              <HeaderConnectionDots
-                isAr={isAr}
-                status={liveStatus}
-                onOpenConnections={() => onNavigate('/settings/data-connections')}
-              />
-            )}
-
-            <div className={styles.notifContainer} ref={notifContainerRef}>
+            {/* Notifications */}
+            <div className={styles.profileWrap} ref={notifRef}>
               <button
                 type="button"
-                className={styles.notifTriggerBtn}
-                onClick={toggleNotifPopover}
+                className={styles.iconCircleBtn}
+                onClick={() => {
+                  const next = !notifOpen;
+                  setNotifOpen(next);
+                  setSearchOpen(false);
+                  setProfileOpen(false);
+                  if (next) void loadNotifications();
+                }}
                 aria-label={isAr ? 'الإشعارات' : 'Notifications'}
-                aria-expanded={notifOpen}
                 title={isAr ? 'الإشعارات' : 'Notifications'}
               >
-                <Bell size={16} aria-hidden="true" />
+                <Bell size={17} aria-hidden="true" />
                 {unreadCount > 0 && (
-                  <span className={styles.notifBadge} aria-label={`${unreadCount} unread`}>
-                    {unreadCount > 9 ? '9+' : unreadCount}
-                  </span>
+                  <span className={styles.unreadDot} aria-label={`${unreadCount} unread`} />
                 )}
               </button>
 
               {notifOpen && (
-                <div className={styles.notifPopover} role="dialog" aria-label={isAr ? 'الإشعارات' : 'Notifications'}>
-                  <div className={styles.notifPopoverHead}>
+                <div className={styles.popover} role="dialog" aria-label={isAr ? 'الإشعارات' : 'Notifications'}>
+                  <div className={styles.popoverHead}>
                     <span>{isAr ? 'إشعارات سير العمل' : 'Workflow notifications'}</span>
-                    <button
-                      type="button"
-                      className={styles.notifRefreshBtn}
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      iconOnly
                       onClick={() => void loadNotifications()}
                       aria-label={isAr ? 'تحديث' : 'Refresh'}
                     >
-                      <RefreshCw size={13} />
-                    </button>
+                      <RefreshCw size={14} />
+                    </Button>
                   </div>
-                  <div className={styles.notifPopoverBody}>
+                  <div className={styles.popoverBody}>
                     {notifLoading ? (
-                      <div className={styles.notifEmpty}>{isAr ? 'جارٍ التحميل...' : 'Loading...'}</div>
+                      <div className={styles.popoverEmpty}>{isAr ? 'جارٍ التحميل...' : 'Loading...'}</div>
                     ) : notifError ? (
-                      <div className={styles.notifEmpty}>{notifError}</div>
+                      <div className={styles.popoverEmpty}>{notifError}</div>
                     ) : notifications.length === 0 ? (
-                      <div className={styles.notifEmpty}>
+                      <div className={styles.popoverEmpty}>
                         {isAr ? 'لا توجد إشعارات حالياً.' : 'No notifications right now.'}
                       </div>
                     ) : (
@@ -902,11 +831,11 @@ export function Layout({
                           className={`${styles.notifItem} ${!n.read ? styles.notifItemUnread : ''}`}
                           onClick={() => handleNotificationClick(n)}
                         >
-                          <div className={styles.notifItemTitle}>{n.title}</div>
-                          <div className={styles.notifItemMsg}>{n.message}</div>
-                          <div className={styles.notifItemTime}>
+                          <span className={styles.notifItemTitle}>{n.title}</span>
+                          <span className={styles.notifItemMsg}>{n.message}</span>
+                          <span className={styles.notifItemTime}>
                             {new Date(n.createdAtUtc).toLocaleString()}
-                          </div>
+                          </span>
                         </button>
                       ))
                     )}
@@ -915,28 +844,29 @@ export function Layout({
               )}
             </div>
 
-            <ThemeSwitcher lang={lang} value={themeMode} onChange={onChangeTheme} />
-            <Button variant="secondary" size="sm" onClick={onToggleLang}>
-              {t.languageLabel}
-            </Button>
+            {/* Help */}
+            <button
+              type="button"
+              className={styles.iconCircleBtn}
+              onClick={() => setHelpOpen(true)}
+              aria-label={isAr ? 'المساعدة' : 'Help'}
+              title={isAr ? 'المساعدة' : 'Help'}
+            >
+              <HelpCircle size={17} aria-hidden="true" />
+            </button>
 
-            {/* Profile Menu Dropdown */}
-            <div className={styles.profileMenuContainer} ref={profileMenuRef} style={{ position: 'relative' }}>
+            {/* Profile Avatar Menu */}
+            <div className={styles.profileWrap} ref={profileRef}>
               <button
                 type="button"
-                onClick={() => setProfileDropdownOpen(!profileDropdownOpen)}
-                className={styles.profileTriggerBtn}
-                aria-label="Profile menu"
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  background: 'var(--color-surface-subtle)',
-                  border: '1px solid var(--color-border)',
-                  borderRadius: 'var(--radius-md)',
-                  padding: '4px 10px 4px 4px',
-                  cursor: 'pointer',
+                className={styles.profileBtn}
+                onClick={() => {
+                  setProfileOpen((v) => !v);
+                  setNotifOpen(false);
+                  setSearchOpen(false);
                 }}
+                aria-label={isAr ? 'قائمة الحساب' : 'Profile menu'}
+                aria-expanded={profileOpen}
               >
                 <EmployeeAvatar
                   name={user.fullName}
@@ -944,258 +874,488 @@ export function Layout({
                   photoStatus={user.photoStatus}
                   size="sm"
                 />
-                <span className={styles.profileTriggerName} style={{ fontSize: 13, fontWeight: 600, color: 'var(--color-text)' }}>
-                  {user.fullName}
-                </span>
-                <ChevronDown size={14} style={{ color: 'var(--color-text-muted)' }} />
+                <ChevronDown size={14} aria-hidden="true" />
               </button>
 
-              {profileDropdownOpen && (
-                <div
-                  style={{
-                    position: 'absolute',
-                    top: 'calc(100% + 6px)',
-                    insetInlineEnd: 0,
-                    minWidth: 200,
-                    backgroundColor: 'var(--color-surface)',
-                    border: '1px solid var(--color-border)',
-                    borderRadius: 'var(--radius-md)',
-                    boxShadow: 'var(--color-shadow-panel)',
-                    zIndex: 100,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    padding: 4,
-                  }}
-                >
+              {profileOpen && (
+                <div className={styles.profileMenu} role="menu">
+                  <div className={styles.profileIdentity}>
+                    <EmployeeAvatar
+                      name={user.fullName}
+                      photoUrl={user.processedPhotoUrl}
+                      photoStatus={user.photoStatus}
+                      size="sm"
+                    />
+                    <div className={styles.profileMeta}>
+                      <span className={styles.profileName}>{user.fullName}</span>
+                      <span className={styles.profileRole}>{user.role}</span>
+                    </div>
+                  </div>
+
+                  {companies.length > 0 && (
+                    <div className={styles.menuControlBlock}>
+                      <span className={styles.menuControlLabel}>{t.companyLabel}</span>
+                      <select
+                        aria-label={t.companyLabel}
+                        className={styles.companySelect}
+                        value={activeCompanyId}
+                        onChange={(e) => onSelectCompany(e.target.value)}
+                        disabled={user.role !== 'SuperAdmin' && companies.length <= 1}
+                      >
+                        {companies.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name} ({c.defaultTimezone})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  <div className={styles.menuControlBlock}>
+                    <span className={styles.menuControlLabel}>{isAr ? 'المظهر' : 'Theme'}</span>
+                    <ThemeSwitcher lang={lang} value={themeMode} onChange={onChangeTheme} />
+                  </div>
+
                   <button
                     type="button"
+                    className={styles.menuItemBtn}
                     onClick={() => {
-                      setProfileDropdownOpen(false);
-                      onNavigate('/my-space/profile');
-                    }}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 8,
-                      padding: '8px 12px',
-                      background: 'none',
-                      border: 'none',
-                      borderRadius: 4,
-                      textAlign: 'start',
-                      fontSize: 13,
-                      cursor: 'pointer',
-                      color: 'var(--color-text)',
+                      onToggleLang();
                     }}
                   >
-                    <User size={15} />
+                    <Repeat size={15} aria-hidden="true" />
+                    <span>{t.languageLabel}</span>
+                  </button>
+
+                  {user.role === 'SuperAdmin' && liveStatus && (
+                    <button
+                      type="button"
+                      className={styles.connDotsBtn}
+                      onClick={() => {
+                        setProfileOpen(false);
+                        onNavigate('/settings/data-connections');
+                      }}
+                    >
+                      <span className={`${styles.connDot} ${dotClassForStatus(liveStatus.primaryDb.status)}`} />
+                      <span className={`${styles.connDot} ${dotClassForStatus(liveStatus.cache.status)}`} />
+                      <span>
+                        {liveStatus.primaryDb.label} · {liveStatus.cache.label}
+                      </span>
+                    </button>
+                  )}
+
+                  <div className={styles.menuDivider} />
+
+                  <button
+                    type="button"
+                    className={styles.menuItemBtn}
+                    onClick={() => {
+                      setProfileOpen(false);
+                      onNavigate('/my-space/profile');
+                    }}
+                  >
+                    <User size={15} aria-hidden="true" />
                     <span>{isAr ? 'ملفي الشخصي' : 'My profile'}</span>
                   </button>
 
+                  {onOpenPhoto && (
+                    <button
+                      type="button"
+                      className={styles.menuItemBtn}
+                      onClick={() => {
+                        setProfileOpen(false);
+                        onOpenPhoto();
+                      }}
+                    >
+                      <UserCheck size={15} aria-hidden="true" />
+                      <span>{isAr ? 'تحديث الصورة الشخصية' : 'Update profile photo'}</span>
+                    </button>
+                  )}
+
+                  {onOpenSecurity && (
+                    <button
+                      type="button"
+                      className={styles.menuItemBtn}
+                      onClick={() => {
+                        setProfileOpen(false);
+                        onOpenSecurity();
+                      }}
+                    >
+                      <ShieldCheck size={15} aria-hidden="true" />
+                      <span>{isAr ? 'الأجهزة والجلسات' : 'Sessions & security'}</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
+                    className={styles.menuItemBtn}
                     onClick={() => {
-                      setProfileDropdownOpen(false);
+                      setProfileOpen(false);
                       onLogout();
                     }}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 8,
-                      padding: '8px 12px',
-                      background: 'none',
-                      border: 'none',
-                      borderRadius: 4,
-                      textAlign: 'start',
-                      fontSize: 13,
-                      cursor: 'pointer',
-                      color: 'var(--color-text)',
-                    }}
                   >
-                    <Repeat size={15} />
+                    <Repeat size={15} aria-hidden="true" />
                     <span>{isAr ? 'تبديل الحساب' : 'Switch account'}</span>
                   </button>
 
-                  <div style={{ height: 1, backgroundColor: 'var(--color-border)', margin: '4px 0' }} />
+                  {directMode && onSwitchDirectRole && (
+                    <>
+                      <div className={styles.menuDivider} />
+                      <div className={styles.menuControlBlock}>
+                        <span className={styles.menuControlLabel}>{isAr ? 'دور المعاينة' : 'Preview role'}</span>
+                        <div className={styles.directRolesRow}>
+                          {directRoles.map((r) => (
+                            <Button
+                              key={r.role}
+                              variant={user.role === r.role ? 'primary' : 'secondary'}
+                              size="sm"
+                              onClick={() =>
+                                onSwitchDirectRole(
+                                  r.role as 'SuperAdmin' | 'Manager' | 'ProjectAdmin' | 'ProjectManager' | 'Employee',
+                                )
+                              }
+                            >
+                              {r.label}
+                            </Button>
+                          ))}
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  <div className={styles.menuDivider} />
 
                   <button
                     type="button"
+                    className={`${styles.menuItemBtn} ${styles.menuItemDanger}`}
                     onClick={() => {
-                      setProfileDropdownOpen(false);
+                      setProfileOpen(false);
                       onLogout();
                     }}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 8,
-                      padding: '8px 12px',
-                      background: 'none',
-                      border: 'none',
-                      borderRadius: 4,
-                      textAlign: 'start',
-                      fontSize: 13,
-                      cursor: 'pointer',
-                      color: 'var(--color-danger)',
-                      fontWeight: 600,
-                    }}
                   >
-                    <LogOut size={15} />
+                    <LogOut size={15} aria-hidden="true" />
                     <span>{isAr ? 'تسجيل الخروج' : 'Sign out'}</span>
                   </button>
                 </div>
               )}
             </div>
           </div>
-        </header>
+        </div>
+      </header>
 
-        {maintenance?.active && (
-          <div className={styles.maintenanceBanner} role="alert" data-testid="maintenance-banner">
-            <div className={styles.maintenanceBannerText}>
-              <AlertTriangle size={16} aria-hidden="true" />
-              <div>
-                <strong>{isAr ? 'وضع الصيانة نشط:' : 'Maintenance mode active:'}</strong>{' '}
-                <span>
-                  {maintenance.message ||
-                    (isAr
-                      ? 'يلزم إكمال ترحيل قاعدة البيانات أو تسجيل خط الأساس.'
-                      : 'Database migrations or schema baseline must be completed before normal access resumes.')}
+      {/* Banners (Maintenance & Demo) */}
+      {(maintenance?.active || activeCompany?.isDemo) && (
+        <div className={styles.bannersWrap}>
+          {maintenance?.active && (
+            <div className={styles.maintenanceBanner} role="alert" data-testid="maintenance-banner">
+              <div className={styles.maintenanceBannerText}>
+                <AlertTriangle size={16} aria-hidden="true" />
+                <div>
+                  <strong>{isAr ? 'وضع الصيانة نشط:' : 'Maintenance mode active:'}</strong>{' '}
+                  <span>
+                    {maintenance.message ||
+                      (isAr
+                        ? 'يلزم إكمال ترحيل قاعدة البيانات أو تسجيل خط الأساس.'
+                        : 'Database migrations or schema baseline must be completed before normal access resumes.')}
+                  </span>
+                </div>
+              </div>
+              {user.role === 'SuperAdmin' && (
+                <div className={styles.maintenanceBannerActions}>
+                  <Button size="sm" onClick={() => onNavigate('/system/updates')}>
+                    {isAr ? 'تشغيل الترحيلات' : 'Run migrations'}
+                  </Button>
+                  <Button size="sm" variant="secondary" onClick={() => onNavigate('/settings/data-connections')}>
+                    {isAr ? 'اتصالات البيانات' : 'Data Connections'}
+                  </Button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeCompany?.isDemo && (
+            <div className={styles.demoBanner} role="status">
+              {t.demoResetBanner}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Body Frame: Slim Floating Project Rail + Full-Width Content */}
+      <div className={styles.bodyFrame}>
+        <aside className={styles.projectRail} aria-label={isAr ? 'تبديل المشروع' : 'Project switcher'}>
+          <div className={styles.railBtnWrap}>
+            <button
+              type="button"
+              className={`${styles.railCircleBtn} ${!effectiveProjectId ? styles.railCircleBtnActive : ''}`}
+              onClick={() => handlePickProject('')}
+              aria-label={isAr ? 'كل المشاريع' : 'All projects'}
+              aria-pressed={!effectiveProjectId}
+            >
+              <Layers size={18} aria-hidden="true" />
+            </button>
+            <span className={styles.railTooltip}>
+              {isAr ? `كل المشاريع (${allowedProjects.length})` : `All projects (${allowedProjects.length})`}
+            </span>
+          </div>
+
+          {allowedProjects.length > 0 && <div className={styles.railDivider} />}
+
+          {allowedProjects.slice(0, 6).map((ws) => {
+            const isSel = effectiveProjectId === ws.id;
+            const onShiftCount = onShiftByProject.get(ws.id)?.size ?? 0;
+            const dotCls = !ws.active
+              ? styles.railDotMuted
+              : onShiftCount > 0
+                ? styles.railDotGreen
+                : styles.railDotPeach;
+            const label = isAr && ws.nameAr ? ws.nameAr : ws.name;
+            return (
+              <div key={ws.id} className={styles.railBtnWrap}>
+                <button
+                  type="button"
+                  className={`${styles.railCircleBtn} ${isSel ? styles.railCircleBtnActive : ''}`}
+                  onClick={() => handlePickProject(ws.id)}
+                  aria-label={label}
+                  aria-pressed={isSel}
+                >
+                  <span>{getInitials(ws.code || ws.name)}</span>
+                  <span className={`${styles.railStatusDot} ${dotCls}`} aria-hidden="true" />
+                </button>
+                <span className={styles.railTooltip}>
+                  {label} · {onShiftCount} {isAr ? 'على المناوبة' : 'on shift'}
                 </span>
               </div>
+            );
+          })}
+
+          <div className={styles.railDivider} />
+
+          <div className={styles.railBtnWrap}>
+            <button
+              type="button"
+              className={`${styles.railCircleBtn} ${styles.railCircleBtnDark}`}
+              onClick={() => onNavigate(quickAddPath)}
+              aria-label={isAr ? 'إضافة سريعة' : 'Quick add'}
+            >
+              <Plus size={18} aria-hidden="true" />
+            </button>
+            <span className={styles.railTooltip}>{isAr ? 'إضافة سريعة' : 'Quick add'}</span>
+          </div>
+
+          <div className={styles.railBtnWrap}>
+            <button
+              type="button"
+              className={styles.railCircleBtn}
+              onClick={cycleTheme}
+              aria-label={isAr ? 'تبديل المظهر' : 'Toggle theme'}
+            >
+              {themeMode === 'dark' ? (
+                <Moon size={16} aria-hidden="true" />
+              ) : themeMode === 'light' ? (
+                <Sun size={16} aria-hidden="true" />
+              ) : (
+                <Monitor size={16} aria-hidden="true" />
+              )}
+            </button>
+            <span className={styles.railTooltip}>
+              {themeMode === 'dark'
+                ? isAr ? 'الوضع الداكن' : 'Dark theme'
+                : themeMode === 'light'
+                  ? isAr ? 'الوضع الفاتح' : 'Light theme'
+                  : isAr ? 'مظهر النظام' : 'System theme'}
+            </span>
+          </div>
+        </aside>
+
+        <main className={styles.main}>
+          <div className={styles.shellPageIntro}>
+            <div className={styles.shellHeadingRow}>
+              <div className={styles.shellHeadingText}>
+                <h1 className={styles.shellTitle}>{activeTitle}</h1>
+                <p className={styles.shellSubtitle}>{activeSubtitle}</p>
+              </div>
+
+              {/* Tablet fallback dropdown for project switcher */}
+              <div className={styles.tabletProjectSelectWrap}>
+                <select
+                  aria-label={isAr ? 'تبديل المشروع' : 'Switch project'}
+                  className={styles.tabletProjectSelect}
+                  value={effectiveProjectId}
+                  onChange={(e) => handlePickProject(e.target.value)}
+                >
+                  <option value="">
+                    {isAr ? `كل المشاريع (${allowedProjects.length})` : `All projects (${allowedProjects.length})`}
+                  </option>
+                  {allowedProjects.map((ws) => (
+                    <option key={ws.id} value={ws.id}>
+                      {isAr && ws.nameAr ? ws.nameAr : ws.name} ({onShiftByProject.get(ws.id)?.size ?? 0})
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
-            {user.role === 'SuperAdmin' && (
-              <div className={styles.maintenanceBannerActions}>
-                <Button size="sm" onClick={() => onNavigate('/system/updates')}>
-                  {isAr ? 'تشغيل الترحيلات' : 'Run migrations'}
-                </Button>
-                <Button size="sm" variant="secondary" onClick={() => onNavigate('/settings/data-connections')}>
-                  {isAr ? 'اتصالات البيانات' : 'Data Connections'}
-                </Button>
+
+            {/* Second Row: Group Pages as Segmented Tabs */}
+            {currentGroup && currentGroup.items.length > 1 && !isPresentationActive && (
+              <div className={styles.subTabsRow}>
+                <div className={styles.subTabsPillBar} role="tablist" aria-label={resolveGroupLabel(currentGroup)}>
+                  {currentGroup.items.map((item) => {
+                    const isActive = isMenuItemActive(item.path, activePath);
+                    const count = getTabCount(item.path);
+                    const showSoon = item.status === 'placeholder' && !shouldHideSoon;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={isActive}
+                        className={`${styles.subTabBtn} ${isActive ? styles.subTabBtnActive : ''}`}
+                        onClick={() => onNavigate(item.path)}
+                      >
+                        {isActive && (
+                          <motion.span
+                            layoutId={`sa-subtab-${currentGroup.groupId}`}
+                            className={styles.subTabActiveBg}
+                            transition={{ duration: reduced ? 0 : SA_FAST + 0.04, ease: SA_EASE }}
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span className={styles.subTabLabel}>{resolveMenuLabel(item)}</span>
+                        {typeof count === 'number' && <span className={styles.subTabCount}>{count}</span>}
+                        {showSoon && <span className={styles.subTabCount}>{t.navSoonBadge}</span>}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             )}
           </div>
-        )}
 
-        {activeCompany?.isDemo && (
-          <div className={styles.demoBanner} role="status">
-            {t.demoResetBanner}
-          </div>
-        )}
-
-        <main className={styles.content}>{children}</main>
+          <div className={styles.content}>{children}</div>
+        </main>
       </div>
-    </div>
-  );
-}
 
-function dotClassForStatus(status: ConnectionHealthState): string {
-  if (status === 'connected') return styles.dotConnected;
-  if (status === 'degraded') return styles.dotDegraded;
-  if (status === 'error') return styles.dotError;
-  return styles.dotOff;
-}
+      {/* Mobile Bottom Bar: 4 main items + More */}
+      <nav className={styles.mobileBottomBar} aria-label={isAr ? 'التنقل السفلي' : 'Mobile navigation'}>
+        {mobilePrimaryGroups.map((g) => {
+          const gActive = g.items.some((item) => isMenuItemActive(item.path, activePath));
+          return (
+            <button
+              key={g.groupId}
+              type="button"
+              className={`${styles.mobileNavBtn} ${gActive ? styles.mobileNavBtnActive : ''}`}
+              onClick={() => handleGroupClick(g)}
+            >
+              {renderIcon(g.icon || g.items[0]?.icon, 18)}
+              <span className={styles.mobileNavLabel}>{resolveGroupLabel(g)}</span>
+            </button>
+          );
+        })}
+        <button
+          type="button"
+          className={`${styles.mobileNavBtn} ${mobileMoreOpen ? styles.mobileNavBtnActive : ''}`}
+          onClick={() => setMobileMoreOpen(true)}
+        >
+          <MoreHorizontal size={18} aria-hidden="true" />
+          <span className={styles.mobileNavLabel}>{isAr ? 'المزيد' : 'More'}</span>
+        </button>
+      </nav>
 
-function formatChipLabel(label: string, isAr: boolean): string {
-  if (!isAr) return label;
-  if (label === 'Redis cache') return 'ذاكرة Redis المؤقتة';
-  if (label === 'Memory') return 'الذاكرة';
-  return label;
-}
-
-function formatStateText(
-  status: ConnectionHealthState,
-  isAr: boolean,
-  stateLabel?: string,
-): string {
-  if (stateLabel === 'Cache off') return isAr ? 'التخزين المؤقت متوقف' : 'Cache off';
-  if (status === 'connected') return isAr ? 'متصل' : 'Connected';
-  if (status === 'degraded') return isAr ? 'بطيء' : 'Slow';
-  if (status === 'error') return isAr ? 'خطأ' : 'Error';
-  return isAr ? 'غير مهيأ' : 'Not configured';
-}
-
-function HeaderConnectionDots({
-  isAr,
-  status,
-  onOpenConnections,
-}: {
-  isAr: boolean;
-  status: LiveConnectionsStatusDTO;
-  onOpenConnections: () => void;
-}) {
-  const db = status.primaryDb;
-  const cache = status.cache;
-  const cacheEnabled = status.items?.redis?.enabled !== false && cache.stateLabel !== 'Cache off';
-  const dbEngine = formatChipLabel(db.label, isAr);
-  const cacheEngine = formatChipLabel(cache.label, isAr);
-  const dbState = formatStateText(db.status, isAr, db.stateLabel);
-  const cacheState = formatStateText(cache.status, isAr, cache.stateLabel);
-
-  const dbTitle = `${dbEngine}: ${dbState}${db.databaseName ? ` · ${db.databaseName}` : ''}${db.latencyMs != null ? ` · ${db.latencyMs}ms` : ''}`;
-  const cacheTitle = `${cacheEngine}: ${cacheState}${cache.latencyMs != null ? ` · ${cache.latencyMs}ms` : ''}${cache.hitRate != null && cacheEnabled ? ` · ${cache.hitRate}% hit` : ''}`;
-  const combinedTitle = `${dbTitle} | ${cacheTitle}`;
-
-  return (
-    <div className={styles.connDotsWrap}>
-      <button
-        type="button"
-        className={styles.connDotsTrigger}
-        onClick={onOpenConnections}
-        title={combinedTitle}
-        aria-label={combinedTitle}
-        data-testid="header-connection-dots"
+      {/* Mobile "More" Drawer */}
+      <SideDrawer
+        open={mobileMoreOpen}
+        title={isAr ? 'كل الأقسام' : 'All sections'}
+        subtitle={companyDisplayName}
+        onClose={() => setMobileMoreOpen(false)}
       >
-        <span className={styles.connDotPair}>
-          <span className={`${styles.connDot} ${dotClassForStatus(db.status)}`} aria-hidden="true" />
-          <span className={`${styles.connDot} ${dotClassForStatus(cache.status)}`} aria-hidden="true" />
-        </span>
-      </button>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          {allowedProjects.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <span className={styles.menuControlLabel}>{isAr ? 'المشروع النشط' : 'Active project'}</span>
+              <select
+                className={styles.companySelect}
+                value={effectiveProjectId}
+                onChange={(e) => handlePickProject(e.target.value)}
+              >
+                <option value="">{isAr ? 'كل المشاريع' : 'All projects'}</option>
+                {allowedProjects.map((ws) => (
+                  <option key={ws.id} value={ws.id}>
+                    {isAr && ws.nameAr ? ws.nameAr : ws.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
-      <div className={styles.connTooltip} role="tooltip">
-        <div className={styles.connTooltipRow}>
-          <span className={`${styles.connDot} ${dotClassForStatus(db.status)}`} style={{ marginTop: 4 }} aria-hidden="true" />
-          <div className={styles.connTooltipText}>
-            <span className={styles.connTooltipTitle}>
-              {dbEngine} · {dbState}
-              {db.live ? (isAr ? ' · مباشر' : ' · Live') : ''}
-            </span>
-            <span className={styles.connTooltipSub}>
-              {[
-                db.databaseName,
-                db.latencyMs != null ? `${db.latencyMs} ms` : null,
-                db.serverVersion,
-                db.status === 'error' && db.errorType ? db.errorType : null,
-                db.usingFallback ? (isAr ? 'وضع احتياطي' : 'Using fallback') : null,
-              ]
-                .filter(Boolean)
-                .join(' · ')}
-            </span>
+          {groups.map((g) => (
+            <div key={g.groupId} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <div className={styles.moreGroupTitle}>{resolveGroupLabel(g)}</div>
+              {g.items.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`${styles.moreItem} ${isMenuItemActive(item.path, activePath) ? styles.moreItemActive : ''}`}
+                  onClick={() => {
+                    setMobileMoreOpen(false);
+                    onNavigate(item.path);
+                  }}
+                >
+                  {renderIcon(item.icon, 15)}
+                  <span>{resolveMenuLabel(item)}</span>
+                </button>
+              ))}
+            </div>
+          ))}
+
+          {canViewPresentation && (
+            <button
+              type="button"
+              className={`${styles.moreItem} ${isPresentationActive ? styles.moreItemActive : ''}`}
+              onClick={() => {
+                setMobileMoreOpen(false);
+                onNavigate('/management-presentation');
+              }}
+            >
+              <Presentation size={15} aria-hidden="true" />
+              <span>{presentationLabel}</span>
+            </button>
+          )}
+        </div>
+      </SideDrawer>
+
+      {/* Help Drawer */}
+      <SideDrawer
+        open={helpOpen}
+        title={isAr ? 'المساعدة والإرشادات' : 'Workspace help'}
+        subtitle={appTitle}
+        onClose={() => setHelpOpen(false)}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14, fontSize: 13, lineHeight: 1.55 }}>
+          <div style={{ padding: 14, borderRadius: 'var(--radius-tile)', background: 'var(--surface-2)' }}>
+            <strong>{isAr ? 'التنقل السريع' : 'Navigation'}</strong>
+            <p style={{ marginTop: 4, color: 'var(--ink-muted)' }}>
+              {isAr
+                ? 'استخدم شريط المجموعات العلوي للتبديل بين الأقسام الرئيسية، وصف التبويبات أسفل العنوان للصفحات الفرعية.'
+                : 'Use the floating top pill bar to switch between main menu groups, and the segmented tabs under the title for pages inside each group.'}
+            </p>
+          </div>
+          <div style={{ padding: 14, borderRadius: 'var(--radius-tile)', background: 'var(--surface-2)' }}>
+            <strong>{isAr ? 'تبديل المشاريع' : 'Project switcher'}</strong>
+            <p style={{ marginTop: 4, color: 'var(--ink-muted)' }}>
+              {isAr
+                ? 'يعرض الشريط الجانبي الرفيع المشاريع المصرح لك بها مع حالة المناوبة الحالية لكل مشروع.'
+                : 'The slim start-edge rail shows only the projects you can access, with a status dot and tooltip showing who is on shift today.'}
+            </p>
+          </div>
+          <div style={{ padding: 14, borderRadius: 'var(--radius-tile)', background: 'var(--surface-2)' }}>
+            <strong>{isAr ? 'حسابك الحالي' : 'Current session'}</strong>
+            <p style={{ marginTop: 4, color: 'var(--ink-muted)' }}>
+              {user.fullName} · {user.role} · {companyDisplayName}
+            </p>
           </div>
         </div>
-
-        <div className={styles.connTooltipRow}>
-          <span className={`${styles.connDot} ${dotClassForStatus(cache.status)}`} style={{ marginTop: 4 }} aria-hidden="true" />
-          <div className={styles.connTooltipText}>
-            <span className={styles.connTooltipTitle}>
-              {cacheEngine} · {cacheState}
-              {cache.live ? (isAr ? ' · مباشر' : ' · Live') : ''}
-            </span>
-            <span className={styles.connTooltipSub}>
-              {cacheEnabled
-                ? [
-                    cache.latencyMs != null ? `${cache.latencyMs} ms` : null,
-                    cache.hitRate != null ? `${cache.hitRate}% ${isAr ? 'إصابة' : 'hit rate'}` : null,
-                    cache.status === 'error' && cache.errorType ? cache.errorType : null,
-                    cache.usingFallback ? (isAr ? 'وضع احتياطي' : 'Using fallback') : null,
-                  ]
-                    .filter(Boolean)
-                    .join(' · ') || (isAr ? 'جارٍ التهيئة' : 'Initializing')
-                : isAr
-                  ? 'التخزين المؤقت متوقف'
-                  : 'Cache off'}
-            </span>
-          </div>
-        </div>
-      </div>
+      </SideDrawer>
     </div>
   );
 }
-

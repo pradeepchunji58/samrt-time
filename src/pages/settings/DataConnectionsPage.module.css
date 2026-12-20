@@ -141,7 +141,6 @@
 .dotConnected {
   background-color: var(--color-success);
   box-shadow: 0 0 0 2px var(--color-success-soft);
-  animation: dcDotBlink 1.8s ease-in-out infinite;
 }
 
 .dotDegraded {
@@ -152,24 +151,11 @@
 .dotError {
   background-color: var(--color-danger);
   box-shadow: 0 0 0 2px var(--color-danger-soft);
-  animation: dcDotBlink 1.1s ease-in-out infinite;
 }
 
 .dotOff {
   background-color: var(--color-text-muted);
   opacity: 0.65;
-}
-
-@keyframes dcDotBlink {
-  0%,
-  100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.42;
-    transform: scale(0.86);
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {

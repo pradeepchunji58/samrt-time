@@ -5,28 +5,35 @@
 }
 
 .label {
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--color-text-secondary);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
 }
 
 .control {
   width: 100%;
-  min-height: 38px;
-  padding: 8px 12px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--color-border-strong);
-  background-color: var(--color-surface);
-  color: var(--color-text);
+  min-height: 40px;
+  padding: 8px 14px;
+  border-radius: var(--radius-tile);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--surface-2);
+  color: var(--ink);
   font-size: 14px;
+  transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
+}
+
+.control:hover:not(:disabled) {
+  border-color: var(--border-strong);
 }
 
 .control:focus {
   outline: none;
-  border-color: var(--color-primary);
+  background-color: var(--surface);
+  border-color: var(--olive);
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 .textarea {
-  min-height: 76px;
+  min-height: 84px;
   resize: vertical;
 }

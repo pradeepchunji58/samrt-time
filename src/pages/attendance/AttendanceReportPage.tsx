@@ -159,6 +159,27 @@ export function AttendanceReportPage({ lang, workSites, employees }: Props) {
         title={lang === 'ar' ? 'تقرير الحضور الشهري (A3 و Excel)' : 'Attendance Report (Project & Department Matrix)'}
         action={
           <div className={styles.actionRow}>
+            {report?.dataAsOfLabel && (
+              <span
+                className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium"
+                style={{
+                  backgroundColor: 'var(--bg-subtle, var(--surface-alt, var(--bg)))',
+                  color: 'var(--text-muted)',
+                  border: '1px solid var(--border)',
+                }}
+                title={
+                  report.dataSource === 'duckdb'
+                    ? 'Accelerated by DuckDB reporting store'
+                    : report.dataSource === 'duckdb_primary'
+                      ? 'Read directly from primary DuckDB'
+                      : `Read from main database${report.staleFallbackReason ? ` (${report.staleFallbackReason})` : ''}`
+                }
+              >
+                {lang === 'ar'
+                  ? `البيانات حتى ${report.dataAsOfLabel}`
+                  : `Data as of ${report.dataAsOfLabel}`}
+              </span>
+            )}
             <Button type="button" size="sm" variant="secondary" onClick={() => setShowColumnPicker((v) => !v)}>
               <Columns size={14} />
               <span>{lang === 'ar' ? 'الأعمدة' : 'Columns'}</span>

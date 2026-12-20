@@ -5875,6 +5875,7 @@ export function createModulesRouter(ctx: AppContext, deps: RouterDeps): express.
         res.status(out.statusCode).json({ error: out.error, code: out.code });
         return;
       }
+      ctx.reportingStore?.triggerSyncAfterBulkChange(req.principal!.activeCompanyId);
       res.status(out.statusCode).json(out.result);
     }),
   );

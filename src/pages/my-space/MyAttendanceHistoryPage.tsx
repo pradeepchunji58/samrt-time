@@ -5,7 +5,7 @@ import { PdfViewerModal } from '../../components/PdfViewerModal';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { TextField } from '../../components/ui/Input';
-import { StatusText } from '../../components/ui/StatusText';
+import { PageHeader, StatusChip, type StatusChipTone } from '../../components/ui';
 import { Table, type Column } from '../../components/ui/Table';
 import type { Lang } from '../../i18n/translations';
 import type { MyAttendanceHistoryDTO } from '../../types/api';
@@ -15,10 +15,10 @@ interface Props {
   lang: Lang;
 }
 
-function statusTone(status: string): 'success' | 'warning' | 'danger' | 'neutral' {
-  if (status === 'Present' || status === 'Appealed') return 'success';
-  if (status === 'Late' || status === 'Leave') return 'warning';
-  if (status === 'Absent') return 'danger';
+function statusTone(status: string): StatusChipTone {
+  if (status === 'Present' || status === 'Appealed') return 'green';
+  if (status === 'Late' || status === 'Leave') return 'peach';
+  if (status === 'Absent') return 'red';
   return 'neutral';
 }
 
@@ -68,7 +68,7 @@ export function MyAttendanceHistoryPage({ lang }: Props) {
       header: lang === 'ar' ? 'الحالة' : 'Status',
       filterType: 'select',
       filterValue: (r) => r.status,
-      render: (r) => <StatusText tone={statusTone(r.status)} label={r.status} />,
+      render: (r) => <StatusChip tone={statusTone(r.status)} label={r.status} />,
     },
     {
       key: 'in',
@@ -111,12 +111,15 @@ export function MyAttendanceHistoryPage({ lang }: Props) {
   const counts = data?.counts;
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-4)' }}>
-      {error && <div className={styles.errorBox}>{error}</div>}
-
-      <Card
+    <div className={styles.pageStack}>
+      <PageHeader
         title={lang === 'ar' ? 'سجل حضوري الشهري' : 'My Attendance History'}
-        action={
+        subtitle={
+          lang === 'ar'
+            ? `استعرض سجل حضورك لشهر ${yearMonth}`
+            : `Daily punches, hours worked, and appeals for ${yearMonth}`
+        }
+        actions={
           <div className={styles.actionRow}>
             <TextField
               id="my-history-month"
@@ -136,16 +139,13 @@ export function MyAttendanceHistoryPage({ lang }: Props) {
             </Button>
           </div>
         }
-      >
+      />
+
+      {error && <div className={styles.errorBox}>{error}</div>}
+
+      <Card title={lang === 'ar' ? 'ملخص الشهر والسجل اليومي' : 'Monthly Summary & Daily Log'}>
         {counts && (
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))',
-              gap: 'var(--space-3)',
-              marginBottom: 'var(--space-4)',
-            }}
-          >
+          <div className={styles.metricStripGrid}>
             {[
               { label: lang === 'ar' ? 'حاضر' : 'Present', value: counts.present },
               { label: lang === 'ar' ? 'متأخر' : 'Late', value: counts.late },
@@ -158,21 +158,9 @@ export function MyAttendanceHistoryPage({ lang }: Props) {
                 value: (counts.totalWorkedMinutes / 60).toFixed(1),
               },
             ].map((item) => (
-              <div
-                key={item.label}
-                style={{
-                  padding: 'var(--space-3)',
-                  borderRadius: 'var(--radius-md)',
-                  border: '1px solid var(--color-border)',
-                  backgroundColor: 'var(--color-surface-subtle)',
-                }}
-              >
-                <div style={{ fontSize: 11, color: 'var(--color-text-muted)', fontWeight: 600 }}>
-                  {item.label}
-                </div>
-                <div style={{ fontSize: 20, fontWeight: 700, color: 'var(--color-text)', marginTop: 2 }}>
-                  {item.value}
-                </div>
+              <div key={item.label} className={styles.metricStripTile}>
+                <div className={styles.metricStripLabel}>{item.label}</div>
+                <div className={styles.metricStripValue}>{item.value}</div>
               </div>
             ))}
           </div>
@@ -207,7 +195,7 @@ export function MyAttendanceHistoryPage({ lang }: Props) {
               },
               { key: 'w', header: 'Requested Window', render: (a) => `${a.requestedCheckIn12h || a.requestedCheckInLocal} – ${a.requestedCheckOut12h || a.requestedCheckOutLocal}` },
               { key: 'r', header: 'Reason', filterType: 'select', render: (a) => a.reasonCategory },
-              { key: 's', header: 'Status', filterType: 'select', filterValue: (a) => a.status, render: (a) => <StatusText tone={a.status === 'approved' ? 'success' : a.status === 'rejected' ? 'danger' : 'warning'} label={a.status} /> },
+              { key: 's', header: 'Status', filterType: 'select', filterValue: (a) => a.status, render: (a) => <StatusChip tone={a.status === 'approved' ? 'green' : a.status === 'rejected' ? 'red' : 'peach'} label={a.status} /> },
               { key: 'c', header: 'Comment', render: (a) => a.decisionComment || '—' },
             ]}
             rows={data.appeals}

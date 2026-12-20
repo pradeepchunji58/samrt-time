@@ -23,6 +23,18 @@ import {
 } from '../modules/db-lifecycle.ts';
 import { WebPackageBuilder } from '../modules/web-packager.ts';
 import type { ConnectionItemKey, DbAdapterKind, PublicServerConfigStatus } from '../server-config.ts';
+import {
+  buildSafeDuckDbOptions,
+  DuckDbStore,
+  resolveSafeDuckDbFilePath,
+} from '../duckdb-store.ts';
+import { getDuckDbLoadError, getOptionalDuckDb } from '../modules/duckdb-loader.ts';
+import {
+  createDuckDbVaultBackup,
+  listDuckDbBackups,
+  restoreDuckDbVaultBackup,
+} from '../modules/duckdb-backup.ts';
+import { runReportingBenchmark } from '../modules/reporting-store.ts';
 
 export interface SafeSwitchVerification {
   steps: ConnectionTestStep[];
@@ -1750,6 +1762,348 @@ export function createSystemRouter(ctx: AppContext, deps: SystemRouterDeps): exp
       res.setHeader('Content-Length', String(resolved.sizeBytes));
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.sendFile(resolved.filePath);
+    }),
+  );
+
+  // =========================================================================
+  // TASK I1: DuckDB Embedded Adapter, Backups, ReportingStore & Benchmark
+  // =========================================================================
+
+  router.get(
+    '/connections/duckdb/status',
+    ...guardSuperAdmin,
+    deps.asyncHandler(async (_req, res) => {
+      const store = ctx.getStore();
+      const cfg = ctx.serverConfig?.getDuckDbConfig();
+      const mod = await getOptionalDuckDb();
+      const loadError = getDuckDbLoadError();
+      const isActiveDuckDb = store.adapterName === 'duckdb';
+
+      if (isActiveDuckDb && store instanceof DuckDbStore) {
+        const diag = await store.getDiagnostics();
+        res.json({
+          ...diag,
+          active: true,
+          fallbackToMemory: false,
+          backupEnabled: cfg?.backupEnabled ?? true,
+          lastBackupAtUtc: cfg?.lastBackupAtUtc ?? null,
+          lastBackupFileName: cfg?.lastBackupFileName ?? null,
+          useFastReportingStore: cfg?.useFastReportingStore ?? true,
+          reportingSyncIntervalSeconds: cfg?.reportingSyncIntervalSeconds ?? 180,
+          reportingMaxStalenessSeconds: cfg?.reportingMaxStalenessSeconds ?? 600,
+        });
+        return;
+      }
+
+      const mode = cfg?.mode ?? 'memory';
+      const safe = buildSafeDuckDbOptions({
+        memoryLimit: cfg?.memoryLimit,
+        threads: cfg?.threads,
+        tempDir: cfg?.tempDir,
+      });
+      res.json({
+        available: Boolean(mod),
+        active: false,
+        fallbackToMemory: !mod && store.adapterName === 'memory',
+        mode,
+        databaseName: mode === 'file' ? cfg?.path || 'data/workspace.duckdb' : ':memory:',
+        filePath: mode === 'file' ? cfg?.path || 'data/workspace.duckdb' : null,
+        fileSizeBytes: 0,
+        serverVersion: mod ? 'DuckDB (standby)' : 'Unavailable',
+        security: safe.summary,
+        rowCounts: {},
+        totalRows: 0,
+        writeQueueDepth: 0,
+        pendingWritesSinceCheckpoint: 0,
+        loadError: loadError || null,
+        backupEnabled: cfg?.backupEnabled ?? true,
+        lastBackupAtUtc: cfg?.lastBackupAtUtc ?? null,
+        lastBackupFileName: cfg?.lastBackupFileName ?? null,
+        useFastReportingStore: cfg?.useFastReportingStore ?? true,
+        reportingSyncIntervalSeconds: cfg?.reportingSyncIntervalSeconds ?? 180,
+        reportingMaxStalenessSeconds: cfg?.reportingMaxStalenessSeconds ?? 600,
+        persistenceWarning: !mod
+          ? `DuckDB native module could not load (${loadError || 'missing optional dependency'}). Falling back to in-memory adapter.`
+          : mode === 'memory'
+            ? 'Memory mode: data is stored in RAM and will be lost when the server restarts.'
+            : 'File mode: the database file lives on this server\'s local disk and may be lost on redeploy unless a persistent volume is mounted.',
+      });
+    }),
+  );
+
+  router.post(
+    '/connections/duckdb/test',
+    ...guardSuperAdmin,
+    deps.asyncHandler(async (req, res) => {
+      const t0 = Date.now();
+      const mod = await getOptionalDuckDb();
+      if (!mod) {
+        const msg = getDuckDbLoadError() || '@duckdb/node-api optional dependency is not installed or failed to load';
+        ctx.serverConfig?.recordItemTelemetry(
+          'duckdb',
+          {
+            status: 'error',
+            latencyMs: Date.now() - t0,
+            testedAtUtc: new Date().toISOString(),
+            message: msg,
+          },
+          'manual',
+          true,
+        );
+        res.json({ ok: false, latencyMs: Date.now() - t0, message: msg, available: false });
+        return;
+      }
+
+      const mode = req.body?.mode === 'file' ? 'file' : req.body?.mode === 'memory' ? 'memory' : ctx.serverConfig?.getDuckDbConfig().mode ?? 'memory';
+      const memoryLimit = typeof req.body?.memoryLimit === 'string' ? req.body.memoryLimit : ctx.serverConfig?.getDuckDbConfig().memoryLimit;
+      const threads = typeof req.body?.threads === 'number' ? req.body.threads : ctx.serverConfig?.getDuckDbConfig().threads;
+      const tempDir = typeof req.body?.tempDir === 'string' ? req.body.tempDir : ctx.serverConfig?.getDuckDbConfig().tempDir;
+
+      let tempStore: DuckDbStore | null = null;
+      try {
+        const activeStore = ctx.getStore();
+        if (activeStore.adapterName === 'duckdb' && activeStore instanceof DuckDbStore) {
+          const ok = await activeStore.ping();
+          const diag = await activeStore.getDiagnostics();
+          const latencyMs = Date.now() - t0;
+          const message = ok
+            ? `${diag.serverVersion} (${diag.mode}) healthy · ${diag.totalRows} rows · external access disabled`
+            : 'DuckDB ping failed';
+          ctx.serverConfig?.recordItemTelemetry(
+            'duckdb',
+            {
+              status: ok ? 'connected' : 'error',
+              latencyMs,
+              testedAtUtc: new Date().toISOString(),
+              message,
+              serverVersion: diag.serverVersion,
+            },
+            'manual',
+            true,
+          );
+          res.json({ ok, latencyMs, message, serverVersion: diag.serverVersion, security: diag.security, available: true });
+          return;
+        }
+
+        const safePath = mode === 'file' ? resolveSafeDuckDbFilePath(typeof req.body?.path === 'string' ? req.body.path : ctx.serverConfig?.getDuckDbConfig().path) : undefined;
+        tempStore = await DuckDbStore.create({ mode, filePath: safePath, memoryLimit, threads, tempDir });
+        const ok = await tempStore.ping();
+        const latencyMs = Date.now() - t0;
+        const message = ok
+          ? `${tempStore.serverVersion} (${mode}) test passed · external access disabled`
+          : 'DuckDB test query failed';
+        ctx.serverConfig?.recordItemTelemetry(
+          'duckdb',
+          {
+            status: ok ? 'connected' : 'error',
+            latencyMs,
+            testedAtUtc: new Date().toISOString(),
+            message,
+            serverVersion: tempStore.serverVersion,
+          },
+          'manual',
+          true,
+        );
+        res.json({ ok, latencyMs, message, serverVersion: tempStore.serverVersion, security: tempStore.security, available: true });
+      } catch (err) {
+        const latencyMs = Date.now() - t0;
+        const msg = err instanceof Error ? err.message : String(err);
+        ctx.serverConfig?.recordItemTelemetry(
+          'duckdb',
+          { status: 'error', latencyMs, testedAtUtc: new Date().toISOString(), message: msg },
+          'manual',
+          true,
+        );
+        res.status(400).json({ ok: false, latencyMs, message: msg, available: Boolean(mod) });
+      } finally {
+        await tempStore?.close().catch(() => undefined);
+      }
+    }),
+  );
+
+  router.put(
+    '/connections/duckdb',
+    ...guardSuperAdmin,
+    deps.asyncHandler(async (req, res) => {
+      if (!ctx.serverConfig) {
+        res.status(503).json({ error: 'Server config store unavailable', code: 'CONFIG_UNAVAILABLE' });
+        return;
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      if (typeof body.path === 'string' && body.path.trim()) {
+        try {
+          resolveSafeDuckDbFilePath(body.path);
+        } catch (err) {
+          res.status(400).json({
+            error: err instanceof Error ? err.message : 'Invalid DuckDB file path',
+            code: 'INVALID_DUCKDB_PATH',
+          });
+          return;
+        }
+      }
+      ctx.serverConfig.updateDuckDbConfig({
+        mode: body.mode === 'file' ? 'file' : body.mode === 'memory' ? 'memory' : undefined,
+        path: typeof body.path === 'string' ? body.path : undefined,
+        memoryLimit: typeof body.memoryLimit === 'string' ? body.memoryLimit : undefined,
+        threads: typeof body.threads === 'number' ? body.threads : undefined,
+        tempDir: typeof body.tempDir === 'string' ? body.tempDir : undefined,
+        backupEnabled: typeof body.backupEnabled === 'boolean' ? body.backupEnabled : undefined,
+        useFastReportingStore:
+          typeof body.useFastReportingStore === 'boolean' ? body.useFastReportingStore : undefined,
+        reportingSyncIntervalSeconds:
+          typeof body.reportingSyncIntervalSeconds === 'number' ? body.reportingSyncIntervalSeconds : undefined,
+        reportingMaxStalenessSeconds:
+          typeof body.reportingMaxStalenessSeconds === 'number' ? body.reportingMaxStalenessSeconds : undefined,
+      });
+
+      if (typeof body.useFastReportingStore === 'boolean' && body.useFastReportingStore) {
+        ctx.reportingStore.start();
+        void ctx.reportingStore.syncAllCompanies().catch(() => undefined);
+      } else if (body.useFastReportingStore === false) {
+        ctx.reportingStore.stop();
+      }
+
+      await ctx
+        .getStore()
+        .appendAudit({
+          companyId: req.principal?.activeCompanyId || 'global',
+          actorUserId: req.principal!.userId,
+          actorRole: req.principal!.role,
+          action: 'system.duckdb_config_updated',
+          targetType: 'database',
+          targetId: 'duckdb',
+          summary: 'Updated DuckDB & Fast Reporting Store settings',
+          after: ctx.serverConfig.getDuckDbConfig(),
+        })
+        .catch(() => undefined);
+
+      res.json({
+        ok: true,
+        duckdb: ctx.serverConfig.getDuckDbConfig(),
+        message: 'Saved DuckDB settings. Mode/path changes apply on next server restart or reconnect.',
+      });
+    }),
+  );
+
+  router.get(
+    '/connections/duckdb/backups',
+    ...guardSuperAdmin,
+    deps.asyncHandler(async (req, res) => {
+      const store = ctx.getStore();
+      const cid = req.principal!.activeCompanyId;
+      const backups = await listDuckDbBackups(store, cid);
+      res.json({ items: backups });
+    }),
+  );
+
+  router.post(
+    '/connections/duckdb/backup',
+    ...guardSuperAdmin,
+    deps.asyncHandler(async (req, res) => {
+      const store = ctx.getStore();
+      if (!(store instanceof DuckDbStore)) {
+        res.status(409).json({
+          error: 'Active primary database is not DuckDB; use standard System Backups instead.',
+          code: 'DUCKDB_NOT_ACTIVE',
+        });
+        return;
+      }
+      const cid = req.principal!.activeCompanyId;
+      const result = await createDuckDbVaultBackup({
+        store,
+        dataStore: store,
+        documentVault: ctx.documentVault,
+        companyId: cid,
+        uploaderUserId: req.principal!.userId,
+        serverConfig: ctx.serverConfig,
+      });
+      await store
+        .appendAudit({
+          companyId: cid,
+          actorUserId: req.principal!.userId,
+          actorRole: req.principal!.role,
+          action: 'system.duckdb_backup_created',
+          targetType: 'database',
+          targetId: result.backup.id,
+          summary: `Created compressed DuckDB backup ${result.backup.fileName} (${result.backup.sizeBytes} bytes, pruned ${result.prunedCount})`,
+        })
+        .catch(() => undefined);
+      res.status(201).json(result);
+    }),
+  );
+
+  router.post(
+    '/connections/duckdb/restore',
+    ...guardSuperAdmin,
+    deps.asyncHandler(async (req, res) => {
+      const store = ctx.getStore();
+      if (!(store instanceof DuckDbStore)) {
+        res.status(409).json({
+          error: 'Active primary database is not DuckDB; cannot restore DuckDB snapshot here.',
+          code: 'DUCKDB_NOT_ACTIVE',
+        });
+        return;
+      }
+      const backupId = typeof req.body?.backupId === 'string' ? req.body.backupId.trim() : '';
+      if (!backupId) {
+        res.status(400).json({ error: 'backupId is required', code: 'BACKUP_ID_REQUIRED' });
+        return;
+      }
+      const cid = req.principal!.activeCompanyId;
+      const result = await restoreDuckDbVaultBackup({
+        store,
+        dataStore: store,
+        documentVault: ctx.documentVault,
+        companyId: cid,
+        backupId,
+      });
+      await store
+        .appendAudit({
+          companyId: cid,
+          actorUserId: req.principal!.userId,
+          actorRole: req.principal!.role,
+          action: 'system.duckdb_backup_restored',
+          targetType: 'database',
+          targetId: backupId,
+          summary: `Restored DuckDB backup ${result.fileName} (${result.restoredRows} rows across ${result.restoredTables} tables)`,
+        })
+        .catch(() => undefined);
+      res.json({ ok: true, ...result });
+    }),
+  );
+
+  router.get(
+    '/reporting-store/status',
+    ...guardSuperAdmin,
+    deps.asyncHandler(async (_req, res) => {
+      const status = await ctx.reportingStore.getStatus();
+      res.json(status);
+    }),
+  );
+
+  router.post(
+    '/reporting-store/rebuild',
+    ...guardSuperAdmin,
+    deps.asyncHandler(async (req, res) => {
+      const cid = typeof req.body?.companyId === 'string' && req.body.companyId.trim() ? req.body.companyId.trim() : undefined;
+      if (cid) {
+        const result = await ctx.reportingStore.syncCompany(cid, { fullRebuild: true });
+        res.json({ ok: true, companyId: cid, ...result, status: await ctx.reportingStore.getStatus() });
+        return;
+      }
+      const result = await ctx.reportingStore.syncAllCompanies({ fullRebuild: true });
+      res.json({ ok: true, ...result, status: await ctx.reportingStore.getStatus() });
+    }),
+  );
+
+  router.post(
+    '/system/performance/benchmark',
+    ...guardSuperAdmin,
+    deps.asyncHandler(async (req, res) => {
+      const requested = Number(req.body?.rowCount || 200_000);
+      const rowCount = Number.isFinite(requested) ? Math.max(10_000, Math.min(250_000, Math.floor(requested))) : 200_000;
+      const result = await runReportingBenchmark({ rowCount });
+      res.json(result);
     }),
   );
 

@@ -22,6 +22,7 @@ import { PayrollReportsPage } from '../pages/ReportsAndAccessPages';
 import { RolesPermissionsPage } from '../pages/settings/RolesPermissionsPage';
 import { DocumentVaultPage } from '../pages/settings/DocumentVaultPage';
 import { DataConnectionsPage } from '../pages/settings/DataConnectionsPage';
+import { SystemPerformancePage } from '../pages/settings/SystemPerformancePage';
 import { MobileApplicationPage } from '../pages/settings/MobileApplicationPage';
 import { MobileEmulatorPage } from '../pages/settings/MobileEmulatorPage';
 import { ManagementPresentationPage } from '../pages/ManagementPresentationPage';
@@ -168,6 +169,7 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
         loading={ctx.loadingData}
         view="dashboard"
         onRefresh={() => ctx.onRefresh(ctx.activeCompanyId)}
+        onNavigate={ctx.onNavigate}
       />
     </RouteGuard>
   ),
@@ -503,6 +505,11 @@ const BUILT_PAGE_HANDLERS: Record<string, PageRenderer> = {
           ctx.onRefresh(ctx.activeCompanyId);
         }}
       />
+    </RouteGuard>
+  ),
+  '/settings/performance': (ctx) => (
+    <RouteGuard lang={ctx.lang} user={ctx.user} company={ctx.company} moduleId="system" permission="system:updates">
+      <SystemPerformancePage lang={ctx.lang} />
     </RouteGuard>
   ),
   '/settings/mobile-application': (ctx) => (

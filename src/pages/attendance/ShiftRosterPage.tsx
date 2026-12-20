@@ -2,8 +2,8 @@ import { useEffect, useState } from 'react';
 import { api } from '../../api/client';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
+import { ConfirmModal } from '../../components/ui/ConfirmModal';
 import { SelectField, TextField } from '../../components/ui/Input';
-import { Modal } from '../../components/ui/Modal';
 import { translations, type Lang } from '../../i18n/translations';
 import type { Company, EmployeeDTO, Principal, WorkSite } from '../../types/api';
 import pagesStyles from '../Pages.module.css';
@@ -142,13 +142,13 @@ export function ShiftRosterPage({ lang, user: _user, company: _company, employee
         {loading ? (
           <div style={{ padding: 24, textAlign: 'center', color: 'var(--color-text-muted)' }}>{t.loading}</div>
         ) : (
-          <div style={{ overflowX: 'auto', width: '100%', border: '1px solid var(--color-border)', borderRadius: 8 }}>
+          <div style={{ overflowX: 'auto', width: '100%', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-card)' }}>
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
               <thead>
-                <tr style={{ background: 'var(--color-surface-subtle)', borderBottom: '2px solid var(--color-border)' }}>
-                  <th style={{ padding: '8px 10px', textAlign: 'left', minWidth: 160, position: 'sticky', left: 0, background: 'var(--color-surface)' }}>Employee</th>
+                <tr style={{ background: 'var(--surface-2)', borderBottom: '1px solid var(--border-subtle)' }}>
+                  <th style={{ padding: '10px 12px', textAlign: 'start', minWidth: 160, position: 'sticky', insetInlineStart: 0, background: 'var(--surface-2)', zIndex: 2 }}>Employee</th>
                   {daysInMonth.map((d) => (
-                    <th key={d} style={{ padding: '6px 4px', textAlign: 'center', minWidth: 44 }}>
+                    <th key={d} style={{ padding: '8px 4px', textAlign: 'center', minWidth: 48, fontVariantNumeric: 'tabular-nums' }}>
                       {d.slice(8)}
                     </th>
                   ))}
@@ -157,16 +157,16 @@ export function ShiftRosterPage({ lang, user: _user, company: _company, employee
               <tbody>
                 {filteredEmployees.length === 0 ? (
                   <tr>
-                    <td colSpan={daysInMonth.length + 1} style={{ padding: 24, textAlign: 'center', color: 'var(--color-text-muted)' }}>
+                    <td colSpan={daysInMonth.length + 1} style={{ padding: 28, textAlign: 'center', color: 'var(--ink-muted)' }}>
                       {t.emptyState}
                     </td>
                   </tr>
                 ) : (
                   filteredEmployees.map((emp) => (
-                    <tr key={emp.id} style={{ borderBottom: '1px solid var(--color-border)' }}>
-                      <td style={{ padding: '8px 10px', fontWeight: 600, position: 'sticky', left: 0, background: 'var(--color-surface)' }}>
+                    <tr key={emp.id} style={{ borderBottom: '1px solid var(--border-subtle)' }}>
+                      <td style={{ padding: '8px 12px', fontWeight: 600, position: 'sticky', insetInlineStart: 0, background: 'var(--surface)', zIndex: 1 }}>
                         <div>{emp.fullName}</div>
-                        <div style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>{emp.employeeCode || emp.department}</div>
+                        <div style={{ fontSize: 11, color: 'var(--ink-muted)' }}>{emp.employeeCode || emp.department}</div>
                       </td>
                       {daysInMonth.map((dateStr) => {
                         const currentVal = rosterData[emp.id]?.[dateStr] || 'MORNING';
@@ -178,11 +178,13 @@ export function ShiftRosterPage({ lang, user: _user, company: _company, employee
                               onChange={(e) => void handleAssignShift(emp.id, dateStr, e.target.value)}
                               style={{
                                 fontSize: 11,
-                                padding: '2px 4px',
-                                borderRadius: 4,
-                                border: '1px solid var(--color-border)',
-                                background: currentVal === 'OFF' ? 'var(--color-surface-subtle)' : 'var(--color-surface)',
-                                color: currentVal === 'OFF' ? 'var(--color-text-muted)' : 'var(--color-text)',
+                                fontWeight: currentVal === 'OFF' ? 500 : 600,
+                                padding: '4px 6px',
+                                borderRadius: 9999,
+                                border: '1px solid var(--border-subtle)',
+                                background: currentVal === 'OFF' ? 'var(--surface-2)' : 'var(--olive-bg)',
+                                color: currentVal === 'OFF' ? 'var(--ink-muted)' : 'var(--olive-ink)',
+                                cursor: 'pointer',
                               }}
                             >
                               <option value="OFF">OFF</option>
@@ -204,25 +206,15 @@ export function ShiftRosterPage({ lang, user: _user, company: _company, employee
         )}
       </Card>
 
-      <Modal
+      <ConfirmModal
         open={confirmPublishOpen}
         title="Publish Shift Roster"
-        onClose={() => setConfirmPublishOpen(false)}
-      >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          <p style={{ margin: 0, fontSize: 13 }}>
-            Publish and notify employees of this month’s shift roster ({selectedMonth})?
-          </p>
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-            <Button type="button" variant="secondary" onClick={() => setConfirmPublishOpen(false)}>
-              {t.cancel}
-            </Button>
-            <Button type="button" onClick={() => void confirmPublishRoster()}>
-              Publish & Notify
-            </Button>
-          </div>
-        </div>
-      </Modal>
+        consequence={`Publish and notify employees of this month’s shift roster (${selectedMonth})?`}
+        confirmLabel="Publish & Notify"
+        cancelLabel={t.cancel}
+        onCancel={() => setConfirmPublishOpen(false)}
+        onConfirm={() => void confirmPublishRoster()}
+      />
     </div>
   );
 }

@@ -1,191 +1,219 @@
+/* Stage 3: My Attendance — calm sage / olive / peach / red rounded cards */
+
 .pageWrap {
   display: flex;
   flex-direction: column;
-  gap: var(--space-5);
+  gap: 20px;
   width: 100%;
 }
 
 .heroCard {
-  background: var(--color-surface);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-lg);
-  padding: var(--space-5);
+  background: var(--surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card);
+  padding: 24px;
+  box-shadow: var(--shadow-card);
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: var(--space-4);
+  gap: 16px;
 }
 
 .greetingBlock {
   display: flex;
   flex-direction: column;
-  gap: var(--space-1);
+  gap: 4px;
 }
 
 .greetingTitle {
   margin: 0;
-  font-size: 24px;
-  font-weight: 700;
-  color: var(--color-text);
+  font-size: 30px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+  line-height: 1.15;
 }
 
 .greetingMeta {
-  font-size: 13px;
-  color: var(--color-text-secondary);
+  font-size: 14px;
+  color: var(--ink-muted);
 }
 
 .clockBlock {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 2px;
+  gap: 4px;
+  padding: 12px 18px;
+  border-radius: var(--radius-tile);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
 }
 
 .clockDigits {
   font-family: var(--font-mono);
-  font-size: 28px;
-  font-weight: 700;
-  color: var(--color-text);
+  font-size: 26px;
+  font-weight: 600;
+  color: var(--ink);
   letter-spacing: 0.02em;
+  font-variant-numeric: tabular-nums;
 }
 
 .clockSub {
   font-size: 12px;
-  color: var(--color-text-muted);
+  color: var(--ink-muted);
 }
 
 .gridTwo {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-  gap: var(--space-4);
+  gap: 16px;
 }
 
 .shiftInfoRow {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-4);
-  padding: var(--space-3);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  background: var(--color-surface-subtle);
-  margin-bottom: var(--space-4);
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-tile);
+  background: var(--surface-2);
+  margin-bottom: 16px;
 }
 
 .shiftStat {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
 }
 
 .shiftStatLabel {
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  color: var(--color-text-muted);
+  color: var(--ink-muted);
+  font-weight: 600;
 }
 
 .shiftStatValue {
   font-size: 14px;
   font-weight: 600;
-  color: var(--color-text);
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
 }
 
 .punchRow {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: var(--space-3);
-  margin-top: var(--space-3);
+  gap: 12px;
+  margin-top: 12px;
+}
+
+@media (max-width: 520px) {
+  .punchRow {
+    grid-template-columns: 1fr;
+  }
+  .greetingTitle {
+    font-size: 24px;
+  }
 }
 
 .checkInBtn {
   min-height: 52px;
   border: none;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-pill);
   background: var(--color-checkin-bg);
   color: var(--color-checkin-text);
-  font-size: 16px;
-  font-weight: 700;
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: 600;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: var(--space-2);
-  padding: 0 var(--space-4);
-  transition: background-color 140ms ease, opacity 140ms ease;
+  gap: 8px;
+  padding: 0 20px;
+  box-shadow: var(--shadow-sm);
+  transition: background-color 160ms ease, opacity 160ms ease, transform 160ms ease;
 }
 
 .checkInBtn:hover:not(:disabled) {
   background: var(--color-checkin-hover);
+  transform: translateY(-1px);
 }
 
 .checkInBtn:disabled {
-  opacity: 0.52;
+  opacity: 0.5;
   cursor: not-allowed;
 }
 
 .checkOutBtn {
   min-height: 52px;
   border: none;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-pill);
   background: var(--color-checkout-bg);
   color: var(--color-checkout-text);
-  font-size: 16px;
-  font-weight: 700;
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: 600;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: var(--space-2);
-  padding: 0 var(--space-4);
-  transition: background-color 140ms ease, opacity 140ms ease;
+  gap: 8px;
+  padding: 0 20px;
+  box-shadow: var(--shadow-sm);
+  transition: background-color 160ms ease, opacity 160ms ease, transform 160ms ease;
 }
 
 .checkOutBtn:hover:not(:disabled) {
   background: var(--color-checkout-hover);
+  transform: translateY(-1px);
 }
 
 .checkOutBtn:disabled {
-  opacity: 0.52;
+  opacity: 0.5;
   cursor: not-allowed;
 }
 
 .blockedNotice {
-  padding: var(--space-3);
-  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  border-radius: var(--radius-tile);
   border: 1px solid var(--color-warning-border);
-  background: var(--color-warning-soft);
-  color: var(--color-warning);
+  background: var(--peach-bg);
+  color: var(--peach-ink);
   font-size: 13px;
   font-weight: 600;
-  margin-bottom: var(--space-3);
+  margin-bottom: 12px;
 }
 
 .earlyBox {
-  margin-top: var(--space-3);
-  padding: var(--space-3);
+  margin-top: 12px;
+  padding: 14px;
   border: 1px solid var(--color-warning-border);
-  border-radius: var(--radius-md);
-  background: var(--color-warning-soft);
+  border-radius: var(--radius-tile);
+  background: var(--peach-bg);
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
+  gap: 8px;
 }
 
 .earlyTitle {
   font-size: 12px;
-  font-weight: 700;
-  color: var(--color-warning);
+  font-weight: 600;
+  color: var(--peach-ink);
 }
 
 .qrCard {
-  margin-top: var(--space-4);
-  padding: var(--space-3);
-  border: 1px dashed var(--color-border-strong);
-  border-radius: var(--radius-md);
+  margin-top: 16px;
+  padding: 14px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-tile);
+  background: var(--surface-2);
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
+  gap: 10px;
 }
 
 .appealHeader {
@@ -193,22 +221,22 @@
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: var(--space-2);
+  gap: 8px;
 }
 
 .appealFormGrid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-  gap: var(--space-3);
-  margin-top: var(--space-3);
+  gap: 12px;
+  margin-top: 12px;
 }
 
 .fileRow {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-3);
-  margin-top: var(--space-2);
+  gap: 12px;
+  margin-top: 10px;
   font-size: 13px;
-  color: var(--color-text-secondary);
+  color: var(--ink-muted);
 }

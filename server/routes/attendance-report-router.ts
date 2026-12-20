@@ -305,6 +305,9 @@ export function createAttendanceReportRouter(params: {
     requirePermission('attendance:report_read'),
     asyncHandler(async (req, res) => {
       const data = await buildAttendanceReportData(req.principal!, req.query as Record<string, unknown>);
+      const freshness = await ctx.reportingStore
+        .resolveFreshnessForCompany(req.principal!.activeCompanyId)
+        .catch(() => null);
       res.json({
         mode: data.mode,
         yearMonth: data.yearMonth,
@@ -314,6 +317,14 @@ export function createAttendanceReportRouter(params: {
         availableColumns: data.availableColumns,
         visibleColumns: data.visibleColumns,
         rows: data.rows,
+        ...(freshness
+          ? {
+              dataSource: freshness.dataSource,
+              dataAsOfUtc: freshness.dataAsOfUtc,
+              dataAsOfLabel: freshness.dataAsOfLabel,
+              ...(freshness.staleFallbackReason ? { staleFallbackReason: freshness.staleFallbackReason } : {}),
+            }
+          : {}),
       });
     }),
   );

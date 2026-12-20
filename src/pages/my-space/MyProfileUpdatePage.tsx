@@ -3,7 +3,7 @@ import { api } from '../../api/client';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { TextField } from '../../components/ui/Input';
-import { StatusText } from '../../components/ui/StatusText';
+import { GrowBar, PageHeader, StatusChip } from '../../components/ui';
 import type { Lang } from '../../i18n/translations';
 import type { MyProfileDetailDTO } from '../../types/api';
 import styles from '../Pages.module.css';
@@ -104,7 +104,16 @@ export function MyProfileUpdatePage({ lang, onRefresh }: Props) {
   const pct = data?.completenessPercent ?? 0;
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-4)' }}>
+    <div className={styles.pageStack}>
+      <PageHeader
+        title={lang === 'ar' ? 'تحديث الملف الشخصي' : 'Profile Update'}
+        subtitle={
+          data
+            ? `${data.employee.employeeCode ? `${data.employee.employeeCode} · ` : ''}${data.employee.workSiteName}`
+            : undefined
+        }
+      />
+
       {error && <div className={styles.errorBox}>{error}</div>}
       {notice && <div className={styles.successBox}>{notice}</div>}
 
@@ -112,59 +121,37 @@ export function MyProfileUpdatePage({ lang, onRefresh }: Props) {
         <Card
           title={lang === 'ar' ? 'ملخص اكتمال الملف الشخصي' : 'Profile Completeness & HR Status'}
           action={
-            <StatusText
+            <StatusChip
               tone={
                 data.profile.submissionStatus === 'Approved'
-                  ? 'success'
+                  ? 'green'
                   : data.profile.submissionStatus === 'Rejected' || data.profile.submissionStatus === 'ChangesRequested'
-                    ? 'danger'
-                    : 'warning'
+                    ? 'red'
+                    : 'peach'
               }
               label={data.profile.submissionStatus}
             />
           }
         >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-            <span style={{ fontSize: 13, color: 'var(--color-text-secondary)' }}>
+          <div className={styles.completenessHeader}>
+            <span className={styles.profileMetaText}>
               {data.employee.employeeCode ? `${data.employee.employeeCode} · ` : ''}
               {data.employee.workSiteName} · {data.employee.email}
             </span>
-            <strong style={{ fontSize: 14, color: 'var(--color-text)' }}>{pct}% Complete</strong>
+            <strong className={styles.moduleName}>{pct}% Complete</strong>
           </div>
-          <div
-            style={{
-              height: 10,
-              borderRadius: 'var(--radius-sm)',
-              backgroundColor: 'var(--color-surface-subtle)',
-              border: '1px solid var(--color-border)',
-              overflow: 'hidden',
-            }}
-          >
-            <div
-              style={{
-                width: `${pct}%`,
-                height: '100%',
-                backgroundColor: pct === 100 ? 'var(--color-success)' : 'var(--color-accent)',
-                transition: 'width 0.25s ease',
-              }}
-            />
-          </div>
+          <GrowBar
+            percent={pct}
+            height={10}
+            colorVar={pct === 100 ? 'var(--green-ink)' : 'var(--chart-1)'}
+          />
           {data.missingFields.length > 0 && (
-            <div style={{ marginTop: 8, fontSize: 12, color: 'var(--color-danger)' }}>
+            <div className={styles.missingFieldsText}>
               Missing required fields: {data.missingFields.join(', ')}
             </div>
           )}
           {data.profile.latestHrComment && (
-            <div
-              style={{
-                marginTop: 10,
-                padding: 'var(--space-3)',
-                borderRadius: 'var(--radius-md)',
-                border: '1px solid var(--color-border)',
-                backgroundColor: 'var(--color-surface-subtle)',
-                fontSize: 13,
-              }}
-            >
+            <div className={styles.hrCommentBox}>
               <strong>Latest HR Comment:</strong> {data.profile.latestHrComment}
             </div>
           )}
@@ -200,7 +187,7 @@ export function MyProfileUpdatePage({ lang, onRefresh }: Props) {
               })}
             </div>
 
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 'var(--space-2)' }}>
+            <div className={styles.spacedActionEnd}>
               <Button type="button" variant="secondary" disabled={saving} onClick={() => void save(false)}>
                 {lang === 'ar' ? 'حفظ كمسودة' : 'Save Draft'}
               </Button>

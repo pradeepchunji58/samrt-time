@@ -386,7 +386,7 @@ export interface WizardWorkSiteDraft {
   verificationMode: 'geofence' | 'remote_reason' | 'supervisor_approval';
 }
 
-export type DbAdapterKind = 'memory' | 'mongo' | 'mysql' | 'postgres';
+export type DbAdapterKind = 'memory' | 'duckdb' | 'mongo' | 'mysql' | 'postgres';
 
 export type ConnectionFailureType =
   | 'timeout'
@@ -449,7 +449,7 @@ export interface DatabaseConfigInput {
 
 export type ConnectionHealthState = 'connected' | 'degraded' | 'not_configured' | 'error';
 
-export type ConnectionItemKey = 'mongo' | 'postgres' | 'mysql' | 'memory' | 'redis' | 'google_sheets';
+export type ConnectionItemKey = 'duckdb' | 'mongo' | 'postgres' | 'mysql' | 'memory' | 'redis' | 'google_sheets';
 
 export interface ItemCheckHistoryEntryDTO {
   checkedAtUtc: string;
@@ -573,6 +573,17 @@ export interface PublicServerConfigStatus extends ServerDatabaseStatus {
   sheetsHasPrivateKey: boolean;
   sheetsTabPrefix?: string;
   sheetsSyncIntervalMinutes?: number;
+  duckdbMode?: 'memory' | 'file';
+  duckdbPath?: string;
+  duckdbMemoryLimit?: string;
+  duckdbThreads?: number;
+  duckdbTempDir?: string;
+  duckdbBackupEnabled?: boolean;
+  duckdbLastBackupAtUtc?: string;
+  duckdbLastBackupFileName?: string;
+  useFastReportingStore?: boolean;
+  reportingSyncIntervalSeconds?: number;
+  reportingMaxStalenessSeconds?: number;
   envOverrides?: {
     database?: boolean;
     redis?: boolean;
@@ -3016,6 +3027,94 @@ export interface AttendanceReportResponseDTO {
   availableColumns: AttendanceReportColumnDTO[];
   visibleColumns: string[];
   rows: AttendanceReportRowDTO[];
+  dataSource?: 'duckdb' | 'duckdb_primary' | 'main_db';
+  dataAsOfUtc?: string;
+  dataAsOfLabel?: string;
+  staleFallbackReason?: string;
+}
+
+export interface DuckDbDiagnosticsDTO {
+  available: boolean;
+  active: boolean;
+  fallbackToMemory: boolean;
+  mode: 'memory' | 'file';
+  databaseName: string;
+  filePath: string | null;
+  fileSizeBytes: number;
+  serverVersion: string;
+  security: {
+    allowUnsignedExtensions: boolean;
+    autoinstallKnownExtensions: boolean;
+    autoloadKnownExtensions: boolean;
+    enableExternalAccess: boolean;
+    memoryLimit: string;
+    threads: number;
+    tempDirectory: string;
+  };
+  rowCounts: Record<string, number>;
+  totalRows: number;
+  writeQueueDepth: number;
+  pendingWritesSinceCheckpoint: number;
+  loadError: string | null;
+  backupEnabled: boolean;
+  lastBackupAtUtc: string | null;
+  lastBackupFileName: string | null;
+  useFastReportingStore: boolean;
+  reportingSyncIntervalSeconds: number;
+  reportingMaxStalenessSeconds: number;
+  persistenceWarning: string;
+}
+
+export interface DuckDbBackupItemDTO {
+  id: string;
+  fileName: string;
+  provider: string;
+  sizeBytes: number;
+  checksumSha256: string;
+  uploadedAtUtc: string;
+  companyId: string;
+}
+
+export interface ReportingStoreStatusDTO {
+  enabled: boolean;
+  duckdbAvailable: boolean;
+  usingPrimaryDuckDb: boolean;
+  syncIntervalSeconds: number;
+  maxStalenessSeconds: number;
+  lastGlobalSyncAtUtc: string | null;
+  lastError: string | null;
+  companies: Array<{
+    companyId: string;
+    lastSyncedAtUtc: string;
+    dataAsOfLabel: string;
+    maxUpdatedAtUtc: string | null;
+    attendanceRows: number;
+    punchesRows: number;
+    leaveRows: number;
+    overtimeRows: number;
+    headcountRows: number;
+    isStale: boolean;
+  }>;
+}
+
+export interface PerformanceBenchmarkResultDTO {
+  ranAtUtc: string;
+  rowCount: number;
+  seedDurationMs: number;
+  totalMainDbMs: number;
+  totalDuckDbMs: number;
+  overallSpeedup: number;
+  duckDbVersion: string;
+  syntheticOnly: true;
+  cleanedUp: boolean;
+  metrics: Array<{
+    report: string;
+    mainDbMs: number;
+    duckDbMs: number;
+    speedup: number;
+    rowCountMatched: boolean;
+    rowsProcessed: number;
+  }>;
 }
 
 export interface OnboardingDashboardDTO {

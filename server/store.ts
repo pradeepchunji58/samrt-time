@@ -490,7 +490,7 @@ export interface WizardWorkSiteDraft {
 export interface WizardDraftPayload {
   currentStep: number;
   database: {
-    adapter: 'memory' | 'mongo' | 'mysql' | 'postgres';
+    adapter: 'memory' | 'duckdb' | 'mongo' | 'mysql' | 'postgres';
     mongoUri?: string;
     mongoDb: string;
     hasUri?: boolean;
@@ -828,7 +828,7 @@ export interface LocationPingRecord {
 }
 
 export interface DataStore {
-  readonly adapterName: 'memory' | 'mongo' | 'mysql' | 'postgres';
+  readonly adapterName: 'memory' | 'duckdb' | 'mongo' | 'mysql' | 'postgres';
   readonly databaseName: string;
   ping(): Promise<boolean>;
   close(): Promise<void>;
@@ -2363,6 +2363,22 @@ export const REGISTERED_MODULES: ModuleDescriptor[] = [
         defaultRoles: ['SuperAdmin'],
         status: 'built',
         order: 96,
+      },
+      {
+        id: 'settings-performance',
+        groupId: 'settings',
+        groupLabelEn: 'Settings',
+        groupLabelAr: 'الإعدادات',
+        groupIcon: 'settings',
+        groupOrder: 90,
+        labelEn: 'Performance',
+        labelAr: 'الأداء',
+        icon: 'gauge',
+        path: '/settings/performance',
+        permission: 'system:updates',
+        defaultRoles: ['SuperAdmin'],
+        status: 'built',
+        order: 97,
       },
       {
         id: 'settings-mobile-application',

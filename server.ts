@@ -67,6 +67,8 @@ import { getBuildMetadata, getCodeVersion } from './server/version.ts';
 import { MongoStore } from './server/mongo-store.ts';
 import { MysqlStore } from './server/mysql-store.ts';
 import { PostgresStore, testPostgresConnection } from './server/postgres-store.ts';
+import { createDefaultLocalStore, DuckDbStore } from './server/duckdb-store.ts';
+import { createDuckDbVaultBackup } from './server/modules/duckdb-backup.ts';
 import {
   isBlockedExternalHost,
   loadOrCreateServerKey,
@@ -788,7 +790,7 @@ function defaultWizardDraft(): WizardDraftPayload {
 function normalizeAdapterKind(raw: unknown): DbAdapterKind {
   const clean = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
   if (clean === 'postgres' || clean === 'postgresql') return 'postgres';
-  if (clean === 'mongo' || clean === 'mysql') return clean;
+  if (clean === 'duckdb' || clean === 'mongo' || clean === 'mysql') return clean;
   return 'memory';
 }
 
@@ -1269,7 +1271,32 @@ async function createDataStore(): Promise<DataStore> {
       return createUnreachableDataStore('mongo', dbName, err);
     }
   }
+  const duckCfg = serverCfg.getDuckDbConfig();
+  if (requestedAdapter === 'duckdb' || (requestedAdapter === 'memory' && process.env.FORCE_MEMORY_ADAPTER !== 'true')) {
+    const localRes = await createDefaultLocalStore({
+      mode: duckCfg.mode,
+      filePath: duckCfg.path,
+      memoryLimit: duckCfg.memoryLimit,
+      threads: duckCfg.threads,
+      tempDir: duckCfg.tempDir,
+    });
+    if (localRes.usedFallback) {
+      console.warn(`Started with in-memory fallback adapter: ${localRes.warning}`);
+    } else {
+      console.log(`Connected to DuckDB embedded database (${duckCfg.mode}: ${localRes.store.databaseName})`);
+    }
+    return localRes.store;
+  }
   return new MemoryStore('./data/companies.json');
+}
+
+function isEphemeralLocalStore(store: DataStore): boolean {
+  if (store.adapterName === 'memory') return true;
+  if (store.adapterName === 'duckdb') {
+    const mode = (store as { mode?: string }).mode;
+    return mode === 'memory' || store.databaseName === ':memory:';
+  }
+  return false;
 }
 
 async function startServer() {
@@ -1348,19 +1375,25 @@ async function startServer() {
     storeRef.current = realStore;
     const isReachable = (realStore as unknown as { unreachable?: boolean }).unreachable !== true;
     if (isReachable) {
-      await seedBootstrapFromEnv(storeRef.current, cipher).catch(() => undefined);
-      if (!SETUP_WIZARD_ENABLED && (storeRef.current.adapterName === 'memory' || process.env.ALLOW_DEFAULT_SEED === 'true')) {
-        await ensureDefaultAdminSeed(storeRef.current, cipher).catch(() => undefined);
+      await seedBootstrapFromEnv(storeRef.current, cipher).catch((err) => {
+        console.warn('[STARTUP SEED] seedBootstrapFromEnv failed:', err);
+      });
+      if (!SETUP_WIZARD_ENABLED && (isEphemeralLocalStore(storeRef.current) || process.env.ALLOW_DEFAULT_SEED === 'true')) {
+        await ensureDefaultAdminSeed(storeRef.current, cipher).catch((err) => {
+          console.error('[STARTUP SEED] ensureDefaultAdminSeed failed:', err);
+        });
       }
-      await seedModuleSampleData(ctx).catch(() => undefined);
+      await seedModuleSampleData(ctx).catch((err) => {
+        console.warn('[STARTUP SEED] seedModuleSampleData failed:', err);
+      });
     }
 
     // U1 Startup Gate + G1 empty-DB auto-migration/baseline:
-    // - On an empty configured cloud DB (MySQL/Postgres/MongoDB) in non-strict mode, initialize DDL, run migrations,
+    // - On an empty configured cloud DB (MySQL/Postgres/MongoDB/DuckDB file) in non-strict mode, initialize DDL, run migrations,
     //   record schema baseline, and seed safe base data (never default passwords) so first-run setup opens cleanly.
     // - Non-empty unbaselined or outdated DBs continue into Task D5d maintenance mode cleanly.
     const codeVersion = getCodeVersion();
-    if (isReachable && storeRef.current.adapterName !== 'memory' && !strictSchemaGate) {
+    if (isReachable && !isEphemeralLocalStore(storeRef.current) && !strictSchemaGate) {
       try {
         const rawInspect = storeRef.current.inspectRawSchema
           ? await storeRef.current.inspectRawSchema()
@@ -1390,7 +1423,7 @@ async function startServer() {
         console.warn('[STARTUP INIT] Empty-database auto-baseline deferred to maintenance mode:', autoInitErr);
       }
     }
-    if (isReachable && storeRef.current.adapterName === 'memory' && !strictSchemaGate) {
+    if (isReachable && isEphemeralLocalStore(storeRef.current) && !strictSchemaGate) {
       await ctx.migrations.runUp({
         executedBy: 'system:ephemeral-init',
         targetVersion: codeVersion,
@@ -1420,7 +1453,7 @@ async function startServer() {
       IS_PROD &&
       !strictSchemaGate &&
       process.env.ENABLE_SETUP_WIZARD !== 'false' &&
-      storeRef.current.adapterName !== 'memory' &&
+      !isEphemeralLocalStore(storeRef.current) &&
       initialUserCount === 0 &&
       !serverCfg.isLocked();
     if ((SETUP_WIZARD_ENABLED || autoWizardOnEmptyProd) && initialUserCount === 0 && !serverCfg.isLocked()) {
@@ -1435,6 +1468,10 @@ async function startServer() {
     initDone = true;
     void ctx.healthMonitor.checkNow('background').catch(() => undefined);
     ctx.healthMonitor.start(Number(process.env.CONNECTION_HEALTH_INTERVAL_MS || 30_000) || 30_000);
+    if (serverCfg.getDuckDbConfig().useFastReportingStore) {
+      ctx.reportingStore.start();
+      void ctx.reportingStore.syncAllCompanies().catch(() => undefined);
+    }
   })().catch((err) => {
     initError = err instanceof Error ? err : new Error(String(err));
     console.error('Background store initialization failed:', err);
@@ -1691,7 +1728,7 @@ async function startServer() {
       IS_PROD &&
       !strictSchemaGate &&
       process.env.ENABLE_SETUP_WIZARD !== 'false' &&
-      storeRef.current.adapterName !== 'memory' &&
+      !isEphemeralLocalStore(storeRef.current) &&
       !serverCfg.isLocked() &&
       userCount === 0
     );
@@ -3001,6 +3038,16 @@ async function startServer() {
             { skipAutoSchema: true },
           );
         }
+        if (targetAdapter === 'duckdb') {
+          const duckCfg = serverCfg.getDuckDbConfig();
+          return DuckDbStore.create({
+            mode: duckCfg.mode,
+            filePath: duckCfg.path,
+            memoryLimit: duckCfg.memoryLimit,
+            threads: duckCfg.threads,
+            tempDir: duckCfg.tempDir,
+          });
+        }
         return new MemoryStore('./data/companies.json');
       },
       onPersistConfig: () => {
@@ -3029,7 +3076,7 @@ async function startServer() {
         });
       },
       afterSwitchSuccess: async () => {
-        if (storeRef.current.adapterName === 'memory') {
+        if (isEphemeralLocalStore(storeRef.current)) {
           await seedModuleSampleData(ctx);
         }
       },
@@ -4119,24 +4166,55 @@ async function startServer() {
   }, 15 * 60 * 1000);
   redisKeepAliveTimer.unref();
 
+  // Daily automated compressed DuckDB backup sent to Document Vault (keeps last 7) in file mode
+  const duckDbBackupTimer = setInterval(async () => {
+    try {
+      const store = storeRef.current;
+      const duckCfg = serverCfg.getDuckDbConfig();
+      if (!(store instanceof DuckDbStore) || store.mode !== 'file' || !duckCfg.backupEnabled) return;
+      const companies = await store.listCompanies();
+      const targetCompany = companies[0];
+      if (!targetCompany) return;
+      await createDuckDbVaultBackup({
+        store,
+        dataStore: store,
+        documentVault: ctx.documentVault,
+        companyId: targetCompany.id,
+        uploaderUserId: 'system',
+        serverConfig: serverCfg,
+      });
+    } catch (err) {
+      console.warn('[DuckDB] Scheduled backup failed:', err instanceof Error ? err.message : String(err));
+    }
+  }, 24 * 60 * 60 * 1000);
+  duckDbBackupTimer.unref();
+
   ctx.documentVault.startSyncScheduler();
 
   const shutdown = (signal: string) => {
     console.log(`Received ${signal}, shutting down Smart Attendance server...`);
     clearInterval(locationPurgeTimer);
     clearInterval(redisKeepAliveTimer);
+    clearInterval(duckDbBackupTimer);
     ctx.documentVault.stopSyncScheduler();
     ctx.healthMonitor.stop();
+    ctx.reportingStore.stop();
+    const cleanupStores = Promise.allSettled([
+      ctx.reportingStore.close(),
+      storeRef.current.close(),
+    ]);
     httpServer.close(() => {
-      if (viteInstance) {
-        void viteInstance.close().finally(() => process.exit(0));
-      } else {
-        process.exit(0);
-      }
+      void cleanupStores.finally(() => {
+        if (viteInstance) {
+          void viteInstance.close().finally(() => process.exit(0));
+        } else {
+          process.exit(0);
+        }
+      });
     });
     httpServer.closeIdleConnections?.();
     httpServer.closeAllConnections?.();
-    setTimeout(() => process.exit(0), 1500).unref();
+    setTimeout(() => process.exit(0), 2500).unref();
   };
   process.once('SIGTERM', () => shutdown('SIGTERM'));
   process.once('SIGINT', () => shutdown('SIGINT'));
